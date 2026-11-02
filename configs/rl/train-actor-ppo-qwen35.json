@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "environment": "configs/rl/environment.json",
+  "tasks": "configs/rl/tasks-actor.json",
+  "task_ids": [
+    "inventory-sort",
+    "replace-worn-tool"
+  ],
+  "seed": 20261101,
+  "max_groups": 2,
+  "group_size": 4,
+  "max_run_seconds": 7200,
+  "split": "train",
+  "policy": "configs/policy/qwen35.json",
+  "optimizer": {
+    "learning_rate": 1e-05,
+    "clip_range": 0.2,
+    "kl_beta": 0.0,
+    "epochs_per_group": 2,
+    "max_grad_norm": 1.0
+  },
+  "algorithm": {
+    "name": "ppo",
+    "minibatch_episodes": 2,
+    "gamma": 1.0,
+    "gae_lambda": 0.95,
+    "value_coefficient": 0.5,
+    "value_clip_range": 0.2,
+    "normalize_advantages": true
+  }
+}

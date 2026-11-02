@@ -1,0 +1,128 @@
+# 三模式 Harness 基础设计
+
+首版提供任务（`task`）、思考（`thinking`）、中断（`interrupt`）三个状态。AI 通过 `switch_mode` 工具选择下一个状态；六种跨模式转换均允许，不允许切到当前模式。一次只运行一个模式、一轮只执行一个工具，所有模式共用整次运行的步数和时间预算。
+
+**Python 负责编排，TypeScript 负责执行。** 状态机用 Python 标准库 `Enum` 和显式转换实现，三个状态不需要额外框架；模型 HTTP 传输复用锁定版本的 `httpx`。不再保留 TypeScript harness 或 XState 依赖。
+
+- `harness/runner.py`：状态机、私有上下文、模式工具路由、全局预算和传参钩子。
+- `harness/model.py`：各模式独立的异步模型 HTTP 客户端，可替换为实现同一 `complete(messages, tools)` 协议的其他 Python 后端。
+- `harness/game.py`：异步 JSONL 客户端，负责调用游戏执行进程并回收子进程。
+- `src/environment/worker.ts`：薄游戏接口，只暴露 `spec/connect/observe/step/close`，复用 Mineflayer、现有工具注册和调度器；没有模式、提示词、上下文或模型路由。
+- `harness/cli.py`：配置、日志、连接及运行入口。
+
+沿用既有 Python→TypeScript 的 JSONL 方式。没有复用 `training.environment.MinecraftEnv` 的生命周期，因为它绑定了训练任务、快照恢复及测试服启停；普通 harness 不应隐式执行这些操作。
+
+```mermaid
+stateDiagram-v2
+    [*] --> task
+    task --> thinking: switch_mode
+    thinking --> task: switch_mode
+    task --> interrupt: switch_mode
+    interrupt --> task: switch_mode
+    thinking --> interrupt: switch_mode
+    interrupt --> thinking: switch_mode
+```
+
+图中初态为示例配置的任务模式；可通过 `initial_mode` 更改。
+
+## 上下文隔离
+
+每个模式有自己的 system prompt、首次进入消息、最近若干轮历史和待处理的再次进入消息。这些数据保存在三个独立 session 中，状态机本身不保存共享聊天历史。
+
+- 模式首次进入时，只收到本模式提示词和显式传入的进入消息。
+- 切换来源的 assistant 文本、工具调用和工具返回留在来源模式，不复制到目标模式。
+- 再次进入一个模式时，恢复该模式自己的历史，并加入本次显式传参。首次进入消息固定保留，历史按完整轮次裁剪，避免留下缺失反馈的工具调用。
+- 每轮可为当前模式读取新的游戏观察。三种模式操作的是同一个 bot 和世界，实时世界状态可见不意味着共享对话历史。每个模式可以单独关闭自动观察。
+- 全局事件日志供程序和研究人员检查，不作为任何模式的模型输入。
+- 同一模型服务地址也可以被多个模式使用；各模式分别发送完整的私有 messages，不共用服务端会话标识。
+
+这里的隔离指不自动传递其他模式的历史。模型仍可主动把信息写进显式 `payload`；未来若要限制传递内容，可通过进入校验钩子实现。
+
+## 切换工具和预留接口
+
+唯一的控制工具为 `switch_mode`，参数形状暂定为：
+
+```json
+{"mode":"thinking","payload":null}
+```
+
+`mode` 必须是另一种模式；`payload` 暂为最多 8192 字符的字符串或 `null`，不规定其内部格式，不自动摘要、拼接原始任务或复制历史。未来可以在字符串内采用约定的编码，也可以修改工具 schema 引入正式结构。
+
+Python 钩子收到不可变的 `Entry(source, target, payload)`，序列化进入信封是 `{from, to, payload}`。初次运行的 `from` 是 `null`，命令行输入只交给配置的初始模式，其他模式不会自动得到它。
+
+每个模式可注入以下钩子：
+
+- `validate_entry(entry)`：定义以后真正的参数契约或转换准入规则；拒绝后保持原状态。
+- `format_entry(entry)`：把已验证信封变成本模式 user 消息；不能注入 system、assistant 或 tool 消息。
+- `async observe()`：提供本模式的实时观察。
+- `async execute(call, args)`：接入本模式允许的业务工具。
+
+进入消息先校验、格式化成功，才更新目标 session 和 Python 状态机。成功的工具确认留在来源上下文；目标只收到进入信封。切换失败的反馈也只回到来源上下文。
+
+`configs/harness/prompts/` 的三个文件是明确标注的接线占位提示词，只解释当前模式和基本调用规则。任务策略、思考策略、中断决策及业务传参均待后续设计；目前不是经过调优的智能体策略。
+
+## 模型与工具配置
+
+示例配置为 `configs/harness/example.json`，每种模式分别指定 `model`、`prompt_file`、`tools`、`observe`。相对路径以该配置文件所在目录为基准。
+
+模型使用三组独立环境变量：
+
+- 任务：`AIMC_TASK_ENDPOINT`、`AIMC_TASK_MODEL`、`AIMC_TASK_API_KEY`。
+- 思考：`AIMC_THINKING_ENDPOINT`、`AIMC_THINKING_MODEL`、`AIMC_THINKING_API_KEY`。
+- 中断：`AIMC_INTERRUPT_ENDPOINT`、`AIMC_INTERRUPT_MODEL`、`AIMC_INTERRUPT_API_KEY`。
+
+各组 `ENDPOINT` 是完整的 Chat Completions URL。HTTP 请求异步执行，明确禁止自动重试及重定向，每个模式可独立设置请求超时和输出 token 预算。本地服务不需要密钥时可不设置对应 `API_KEY`；配置和事件中不保存密钥值。三个模式可以选不同服务、不同模型，也可以指向同一服务。配置本身不负责下载、加载或同时驻留这些模型。
+
+示例中任务模式可用现有 18 个游戏技能，思考模式只有切换工具，中断模式可观察、导航、装备、近战与远程攻击。这些是可修改的工具清单，不是最终模式策略。每个模式都会额外获得 `switch_mode`。旧的终止型 `handoff` 没有自动映射成模式切换，示例配置拒绝加入它；具体的 planner/actor 交接桥接以后设计。
+
+## 使用
+
+需要 Node 24+ 和 Python 3.11+，建议沿用实验主机的 Python 3.13。先安装锁定依赖；不需要 PyTorch、Transformers 或 GPU。以下命令只安装依赖并检查配置，不连接游戏或调用模型：
+
+```bash
+source scripts/env.sh
+npm ci --ignore-scripts
+uv venv --python 3.13 .venv-harness
+uv pip sync --python .venv-harness/bin/python environments/harness-requirements.lock
+.venv-harness/bin/python -m harness.cli validate --config configs/harness/example.json
+```
+
+仅执行 `validate` 时甚至不需要安装 httpx；配置校验从生产工具注册表读取 schema，不建立游戏连接。
+
+在已准备好的 Minecraft 服务和三组模型环境变量可用后，手动运行：
+
+```bash
+.venv-harness/bin/python -m harness.cli run --config configs/harness/example.json \
+  --input '这里填写初始任务' --output runs/harness-first
+```
+
+必须使用新的输出目录。`events.jsonl` 记录模式、模型输入输出、工具结果及切换事件；`config.json` 保存配置与实际提示词；`result.json` 保存结束原因和最终观察。此入口连接已有游戏服务器，不启动、停止或重置服务器，不自动创建训练 fixture。
+
+库入口为 `harness.runner.run_harness(options, payload=None)`，通过 `await` 调用。每次调用创建新的状态机和三个私有 session。`HarnessOptions.modes` 将 `Mode` 映射到 `ModeOptions`；具体 prompt、模型、工具和进入钩子均可在 Python 端注入。
+
+初始文本只进入配置的初始模式；返回同一个模式时仍保留它第一次收到的输入及自己的最近历史。不会把最初任务暗中复制给所有模式。
+
+## 结束、取消和当前边界
+
+- 无工具调用的最终回复会结束整个 harness；需要继续其他模式时必须调用切换工具。步数耗尽也结束运行，不自动判定任务成功。
+- 一轮输出多个调用时整批拒绝，包括“切换 + 游戏动作”，避免先切状态又执行旧模式动作。
+- 工具只能来自当前模式清单；重复调用 ID 在整次运行内不能再次执行。参数错误只返回当前模式，模型服务异常终止运行。
+- 退出信号或全局时间预算通过 asyncio 取消执行；迟到的模型回复不能执行动作或切换。HTTP 使用原生异步取消，不在后台线程继续请求。游戏 RPC 被取消、超时、响应 ID 不匹配或通道失败时，该连接直接作废，终止并等待自己的 worker 退出，不复用残留响应。游戏工具沿用现有超时、动作互斥及不确定结果断开连接规则。
+- **中断模式目前是显式可选的状态**，切换发生在调用边界，不会抢占正在执行的工具。没有自动受伤监听、后台守护模型、优先级队列或恢复栈。现有环境的受伤终止策略依然生效，不会自动转入中断模式。
+- 三模式 harness 是新增推理入口，未接入现有 GRPO 轨迹和奖励流程，也不替换既有统一评测接口。它不是此前 18/22 结果所用的运行器；不能直接横向比较。
+- 当前验证范围是 Python 单元测试、真实 Node worker 的离线 JSONL 通信、HTTP 客户端的注入响应测试、配置检查及 TypeScript 类型检查；没有启动 Minecraft 或三个真实模型联调。
+
+## 验证与后续设计点
+
+`tests/test_harness.py` 使用显式 Python 模型／工具替身和 httpx 注入响应，验证六种转换、三模式私有上下文及返回恢复、独立模型路由、进入钩子、完整工具对裁剪、重复调用保护、批量调用拒绝、取消后的迟到回复、时间和步数上限。通信测试启动真实 Node worker，仅查询工具 schema 和关闭会话，不连接游戏；另用测试专用挂起进程验证取消／超时能回收子进程。
+
+```bash
+.venv-harness/bin/python -m unittest discover -s tests -p 'test_harness.py' -v
+npm test
+npm run typecheck
+python3 scripts/workspace.py check
+```
+
+Python 源码已纳入 `scripts/workspace.py` 的检查和打包范围。HTTP 测试需要安装锁定依赖；未安装时会显式跳过相应测试，不代表通过真实模型验收。
+
+后续集中设计三份正式提示词、传参语义与版本、任务完成协议、中断触发／恢复规则，以及训练轨迹如何记录模式和模型归属。目前只预留边界，不用自动摘要或隐藏共享记忆代替这些契约。

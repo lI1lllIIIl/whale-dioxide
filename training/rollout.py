@@ -71,6 +71,9 @@ def collect_episode(env, policy, task_id, split, seed, deadline, reference=False
             episode.update({'success': transition['success'], 'terminated': transition['terminated'],
                             'truncated': transition['truncated'], 'reason': transition['reason'],
                             'final_observation': observation})
+            terminal = bool(transition['terminated'] or transition['reason'] in ['wall_budget', 'step_budget'])
+            episode['terminal_for_learning'] = terminal
+            episode['bootstrap_value'] = 0.0 if terminal else None
             if transition.get('handoff') is not None: episode['handoff'] = transition['handoff']
             episode['handoff_accepted'] = transition.get('handoff_accepted', False)
             return episode
@@ -109,6 +112,9 @@ def validate_group(episodes, group_size):
                 raise ValueError('Invalid token IDs')
             if any(not math.isfinite(value) for value in sample['old_logprobs']):
                 raise ValueError('Nonfinite old likelihoods')
+            values = sample.get('old_values')
+            if values is not None and (len(values) != n or any(not math.isfinite(value) for value in values)):
+                raise ValueError('Invalid old value predictions')
             reference = sample.get('reference_logprobs')
             if reference is not None and (len(reference) != n or any(not math.isfinite(value) for value in reference)):
                 raise ValueError('Invalid reference likelihoods')

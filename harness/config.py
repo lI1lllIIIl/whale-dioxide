@@ -1,0 +1,62 @@
+"""Offline configuration validation; no HTTP dependency or game connection required."""
+import json
+from pathlib import Path
+import subprocess
+from .game import ROOT
+from .runner import Mode
+
+
+def exact(value, keys, name):
+    if not isinstance(value, dict) or set(value) != set(keys.split()):
+        raise ValueError('Invalid fields in ' + name)
+
+
+def integer(value, low, high, name):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError('Invalid ' + name)
+
+
+def text(value, name):
+    if not isinstance(value, str) or not value.strip() or len(value) > 1000:
+        raise ValueError('Invalid ' + name)
+
+
+def read_config(path):
+    path = Path(path).resolve()
+    config = json.loads(path.read_text())
+    exact(config, 'schema_version environment initial_mode max_turns history_turns max_context_chars modes', 'harness')
+    if type(config['schema_version']) is not int or config['schema_version'] != 1:
+        raise ValueError('Expected harness schema v1')
+    Mode(config['initial_mode'])
+    integer(config['max_turns'], 1, 1000, 'max_turns')
+    integer(config['history_turns'], 1, 50, 'history_turns')
+    integer(config['max_context_chars'], 1, 1000000, 'max_context_chars')
+    text(config['environment'], 'environment')
+    environment_path = (path.parent/config['environment']).resolve()
+    subprocess.run(['node', str(ROOT/'src/cli.ts'), 'validate', '--config', str(environment_path)],
+                   cwd=ROOT, capture_output=True, text=True, check=True)
+    environment = json.loads(environment_path.read_text())
+    # Use the production registry rather than maintaining a Python copy of game schemas.
+    specs = json.loads(subprocess.check_output(['node', str(ROOT/'scripts/tool_contract.ts'), 'spec'], cwd=ROOT, text=True))
+    tools = [spec['function'] for spec in specs]
+    names = {tool['name'] for tool in tools} - {'handoff'}
+    exact(config['modes'], 'task thinking interrupt', 'modes')
+    prompts = {}
+    for mode in Mode:
+        entry = config['modes'][mode.value]
+        exact(entry, 'model prompt_file tools observe', mode.value)
+        exact(entry['model'], 'endpoint_env model_env api_key_env timeout_ms max_completion_tokens', 'model')
+        for name in ['endpoint_env', 'model_env', 'api_key_env']:
+            text(entry['model'][name], name)
+        integer(entry['model']['timeout_ms'], 100, 300000, 'model timeout')
+        integer(entry['model']['max_completion_tokens'], 64, 8192, 'completion budget')
+        if type(entry['observe']) is not bool:
+            raise ValueError('observe must be boolean')
+        selected = entry['tools']
+        if not isinstance(selected, list) or any(not isinstance(name, str) or name not in names for name in selected) or len(set(selected)) != len(selected):
+            raise ValueError('Invalid or duplicate game tool in mode ' + mode.value)
+        text(entry['prompt_file'], 'prompt_file')
+        prompts[mode] = (path.parent/entry['prompt_file']).read_text().strip()
+        if not prompts[mode]:
+            raise ValueError('Empty mode prompt')
+    return config, environment_path, environment, prompts, tools

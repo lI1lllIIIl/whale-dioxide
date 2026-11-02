@@ -27,10 +27,15 @@ def local_path(value):
 
 def read_config(path):
     data = json.loads(Path(path).read_text())
-    object_keys(data, 'schema_version environment tasks task_ids seed max_groups group_size max_run_seconds split policy optimizer', 'training')
-    if data['schema_version'] != 1 or data['split'] not in ['train', 'eval']:
+    keys = 'schema_version environment tasks task_ids seed max_groups group_size max_run_seconds split policy optimizer'
+    # Resolved v1 configurations may contain the explicit legacy algorithm defaults.
+    object_keys(data, keys + (' algorithm' if 'algorithm' in data else ''), 'training')
+    if type(data['schema_version']) is not int or data['schema_version'] not in [1, 2] or data['split'] not in ['train', 'eval']:
         raise ValueError('Invalid training schema or split')
-    for key, low, high in [('seed', 0, 2**31-1), ('max_groups', 1, 10000), ('group_size', 2, 32), ('max_run_seconds', 1, 86400)]:
+    if data['schema_version'] == 2 and 'algorithm' not in data:
+        raise ValueError('Schema v2 requires algorithm')
+    group_minimum = 1 if data['schema_version'] == 2 and isinstance(data.get('algorithm'), dict) and data['algorithm'].get('name') == 'ppo' else 2
+    for key, low, high in [('seed', 0, 2**31-1), ('max_groups', 1, 10000), ('group_size', group_minimum, 32), ('max_run_seconds', 1, 86400)]:
         bounded(data[key], low, high, key, True)
     for key in ['environment', 'tasks']:
         if not local_path(data[key]).is_file(): raise ValueError('Missing ' + key)
@@ -47,8 +52,33 @@ def read_config(path):
     object_keys(o, 'learning_rate clip_range kl_beta epochs_per_group max_grad_norm', 'optimizer')
     for key, low, high in [('learning_rate', 1e-8, 1e-3), ('clip_range', .01, .5), ('kl_beta', 0, 1), ('max_grad_norm', .01, 10)]:
         bounded(o[key], low, high, key)
-    bounded(o['epochs_per_group'], 1, 1, 'epochs_per_group', True)
+    bounded(o['epochs_per_group'], 1, 8 if data['schema_version'] == 2 else 1, 'epochs_per_group', True)
+    data['algorithm'] = read_algorithm(data.get('algorithm'), data['group_size'])
+    if data['schema_version'] == 1 and data['algorithm']['name'] != 'grpo':
+        raise ValueError('Use schema v2 for PPO')
     return data
+
+
+def read_algorithm(value, group_size):
+    if value is None:
+        return {'name': 'grpo', 'minibatch_episodes': group_size}
+    if not isinstance(value, dict) or value.get('name') not in ['grpo', 'ppo']:
+        raise ValueError('Expected grpo or ppo algorithm')
+    keys = 'name minibatch_episodes'
+    if value['name'] == 'ppo':
+        keys += ' gamma gae_lambda value_coefficient value_clip_range normalize_advantages'
+    object_keys(value, keys, 'algorithm')
+    bounded(value['minibatch_episodes'], 1, group_size, 'minibatch_episodes', True)
+    if value['name'] == 'ppo':
+        for key in ['gamma', 'gae_lambda']:
+            bounded(value[key], 0, 1, key)
+        bounded(value['value_coefficient'], .001, 10, 'value_coefficient')
+        bounded(value['value_clip_range'], .001, 10, 'value_clip_range')
+        if type(value['normalize_advantages']) is not bool:
+            raise ValueError('normalize_advantages must be boolean')
+    elif group_size < 2:
+        raise ValueError('GRPO requires at least two episodes per group')
+    return dict(value)
 
 
 def read_policy(value):

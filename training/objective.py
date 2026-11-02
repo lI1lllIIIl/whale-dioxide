@@ -29,7 +29,7 @@ def token_loss(new_logprobs, old_logprobs, advantage, clip_range, reference_logp
     return loss
 
 
-def completion_logprobs(model, prompt_ids, completion_ids):
+def completion_statistics(model, prompt_ids, completion_ids, value_head=None):
     import torch
     if not prompt_ids or not completion_ids:
         raise ValueError('Empty prompt or completion')
@@ -37,10 +37,56 @@ def completion_logprobs(model, prompt_ids, completion_ids):
     tokens = torch.tensor([prompt_ids + completion_ids], device=device)
     # Retain logits starting with the last prompt position, which predicts the
     # first completion token. Prompt/system/tool tokens have no loss labels.
-    logits = model(input_ids=tokens, attention_mask=torch.ones_like(tokens),
-                   use_cache=False, logits_to_keep=len(completion_ids)+1).logits[0, :-1].float()
+    captured = []
+    handle = None
+    if value_head is not None:
+        # Capture only the final hidden states actually passed to lm_head. Asking
+        # for output_hidden_states would retain every layer on the GPU.
+        def capture(module, inputs):
+            hidden = inputs[0][:, -(len(completion_ids)+1):]
+            captured.append(value_head(hidden.float())[0, :-1, 0])
+        handle = model.get_output_embeddings().register_forward_pre_hook(capture)
+    try:
+        logits = model(input_ids=tokens, attention_mask=torch.ones_like(tokens),
+                       use_cache=False, logits_to_keep=len(completion_ids)+1).logits[0, :-1].float()
+    finally:
+        if handle is not None: handle.remove()
     if logits.shape[0] != len(completion_ids):
         raise ValueError('Model does not implement logits_to_keep as required')
     targets = torch.tensor(completion_ids, device=device)
     # Gather before logsumexp avoids materializing a full log-softmax tensor.
-    return logits.gather(-1, targets[:, None]).squeeze(-1) - logits.logsumexp(-1)
+    logprobs = logits.gather(-1, targets[:, None]).squeeze(-1) - logits.logsumexp(-1)
+    values = None
+    if value_head is not None:
+        if len(captured) != 1 or captured[0].shape != logprobs.shape:
+            raise ValueError('Output embedding hook did not supply aligned completion values')
+        values = captured[0]
+    return logprobs, values
+
+
+def completion_logprobs(model, prompt_ids, completion_ids):
+    return completion_statistics(model, prompt_ids, completion_ids)[0]
+
+
+def generalized_advantages(rewards, values, gamma, lam, bootstrap=0.0):
+    """GAE over assistant tokens only; callers supply a valid boundary value."""
+    if not rewards or len(rewards) != len(values) or any(not math.isfinite(v) for v in [*rewards, *values, bootstrap]):
+        raise ValueError('Expected aligned finite rewards/values')
+    if not 0 <= gamma <= 1 or not 0 <= lam <= 1:
+        raise ValueError('Invalid GAE discount')
+    advantages = [0.0] * len(rewards)
+    next_value, gae = bootstrap, 0.0
+    for index in reversed(range(len(rewards))):
+        delta = rewards[index] + gamma * next_value - values[index]
+        gae = delta + gamma * lam * gae
+        advantages[index] = gae
+        next_value = values[index]
+    return advantages, [a + v for a, v in zip(advantages, values)]
+
+
+def clipped_value_loss(values, old_values, returns, clip_range):
+    import torch
+    if values.ndim != 1 or values.shape != old_values.shape or values.shape != returns.shape:
+        raise ValueError('Expected aligned token values and returns')
+    clipped = old_values.detach() + (values - old_values.detach()).clamp(-clip_range, clip_range)
+    return .5 * torch.maximum((values-returns.detach()).square(), (clipped-returns.detach()).square())

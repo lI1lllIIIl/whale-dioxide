@@ -14,7 +14,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_DIRS = ("configs", "docs", "notebooks", "scripts", "templates", "src", "tests", "plans", "legacy", "environments", "training")
+SOURCE_DIRS = ("configs", "docs", "notebooks", "scripts", "templates", "src", "tests", "plans", "legacy", "environments", "training", "harness")
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
 
 
@@ -96,6 +96,11 @@ def check_workspace():
                                 cwd=ROOT, capture_output=True, text=True)
         require(result.returncode == 0, result.stderr.strip() or 'RL configuration validation failed')
         print(f"OK {path.relative_to(ROOT)}: offline RL configuration")
+    for path in sorted((ROOT / 'configs/harness').glob('*.json')):
+        result = subprocess.run(['python3', '-m', 'harness.cli', 'validate', '--config', str(path)],
+                                cwd=ROOT, capture_output=True, text=True)
+        require(result.returncode == 0, result.stderr.strip() or 'Harness configuration validation failed')
+        print(f"OK {path.relative_to(ROOT)}: offline harness configuration")
     syntax = subprocess.run(["node", str(ROOT / "scripts/check.mjs")], cwd=ROOT, capture_output=True, text=True)
     require(syntax.returncode == 0, syntax.stderr.strip() or "Native TypeScript syntax check failed")
     print(f"OK {len(files)} source files and native TypeScript syntax; no live game validation performed")

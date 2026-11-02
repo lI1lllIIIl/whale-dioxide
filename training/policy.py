@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from scripts.local_model_server import eos_ids, parse_tools
 from .config import ROOT, local_path, read_policy
-from .objective import completion_logprobs
+from .objective import completion_logprobs, completion_statistics
 
 
 class ContextBudgetError(RuntimeError):
@@ -15,7 +15,7 @@ class ContextBudgetError(RuntimeError):
 
 
 class HFPolicy:
-    def __init__(self, config, seed, trainable, adapter_dir=None):
+    def __init__(self, config, seed, trainable, adapter_dir=None, with_value_head=False):
         import torch
         import transformers
         import peft
@@ -72,6 +72,12 @@ class HFPolicy:
         illegal = [name for name, param in self.model.named_parameters() if param.requires_grad and 'lora_' not in name]
         if illegal: raise RuntimeError('Unexpected trainable base parameters: ' + str(illegal[:3]))
         self.model.eval()
+        self.value_head = None
+        if with_value_head:
+            hidden = self.model.get_output_embeddings().weight.shape[1]
+            self.value_head = torch.nn.Linear(hidden, 1, device=next(self.model.parameters()).device, dtype=torch.float32)
+            torch.nn.init.zeros_(self.value_head.weight); torch.nn.init.zeros_(self.value_head.bias)
+            self.value_head.requires_grad_(trainable); self.value_head.eval()
         self.metadata = {'model': config['model'], 'revision': config['revision'], 'quantization': config['quantization'],
                          'torch': torch.__version__, 'transformers': transformers.__version__, 'peft': peft.__version__,
                          'bitsandbytes': importlib.metadata.version('bitsandbytes') if config['quantization'] == 'nf4' else None, 'eos_token_ids': self.stop_ids,
@@ -81,10 +87,19 @@ class HFPolicy:
                          'max_context_tokens': config['max_context_tokens'], 'max_new_tokens': config['max_new_tokens'],
                          'sampling': {key: config[key] for key in ['temperature', 'top_p', 'top_k']},
                          'kl_reference': 'frozen quantized base with adapters disabled', 'base_weights_verified': True}
+        self.metadata['value_head'] = {'enabled': with_value_head, 'alignment': 'pre-completion-token-v1',
+            'trainable_parameters': sum(p.numel() for p in self.value_head.parameters() if p.requires_grad) if self.value_head is not None else 0}
         if adapter_dir is not None: self.load_evaluation_adapter(adapter_dir)
 
     def load_evaluation_adapter(self, directory):
-        if self.trainable: raise ValueError('Adapter loading is evaluation-only; resume training is unsupported')
+        if self.trainable: raise ValueError('Use the training checkpoint restore path for trainable policies')
+        self._load_adapter(directory, evaluation=True)
+
+    def load_training_adapter(self, directory):
+        if not self.trainable: raise ValueError('Training resume requires a trainable policy')
+        self._load_adapter(directory, evaluation=False)
+
+    def _load_adapter(self, directory, evaluation):
         from peft import get_peft_model_state_dict, set_peft_model_state_dict
         from safetensors.torch import load_file
         directory = local_path(str(directory))
@@ -94,15 +109,25 @@ class HFPolicy:
         for key in ['model', 'revision', 'quantization', 'lora_targets', 'lora_r', 'lora_alpha']:
             if checkpoint['base'][key] != self.metadata[key]: raise ValueError('Checkpoint base/adapter identity mismatch: ' + key)
         weights = directory / 'adapter_model.safetensors'
+        if checkpoint.get('schema_version') == 2:
+            expected_hash = checkpoint.get('artifacts_sha256', {}).get('adapter/adapter_model.safetensors')
+            if not expected_hash or hashlib.sha256(weights.read_bytes()).hexdigest() != expected_hash:
+                raise ValueError('Checkpoint adapter checksum mismatch')
         state = load_file(str(weights), device='cpu')
         expected = get_peft_model_state_dict(self.model)
         if set(state) != set(expected) or any(state[key].shape != expected[key].shape for key in state):
             raise ValueError('Checkpoint adapter keys or shapes differ')
         result = set_peft_model_state_dict(self.model, state)
         if result.unexpected_keys: raise ValueError('Unexpected checkpoint keys')
-        self.model.requires_grad_(False); self.model.eval()
+        if evaluation: self.model.requires_grad_(False)
+        self.model.eval()
+        if not evaluation and self.value_head is not None:
+            import torch
+            state = torch.load(directory / 'value_head.pt', map_location='cpu', weights_only=True)
+            if any(not torch.isfinite(value).all() for value in state.values()): raise ValueError('Nonfinite saved critic')
+            self.value_head.load_state_dict(state, strict=True)
         self.version = checkpoint['policy_version']
-        self.metadata['evaluated_adapter'] = {'path': str(directory.relative_to(ROOT)),
+        self.metadata['evaluated_adapter' if evaluation else 'resumed_adapter'] = {'path': str(directory.relative_to(ROOT)),
             'sha256': hashlib.sha256(weights.read_bytes()).hexdigest(), 'policy_version': self.version}
         self.metadata['checkpoint_interface_sha256'] = checkpoint.get('interface_sha256')
 
@@ -147,16 +172,22 @@ class HFPolicy:
         except (ValueError, KeyError, TypeError) as caught:
             error = str(caught); message = {'role': 'assistant', 'content': text}
         with torch.no_grad():
-            old = completion_logprobs(self.model, prompt_ids, ids).cpu().tolist()
+            old, values = completion_statistics(self.model, prompt_ids, ids, self.value_head)
+            old = old.cpu().tolist()
+            values = None if values is None else values.cpu().tolist()
             ref = None
             if reference:
                 with self.model.disable_adapter():
                     ref = completion_logprobs(self.model, prompt_ids, ids).cpu().tolist()
         return {'policy_version': self.version, 'prompt_ids': prompt_ids, 'completion_ids': ids,
                 'completion_mask': [1] * len(ids), 'old_logprobs': old, 'reference_logprobs': ref,
+                **({'old_values': values} if values is not None else {}),
                 'raw': raw, 'message': message, 'parse_error': error, 'sampling_seed': seed,
                 'eos_reached': bool(ids and ids[-1] in self.stop_ids), 'inference_seconds': time.monotonic()-started}
 
     def save(self, directory):
         self.model.save_pretrained(directory)
         self.tokenizer.save_pretrained(directory)
+        if self.value_head is not None:
+            import torch
+            torch.save(self.value_head.state_dict(), Path(directory) / 'value_head.pt')

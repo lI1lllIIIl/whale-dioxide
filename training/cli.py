@@ -22,8 +22,10 @@ def main():
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--adapter', type=Path, help='Saved group adapter directory; collect/evaluation only')
+    parser.add_argument('--resume', type=Path, help='Complete group directory checkpoint; train only, new output required')
     args = parser.parse_args()
     if args.adapter is not None and args.command != 'collect': raise ValueError('--adapter requires collect')
+    if args.resume is not None and args.command != 'train': raise ValueError('--resume requires train')
     config = read_config(args.config)
     contract = validate(config)
     if args.command == 'validate':
@@ -49,12 +51,14 @@ def main():
         temporary.replace(directory / 'manifest.json')
     save()
     environment = None
+    policy = None
     try:
         from .policy import HFPolicy
         from .environment import MinecraftEnv
         from .trainer import run
         # The game is not started until reset, after all model loading succeeds.
-        policy = HFPolicy(config['policy'], config['seed'], trainable=args.command == 'train', adapter_dir=args.adapter)
+        policy = HFPolicy(config['policy'], config['seed'], trainable=args.command == 'train', adapter_dir=args.adapter,
+                          with_value_head=args.command == 'train' and config['algorithm']['name'] == 'ppo')
         from .interface import policy_interface
         policy_interface(policy, contract['tools'])
         manifest['policy'] = policy.metadata
@@ -62,7 +66,8 @@ def main():
         actual = policy_interface(policy, environment.spec['tools'])
         if actual['sha256'] != contract['sha256']: raise ValueError('Worker tool registry changed since validation')
         manifest['status'] = 'running'; save()
-        result = run(config, policy, environment, directory, train=args.command == 'train')
+        if args.resume is not None: manifest['resumed_from'] = str(local_path(str(args.resume)).relative_to(ROOT))
+        result = run(config, policy, environment, directory, train=args.command == 'train', resume=args.resume)
         manifest.update({'status': 'completed', **result})
     except BaseException as error:
         manifest['status'] = 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed'
@@ -71,6 +76,9 @@ def main():
         # Completed earlier groups remain visible even if a later group fails.
         results = [json.loads(path.read_text()) for path in directory.glob('group-*/result.json')]
         manifest['optimizer_steps'] = sum(group['optimizer_steps'] for group in results)
+        for path in directory.glob('group-*/invalid-group.json'):
+            if not (path.parent/'result.json').exists():
+                manifest['optimizer_steps'] += json.loads(path.read_text()).get('applied_optimizer_steps', 0)
         raise
     finally:
         try:
@@ -78,6 +86,7 @@ def main():
         finally:
             manifest['finished_at_utc'] = datetime.now(timezone.utc).isoformat()
             manifest['cleanup_errors'] = (directory / 'cleanup-errors.json').exists()
+            if policy is not None: manifest['policy_version_final'] = policy.version
             save()
 
 

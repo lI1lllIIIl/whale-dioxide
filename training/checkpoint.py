@@ -1,0 +1,80 @@
+"""Complete checkpoints at optimizer/rollout boundaries, never mid-group resume."""
+import hashlib
+import json
+from pathlib import Path
+import random
+from .config import local_path
+
+
+def digest(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def rng_state():
+    import torch
+    state = {'python': random.getstate(), 'torch': torch.get_rng_state(),
+             'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []}
+    try:
+        import numpy as np
+        name, keys, pos, has_gauss, cached = np.random.get_state()
+        state['numpy'] = (name, keys.tolist(), pos, has_gauss, cached)
+    except ImportError:
+        pass
+    return state
+
+
+def restore_rng(state):
+    import torch
+    random.setstate(state['python']); torch.set_rng_state(state['torch'])
+    if state['cuda']:
+        if not torch.cuda.is_available() or len(state['cuda']) != torch.cuda.device_count():
+            raise ValueError('Checkpoint CUDA device topology differs')
+        torch.cuda.set_rng_state_all(state['cuda'])
+    if 'numpy' in state:
+        import numpy as np
+        name, keys, pos, has_gauss, cached = state['numpy']
+        np.random.set_state((name, np.array(keys, dtype=np.uint32), pos, has_gauss, cached))
+
+
+def save_checkpoint(directory, policy, optimizer, config, interface_sha256, next_group):
+    import torch
+    directory = Path(directory)
+    policy.save(directory/'adapter')
+    torch.save(optimizer.state_dict(), directory/'optimizer.pt')
+    torch.save(rng_state(), directory/'rng.pt')
+    artifacts = [p for p in directory.rglob('*') if p.is_file() and
+                 (p.is_relative_to(directory/'adapter') or p.name in ['optimizer.pt', 'rng.pt'])]
+    record = {'schema_version': 2, 'base': policy.metadata, 'policy_version': policy.version,
+              'config': config, 'interface_sha256': interface_sha256, 'next_group': next_group,
+              'tasks_sha256': digest(local_path(config['tasks'])),
+              'artifacts_sha256': {p.relative_to(directory).as_posix(): digest(p) for p in artifacts}}
+    temporary = directory/'checkpoint.tmp'
+    temporary.write_text(json.dumps(record, indent=2)+'\n')
+    temporary.replace(directory/'checkpoint.json')  # Presence means all preceding artifacts were saved.
+    return record
+
+
+def restore_checkpoint(directory, policy, optimizer, config, interface_sha256):
+    import torch
+    directory = local_path(str(directory))
+    record = json.loads((directory/'checkpoint.json').read_text())
+    if record.get('schema_version') != 2: raise ValueError('Resume requires a complete schema-v2 boundary checkpoint')
+    expected = {k: v for k, v in config.items() if k not in ['max_groups', 'max_run_seconds']}
+    saved = {k: v for k, v in record['config'].items() if k not in ['max_groups', 'max_run_seconds']}
+    if expected != saved: raise ValueError('Resume configuration differs beyond run/group budgets')
+    if record['interface_sha256'] != interface_sha256: raise ValueError('Resume policy interface differs')
+    if record['tasks_sha256'] != digest(local_path(config['tasks'])): raise ValueError('Task catalogue changed since checkpoint')
+    artifacts = record.get('artifacts_sha256')
+    if not isinstance(artifacts, dict) or not {'optimizer.pt', 'rng.pt'}.issubset(artifacts) or not any(name.startswith('adapter/') for name in artifacts):
+        raise ValueError('Incomplete checkpoint artifact manifest')
+    start = record['next_group']
+    if type(start) is not int or not 0 < start < config['max_groups']: raise ValueError('No remaining groups in requested resume budget')
+    for name, expected_hash in artifacts.items():
+        path = (directory/name).resolve()
+        if not path.is_relative_to(directory) or digest(path) != expected_hash: raise ValueError('Checkpoint artifact mismatch: ' + name)
+    policy.load_training_adapter(directory/'adapter')
+    optimizer.load_state_dict(torch.load(directory/'optimizer.pt', map_location='cpu', weights_only=True))
+    restore_rng(torch.load(directory/'rng.pt', map_location='cpu', weights_only=True))
+    if policy.version != record['policy_version']: raise ValueError('Policy version differs from boundary checkpoint')
+    return start

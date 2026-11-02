@@ -1,0 +1,2 @@
+# Lightweight async model HTTP transport; no torch/transformers required.
+httpx==0.28.1

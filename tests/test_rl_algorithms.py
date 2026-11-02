@@ -1,0 +1,332 @@
+"""Algorithm contracts and actual CPU gradients on tiny test-only policies."""
+import copy
+import importlib.util
+import json
+import math
+from pathlib import Path
+import random
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from training.config import read_config
+from training.objective import generalized_advantages
+from training.algorithms import ppo_targets, update_group, trainable_parameters
+from training.environment import InfrastructureError
+from training.rollout import validate_group
+
+
+def algorithm(name='ppo'):
+    result = {'name': name, 'minibatch_episodes': 2}
+    if name == 'ppo':
+        result.update(gamma=1., gae_lambda=1., value_coefficient=.5, value_clip_range=.2, normalize_advantages=True)
+    return result
+
+
+SETTINGS = {'learning_rate': .01, 'clip_range': .2, 'kl_beta': 0., 'epochs_per_group': 2, 'max_grad_norm': 1.}
+
+
+class OfflineAlgorithmTests(unittest.TestCase):
+    def test_legacy_and_new_algorithm_configs(self):
+        legacy = read_config(ROOT/'configs/rl/train-qwen35.json')
+        self.assertEqual(legacy['algorithm'], {'name': 'grpo', 'minibatch_episodes': 4})
+        for name in ('ppo', 'grpo'):
+            config = read_config(ROOT/f'configs/rl/train-actor-{name}-qwen35.json')
+            self.assertEqual(config['algorithm']['name'], name)
+            self.assertEqual(config['task_ids'], ['inventory-sort', 'replace-worn-tool'])
+        bad = read_config(ROOT/'configs/rl/train-actor-ppo-qwen35.json')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'bad.json'
+            for mutate in [lambda c: c['algorithm'].update(gae_lambda=2),
+                           lambda c: c['algorithm'].update(minibatch_episodes=5),
+                           lambda c: c['algorithm'].update(normalize_advantages=1),
+                           lambda c: c['optimizer'].update(epochs_per_group=0),
+                           lambda c: c['algorithm'].update(name='unknown')]:
+                config = copy.deepcopy(bad); mutate(config); path.write_text(json.dumps(config))
+                with self.assertRaises(ValueError): read_config(path)
+
+    def test_gae_matches_hand_calculated_returns_and_bootstrap(self):
+        advantage, returns = generalized_advantages([0, 1], [.2, .3], .9, 1.)
+        self.assertAlmostEqual(advantage[0], .7); self.assertAlmostEqual(advantage[1], .7)
+        self.assertAlmostEqual(returns[0], .9); self.assertAlmostEqual(returns[1], 1.)
+        advantage, returns = generalized_advantages([.5], [.2], .9, .95, bootstrap=2.)
+        self.assertAlmostEqual(advantage[0], 2.1); self.assertAlmostEqual(returns[0], 2.3)
+        with self.assertRaises(ValueError): generalized_advantages([math.nan], [0], 1, 1)
+
+    def test_environment_reward_is_on_last_token_and_budgets_are_terminal(self):
+        episode = {'reward': 1., 'reason': 'step_budget', 'terminated': False, 'truncated': True, 'steps': [
+            {'sample': {'completion_ids': [3, 4], 'old_values': [0., 0.]}, 'transition': {'reward': .25}},
+            {'sample': {'completion_ids': [5], 'old_values': [0.]}, 'transition': {'reward': .75}}]}
+        target = ppo_targets(episode, algorithm())
+        self.assertEqual(target['returns'], [1., 1., .75])
+        episode['reason'] = 'collector_cut'
+        with self.assertRaisesRegex(ValueError, 'bootstrap'): ppo_targets(episode, algorithm())
+        episode['bootstrap_value'] = .5
+        self.assertEqual(ppo_targets(episode, algorithm())['returns'], [1.5, 1.5, 1.25])
+        episode['terminal_for_learning'] = True
+        with self.assertRaisesRegex(ValueError, 'Terminal'): ppo_targets(episode, algorithm())
+
+
+@unittest.skipUnless(importlib.util.find_spec('torch'), 'PyTorch required for real CPU optimizer tests')
+class CpuAlgorithmTests(unittest.TestCase):
+    def setUp(self):
+        import torch
+        from training.objective import completion_statistics
+        self.torch = torch
+        torch.manual_seed(123)
+
+        class TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embedding = torch.nn.Embedding(7, 4)
+                self.embedding.requires_grad_(False)
+                self.lora_test = torch.nn.Parameter(torch.zeros(7, 4))
+                self.lm_head = torch.nn.Linear(4, 7, bias=False)
+                self.lm_head.requires_grad_(False)
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+            def forward(self, input_ids, attention_mask, use_cache, logits_to_keep):
+                hidden = self.embedding(input_ids) + self.lora_test[input_ids]
+                return SimpleNamespace(logits=self.lm_head(hidden[:, -logits_to_keep:]))
+
+        self.model = TinyModel()
+        head = torch.nn.Linear(4, 1); torch.nn.init.zeros_(head.weight); torch.nn.init.zeros_(head.bias)
+        self.policy = SimpleNamespace(model=self.model, value_head=head, version=0, trainable=True, metadata={'test_only': True})
+        initial = {'version': '1', 'dimension': 'overworld', 'position': {}, 'health': 20,
+                   'food': 20, 'inventory': {}, 'time_of_day': 0, 'known_blocks': []}
+        self.episodes = []
+        for reward, ids in [(1., [2, 3]), (0., [4, 4])]:
+            with torch.no_grad(): logprobs, values = completion_statistics(self.model, [0, 1], ids, head)
+            self.episodes.append({'task_id': 'x', 'fixture_sha256': 'hash', 'fixture_id': 'f', 'split': 'train', 'policy_version': 0,
+                'initial_observation': initial, 'terminated': True, 'truncated': False, 'terminal_for_learning': True,
+                'bootstrap_value': 0., 'reason': 'goal_satisfied' if reward else 'policy_finished', 'reward': reward,
+                'success': bool(reward),
+                'steps': [{'sample': {'policy_version': 0, 'prompt_ids': [0, 1], 'completion_ids': ids,
+                    'completion_mask': [1]*len(ids), 'old_logprobs': logprobs.tolist(), 'old_values': values.tolist(), 'reference_logprobs': None},
+                    'transition': {'reward': reward}}]})
+
+    def optimizer(self):
+        return self.torch.optim.AdamW(trainable_parameters(self.policy), lr=.01)
+
+    def test_real_ppo_updates_actor_and_critic_without_changing_frozen_weights(self):
+        frozen = {name: p.detach().clone() for name, p in self.model.named_parameters() if not p.requires_grad}
+        critic = self.policy.value_head.weight.detach().clone()
+        result = update_group(self.policy, self.optimizer(), self.episodes, SETTINGS, algorithm=algorithm())
+        self.assertEqual(result['optimizer_steps'], 2); self.assertEqual(self.policy.version, 2)
+        self.assertFalse(self.torch.equal(self.model.lora_test, self.torch.zeros_like(self.model.lora_test)))
+        self.assertFalse(self.torch.equal(critic, self.policy.value_head.weight))
+        for name, p in self.model.named_parameters():
+            if name in frozen: self.assertTrue(self.torch.equal(p, frozen[name]))
+        # Position 0 only appears in the prompt and has no prediction label.
+        self.assertTrue(self.torch.equal(self.model.lora_test[0], self.torch.zeros(4)))
+        self.assertEqual(len(self.model.lm_head._forward_pre_hooks), 0)
+        self.assertTrue(all(math.isfinite(v) for row in result['updates'] for v in row.values() if isinstance(v, float)))
+
+    def test_values_align_with_pre_action_hidden_states(self):
+        from training.objective import completion_statistics
+        torch = self.torch
+        with torch.no_grad():
+            self.policy.value_head.weight.fill_(1.)
+            self.policy.value_head.bias.zero_()
+        _, values = completion_statistics(self.model, [0, 1], [2, 3], self.policy.value_head)
+        expected = self.model.embedding(torch.tensor([1, 2])).sum(-1)
+        self.assertTrue(torch.allclose(values, expected))
+        self.assertEqual(len(self.model.lm_head._forward_pre_hooks), 0)
+
+    def test_value_clipping_has_the_expected_gradient(self):
+        from training.objective import clipped_value_loss
+        torch = self.torch
+        value = torch.tensor([.5], requires_grad=True)
+        loss = clipped_value_loss(value, torch.tensor([0.]), torch.tensor([1.]), .2)
+        self.assertAlmostEqual(float(loss.detach()), .32, places=6)
+        loss.sum().backward(); self.assertEqual(float(value.grad), 0.)
+
+    def test_grpo_zero_variance_skips_but_ppo_still_learns_values(self):
+        for episode in self.episodes:
+            episode['reward'] = .5; episode['steps'][0]['transition']['reward'] = .5
+        optimizer = self.optimizer()
+        skipped = update_group(self.policy, optimizer, self.episodes, SETTINGS, algorithm=algorithm('grpo'))
+        self.assertEqual(skipped['reason'], 'zero_group_variance'); self.assertEqual(self.policy.version, 0)
+        learned = update_group(self.policy, optimizer, self.episodes, SETTINGS, algorithm=algorithm())
+        self.assertEqual(learned['optimizer_steps'], 2)
+
+    def test_minibatches_reuse_fixed_old_statistics_and_advance_versions(self):
+        frozen_old = copy.deepcopy(self.episodes)
+        selected = algorithm(); selected['minibatch_episodes'] = 1
+        result = update_group(self.policy, self.optimizer(), self.episodes, SETTINGS, algorithm=selected, seed=33)
+        self.assertEqual(result['optimizer_steps'], 4); self.assertEqual(self.policy.version, 4)
+        self.assertEqual(self.episodes, frozen_old)
+        with self.assertRaisesRegex(ValueError, 'Off-policy'):
+            update_group(self.policy, self.optimizer(), self.episodes, SETTINGS, algorithm=selected)
+
+    def test_eval_and_invalid_critic_buffers_are_rejected_before_update(self):
+        self.episodes[0]['split'] = 'eval'
+        with self.assertRaisesRegex(ValueError, 'Evaluation'): update_group(self.policy, self.optimizer(), self.episodes, SETTINGS, algorithm=algorithm())
+        self.episodes[0]['split'] = 'train'
+        self.episodes[0]['steps'][0]['sample']['old_values'] = [math.nan, 0.]
+        with self.assertRaisesRegex(ValueError, 'value'): validate_group(self.episodes, 2)
+
+    def test_budget_failure_never_starts_optimizer_step(self):
+        optimizer = self.optimizer(); before = self.model.lora_test.detach().clone()
+        with self.assertRaises(InfrastructureError) as caught:
+            update_group(self.policy, optimizer, self.episodes, SETTINGS, deadline=time.monotonic()-1, algorithm=algorithm())
+        self.assertEqual(caught.exception.applied_optimizer_steps, 0)
+        self.assertTrue(self.torch.equal(before, self.model.lora_test)); self.assertEqual(self.policy.version, 0)
+
+    def test_partial_update_failure_records_actual_progress(self):
+        optimizer = self.optimizer(); original = optimizer.step; steps = 0
+        def fail_second(*args, **kwargs):
+            nonlocal steps
+            steps += 1
+            if steps == 2: raise RuntimeError('test optimizer failure')
+            return original(*args, **kwargs)
+        optimizer.step = fail_second
+        with self.assertRaisesRegex(RuntimeError, 'test optimizer failure') as caught:
+            update_group(self.policy, optimizer, self.episodes, SETTINGS, algorithm=algorithm())
+        self.assertEqual(caught.exception.applied_optimizer_steps, 1)
+        self.assertTrue(caught.exception.update_state_uncertain); self.assertEqual(self.policy.version, 1)
+
+    def test_checkpoint_roundtrip_restores_critic_optimizer_rng_and_next_group(self):
+        from training.checkpoint import save_checkpoint, restore_checkpoint
+        from training.config import read_config
+        from training.policy import HFPolicy
+        from unittest.mock import patch
+        torch = self.torch
+        policy = self.policy; optimizer = self.optimizer()
+        update_group(policy, optimizer, self.episodes, SETTINGS, algorithm=algorithm())
+        # Test-only serialization callbacks: exercise complete boundary/RNG logic
+        # without claiming to load real Qwen/PEFT weights.
+        def save(directory):
+            directory.mkdir(); torch.save(policy.model.state_dict(), directory/'actor.pt')
+            torch.save(policy.value_head.state_dict(), directory/'value_head.pt')
+        def load(directory):
+            policy.model.load_state_dict(torch.load(directory/'actor.pt', weights_only=True))
+            policy.value_head.load_state_dict(torch.load(directory/'value_head.pt', weights_only=True))
+            policy.version = json.loads((directory.parent/'checkpoint.json').read_text())['policy_version']
+        policy.save = save; policy.load_training_adapter = load
+        config = read_config(ROOT/'configs/rl/train-actor-ppo-qwen35.json')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            expected = copy.deepcopy(policy.model.state_dict()); critic = copy.deepcopy(policy.value_head.state_dict())
+            save_checkpoint(root, policy, optimizer, config, 'interface', 1)
+            expected_random = (random.random(), torch.rand(1).item())
+            with torch.no_grad(): policy.model.lora_test.add_(2); policy.value_head.weight.add_(3)
+            policy.version = 99
+            with patch('training.checkpoint.local_path', lambda value: Path(value) if Path(value).is_absolute() else ROOT/value):
+                start = restore_checkpoint(root, policy, optimizer, config, 'interface')
+            self.assertEqual(start, 1); self.assertEqual(policy.version, 2)
+            self.assertEqual((random.random(), torch.rand(1).item()), expected_random)
+            for name, value in expected.items(): self.assertTrue(torch.equal(value, policy.model.state_dict()[name]))
+            for name, value in critic.items(): self.assertTrue(torch.equal(value, policy.value_head.state_dict()[name]))
+            self.assertTrue(optimizer.state)
+            (root/'adapter/actor.pt').write_bytes(b'corrupted')
+            with patch('training.checkpoint.local_path', lambda value: Path(value) if Path(value).is_absolute() else ROOT/value):
+                with self.assertRaisesRegex(ValueError, 'mismatch'): restore_checkpoint(root, policy, optimizer, config, 'interface')
+
+    @unittest.skipUnless(importlib.util.find_spec('transformers') and importlib.util.find_spec('peft'), 'Transformers/PEFT integration dependencies required')
+    def test_tiny_random_qwen_peft_ppo_and_production_adapter_reload(self):
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        from peft import LoraConfig, get_peft_model
+        from training.policy import HFPolicy
+        from training.objective import completion_statistics
+        from training.checkpoint import save_checkpoint, restore_checkpoint
+        torch = self.torch
+        config = Qwen3Config(vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=32, attention_dropout=0.)
+        model = Qwen3ForCausalLM(config); model.requires_grad_(False)
+        model = get_peft_model(model, LoraConfig(r=2, lora_alpha=4, target_modules=['q_proj', 'v_proj'], task_type='CAUSAL_LM'))
+        model.eval()
+        policy = HFPolicy.__new__(HFPolicy)
+        policy.model = model; policy.value_head = torch.nn.Linear(32, 1)
+        torch.nn.init.zeros_(policy.value_head.weight); torch.nn.init.zeros_(policy.value_head.bias)
+        policy.trainable = True; policy.version = 0; policy.config = {'test_only_random_model': True}
+        policy.metadata = {'model': 'test-only-random-Qwen3', 'revision': 'test-only', 'quantization': 'none',
+            'lora_targets': ['q_proj', 'v_proj'], 'lora_r': 2, 'lora_alpha': 4}
+        # Tokenizer is not used in this scoring/adapter test; mark that explicitly.
+        policy.tokenizer = SimpleNamespace(save_pretrained=lambda path: (Path(path)/'test-tokenizer-marker.txt').write_text('No tokenizer used by this test'))
+        episodes = copy.deepcopy(self.episodes)
+        for episode in episodes:
+            sample = episode['steps'][0]['sample']
+            with torch.no_grad(): old, values = completion_statistics(model, sample['prompt_ids'], sample['completion_ids'], policy.value_head)
+            sample['old_logprobs'] = old.tolist(); sample['old_values'] = values.tolist()
+        optimizer = torch.optim.AdamW(trainable_parameters(policy), lr=.001)
+        result = update_group(policy, optimizer, episodes, {**SETTINGS, 'epochs_per_group': 1}, algorithm=algorithm())
+        self.assertEqual(result['optimizer_steps'], 1)
+        expected = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
+        saved_head = copy.deepcopy(policy.value_head.state_dict())
+        run_config = read_config(ROOT/'configs/rl/train-actor-ppo-qwen35.json'); run_config['policy'] = policy.config
+        with tempfile.TemporaryDirectory(prefix='cpu-peft-test-', dir=ROOT/'runs') as temporary:
+            directory = Path(temporary)
+            save_checkpoint(directory, policy, optimizer, run_config, 'test-interface', 1)
+            with torch.no_grad():
+                for p in trainable_parameters(policy): p.zero_()
+            restore_checkpoint(directory, policy, optimizer, run_config, 'test-interface')
+            for name, p in model.named_parameters():
+                if name in expected:
+                    self.assertTrue(p.requires_grad); self.assertTrue(torch.equal(p, expected[name]))
+            for name, tensor in saved_head.items(): self.assertTrue(torch.equal(tensor, policy.value_head.state_dict()[name]))
+            with torch.no_grad():
+                for p in trainable_parameters(policy): p.zero_()
+            # Actor-only evaluation can consume a PPO checkpoint without a critic.
+            policy.trainable = False; policy.value_head = None
+            policy.load_evaluation_adapter(directory/'adapter')
+            self.assertFalse(any(p.requires_grad for p in model.parameters()))
+            for name, p in model.named_parameters():
+                if name in expected: self.assertTrue(torch.equal(p, expected[name]))
+
+    def test_trainer_dispatch_checkpoint_and_resume_with_test_only_collector(self):
+        from training.trainer import run
+        from training.interface import interface_manifest
+        from unittest.mock import patch
+        torch = self.torch
+        policy = self.policy
+        config = read_config(ROOT/'configs/rl/train-actor-ppo-qwen35.json')
+        config.update(max_groups=1, group_size=2, task_ids=['inventory-sort'])
+        policy.config = config['policy']
+        env = SimpleNamespace(spec={'tools': []})
+        contract = interface_manifest(policy.config, [])
+        collected = []
+        def collect(*args, **kwargs):
+            from training.objective import completion_statistics
+            episode = copy.deepcopy(self.episodes[len(collected)%2]); collected.append(args[2])
+            episode.update(task_id=args[2], policy_version=policy.version, interface_sha256=contract['sha256'])
+            sample = episode['steps'][0]['sample']; sample['policy_version'] = policy.version
+            with torch.no_grad(): probs, values = completion_statistics(policy.model, sample['prompt_ids'], sample['completion_ids'], policy.value_head)
+            sample.update(old_logprobs=probs.tolist(), old_values=values.tolist())
+            return episode
+        def save(path):
+            path.mkdir(); torch.save(policy.model.state_dict(), path/'actor.pt')
+            torch.save(policy.value_head.state_dict(), path/'value_head.pt')
+        def load(path):
+            policy.model.load_state_dict(torch.load(path/'actor.pt', weights_only=True))
+            policy.value_head.load_state_dict(torch.load(path/'value_head.pt', weights_only=True))
+            policy.version = json.loads((path.parent/'checkpoint.json').read_text())['policy_version']
+        policy.save = save; policy.load_training_adapter = load
+        with tempfile.TemporaryDirectory(prefix='cpu-trainer-test-', dir=ROOT/'runs') as temporary:
+            root = Path(temporary)
+            first = root/'first'; first.mkdir()
+            with patch('training.trainer.collect_episode', collect):
+                result = run(config, policy, env, first, train=True)
+            self.assertEqual(len(collected), 2); self.assertEqual(result['optimizer_steps'], 2)
+            self.assertTrue((first/'group-0000/checkpoint.json').is_file())
+            config['max_groups'] = 2
+            resumed = root/'resumed'; resumed.mkdir()
+            with patch('training.trainer.collect_episode', collect):
+                result = run(config, policy, env, resumed, train=True, resume=first/'group-0000')
+            self.assertEqual(result['start_group'], 1); self.assertEqual(len(collected), 4)
+            self.assertEqual(policy.version, 4); self.assertTrue((resumed/'group-0001/checkpoint.json').is_file())
+            policy.trainable = False
+            evaluated = root/'evaluation'; evaluated.mkdir(); before = policy.version
+            with patch('training.trainer.collect_episode', collect):
+                result = run({**config, 'max_groups': 1}, policy, env, evaluated, train=False)
+            self.assertEqual(result['optimizer_steps'], 0); self.assertEqual(policy.version, before)
+            self.assertFalse((evaluated/'group-0000/checkpoint.json').exists())
+
+
+if __name__ == '__main__': unittest.main()

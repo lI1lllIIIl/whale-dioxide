@@ -81,3 +81,7 @@ node src/cli.ts run --config configs/text-wood-to-table.json --run-dir runs/agen
 已添加[背包、箱子、耐久度与交接接口](docs/inventory-handoff.md)，可按具体槽位选择同名工具，并返回带真实观察和工具记录的交接包。
 
 Actor 场景集包含 14 类任务及 train/eval 变体，覆盖导航、材料、合成熔炼、背包箱子、真实 bot/低耐久干扰和有证据的交接；定义、重置与验收入口见 [Actor 任务场景](docs/actor-scenarios.md)。
+
+## 三模式 Harness
+
+Python 实现独立的任务／思考／中断状态机，各模式拥有独立上下文、模型配置和工具清单，通过 `switch_mode` 显式切换；TypeScript 仅保留游戏工具执行和 JSONL 接口。提示词和切换参数的领域设计留待后续；原有单 actor 与 GRPO 入口继续独立使用。设计、隔离规则及运行方法见 [Harness 设计](docs/harness/design.md)。
