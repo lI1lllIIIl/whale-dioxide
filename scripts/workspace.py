@@ -14,7 +14,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_DIRS = ("configs", "docs", "notebooks", "scripts", "templates", "src", "tests", "plans", "legacy", "environments", "training", "harness")
+SOURCE_DIRS = ("configs", "docs", "notebooks", "scripts", "templates", "src", "tests", "plans", "legacy", "environments", "training", "harness", "stage1")
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
 
 

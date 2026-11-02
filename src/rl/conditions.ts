@@ -10,6 +10,11 @@ function subset(expected: any, actual: any): boolean {
 function at(a: any, b: any) { return a && b && a.x === b.x && a.y === b.y && a.z === b.z }
 export function conditionMet(condition: Condition, initial: WorldState, state: WorldState, attempts: Attempt[]): boolean {
   switch (condition.kind) {
+    case 'confirmed_kill': return attempts.some(attempt => {
+      const data = (attempt.result.data as any)?.result
+      return ['attack_entity', 'ranged_attack'].includes(attempt.result.tool) && attempt.result.status === 'succeeded' &&
+        data?.target_name === condition.entity && data?.death_confirmed === true
+    })
     case 'inventory_gain': return (state.inventory[condition.item] ?? 0) - (initial.inventory[condition.item] ?? 0) >= condition.count
     case 'inventory_count': return (state.inventory[condition.item] ?? 0) === condition.count
     case 'at_position': return Math.hypot(Math.floor(state.position.x) - condition.position.x, Math.floor(state.position.y) - condition.position.y, Math.floor(state.position.z) - condition.position.z) <= condition.range

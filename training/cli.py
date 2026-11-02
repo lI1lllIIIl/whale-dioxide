@@ -12,7 +12,9 @@ def validate(config):
     subprocess.run(['node', str(ROOT / 'src/rl/check.ts'), str(local_path(config['environment'])),
                     str(local_path(config['tasks']))], cwd=ROOT, check=True)
     from .interface import interface_manifest
-    tools = json.loads(subprocess.check_output(['node', str(ROOT / 'scripts/tool_contract.ts'), 'spec'], cwd=ROOT, text=True))
+    stage1 = [identifier.startswith('stage1-') for identifier in config['task_ids']]
+    if any(stage1) and not all(stage1): raise ValueError('Do not mix stage-one and legacy policy interfaces')
+    tools = json.loads(subprocess.check_output(['node', str(ROOT / 'scripts/tool_contract.ts'), 'spec-stage1' if all(stage1) else 'spec'], cwd=ROOT, text=True))
     return interface_manifest(config['policy'], tools)
 
 

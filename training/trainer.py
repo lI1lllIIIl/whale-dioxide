@@ -41,7 +41,8 @@ def run(config, policy, environment, directory, train=False, resume=None):
                             'reason': transition['reason']}), flush=True)
                 episode = collect_episode(environment, policy, task_id, config['split'],
                     config['seed'] + index * 100000 + member * 1000, deadline,
-                    reference=bool(config['optimizer']['kl_beta']), on_progress=progress)
+                    reference=bool(config['optimizer']['kl_beta']), on_progress=progress,
+                    **({'scenario_seed': config['seed']+index} if task_id.startswith('stage1-') else {}))
                 episodes.append(episode)
                 (group_dir / f'episode-{member:03d}.json').write_text(json.dumps(episode, ensure_ascii=False) + '\n')
             validate_group(episodes, config['group_size'])
@@ -52,6 +53,9 @@ def run(config, policy, environment, directory, train=False, resume=None):
                       'successes': sum(episode['success'] for episode in episodes), **update}
             result['handoffs'] = sum(episode['reason'] == 'handoff_requested' for episode in episodes)
             result['accepted_handoffs'] = sum(episode.get('handoff_accepted', False) for episode in episodes)
+            result['thinking_requests'] = sum(episode['reason'] == 'thinking_requested' for episode in episodes)
+            result['accepted_thinking'] = sum(episode.get('thinking_accepted', False) for episode in episodes)
+            if task_id.startswith('stage1-'): result['instance_id'] = episodes[0]['instance_id']
             (group_dir / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
             if train:
                 save_checkpoint(group_dir, policy, optimizer, config, episodes[0]['interface_sha256'], index+1)

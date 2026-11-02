@@ -85,3 +85,5 @@ Actor 场景集包含 14 类任务及 train/eval 变体，覆盖导航、材料�
 ## 三模式 Harness
 
 Python 实现独立的任务／思考／中断状态机，各模式拥有独立上下文、模型配置和工具清单，通过 `switch_mode` 显式切换；TypeScript 仅保留游戏工具执行和 JSONL 接口。提示词和切换参数的领域设计留待后续；原有单 actor 与 GRPO 入口继续独立使用。设计、隔离规则及运行方法见 [Harness 设计](docs/harness/design.md)。
+
+第一阶段的[六类参数化任务生成器](docs/stage1/tasks.md)按组固定实例 seed，支持可完成、恢复与有证据的受阻转入思考模式；紧急中断避险留待后续阶段。

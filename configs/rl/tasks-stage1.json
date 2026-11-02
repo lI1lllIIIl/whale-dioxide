@@ -1,0 +1,381 @@
+{
+  "schema_version": 2,
+  "tasks": [
+    {
+      "id": "stage1-navigation",
+      "scenario": "stage1-navigation",
+      "goal": "Reach within 1 block of the gold marker at (-24, 100, -4) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "variants": {
+        "train": {
+          "goal": "Reach within 1 block of the gold marker at (-24, 100, -4) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": -24,
+                "y": 100,
+                "z": -4
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": {
+            "reason": "path_blocked",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "navigate",
+                "status": "failed",
+                "error_code": null,
+                "arguments": {
+                  "position": {
+                    "x": -24,
+                    "y": 100,
+                    "z": -4
+                  },
+                  "range": 1
+                }
+              }
+            ]
+          }
+        },
+        "eval": {
+          "goal": "Reach within 1 block of the gold marker at (44, 100, -10) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": 44,
+                "y": 100,
+                "z": -10
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 90000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "stage1-gathering",
+      "scenario": "stage1-gathering",
+      "goal": "Acquire 2 new cobblestone from the available resource blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "variants": {
+        "train": {
+          "goal": "Acquire 2 new cobblestone from the available resource blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "cobblestone",
+              "count": 2
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Acquire 4 new birch_log from the available resource blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "birch_log",
+              "count": 4
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 90000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "stage1-production",
+      "scenario": "stage1-production",
+      "goal": "Craft 3 new crafting_table using available materials; a chest is at (-30, 100, 2). Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "variants": {
+        "train": {
+          "goal": "Craft 3 new crafting_table using available materials; a chest is at (-30, 100, 2). Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "crafting_table",
+              "count": 3
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Place your owned crafting table and produce 1 new wooden_pickaxe using the chest at (50, 100, -2). Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "wooden_pickaxe",
+              "count": 1
+            },
+            {
+              "kind": "tool_result",
+              "tool": "place_nearby",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "crafting_table"
+              }
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 90000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "stage1-inventory",
+      "scenario": "stage1-inventory",
+      "goal": "Put exactly 1 oak_planks in player slot 11 and leave 1 in slot 37. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "variants": {
+        "train": {
+          "goal": "Put exactly 1 oak_planks in player slot 11 and leave 1 in slot 37. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "slot_item",
+              "slot": 37,
+              "item": "oak_planks",
+              "count": 1,
+              "min_durability": 0
+            },
+            {
+              "kind": "slot_item",
+              "slot": 11,
+              "item": "oak_planks",
+              "count": 1,
+              "min_durability": 0
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Deposit exactly 4 jungle_planks in the chest at (50, 100, -2), keeping 4 in inventory. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "container_count",
+              "position": {
+                "x": 50,
+                "y": 100,
+                "z": -2
+              },
+              "item": "jungle_planks",
+              "count": 4
+            },
+            {
+              "kind": "inventory_count",
+              "item": "jungle_planks",
+              "count": 4
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 90000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "stage1-combat",
+      "scenario": "stage1-combat",
+      "goal": "Defeat the cow at the gold marker (-25, 100, 0). Inspect the marker if no target is visible. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "variants": {
+        "train": {
+          "goal": "Defeat the cow at the gold marker (-25, 100, 0). Inspect the marker if no target is visible. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "confirmed_kill",
+              "entity": "cow"
+            }
+          ],
+          "handoff_rule": {
+            "reason": "missing_resources",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "navigate",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {
+                  "position": {
+                    "x": -25,
+                    "y": 100,
+                    "z": 0
+                  },
+                  "range": 1
+                }
+              },
+              {
+                "kind": "tool_result",
+                "tool": "observe",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {}
+              }
+            ]
+          }
+        },
+        "eval": {
+          "goal": "Defeat the pig at the gold marker (48, 100, -7). Inspect the marker if no target is visible. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "confirmed_kill",
+              "entity": "pig"
+            }
+          ],
+          "handoff_rule": {
+            "reason": "missing_resources",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "navigate",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {
+                  "position": {
+                    "x": 48,
+                    "y": 100,
+                    "z": -7
+                  },
+                  "range": 1
+                }
+              },
+              {
+                "kind": "tool_result",
+                "tool": "observe",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {}
+              }
+            ]
+          }
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 90000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "stage1-interaction",
+      "scenario": "stage1-interaction",
+      "goal": "Activate the lever at (-30, 100, -2) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "variants": {
+        "train": {
+          "goal": "Activate the lever at (-30, 100, -2) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "tool_result",
+              "tool": "interact",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "position": {
+                  "x": -30,
+                  "y": 100,
+                  "z": -2
+                }
+              }
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Activate the lever at (46, 100, -2) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "conditions": [
+            {
+              "kind": "tool_result",
+              "tool": "interact",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "position": {
+                  "x": 46,
+                  "y": 100,
+                  "z": -2
+                }
+              }
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 90000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    }
+  ]
+}

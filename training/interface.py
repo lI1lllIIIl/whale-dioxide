@@ -9,6 +9,12 @@ INSTRUCTIONS = (ROOT/'configs/policy/system-prompt.txt').read_text().strip()
 MAX_GENERATION_SECONDS = 110
 
 
+def instructions(specs):
+    if any(spec.get('function', spec).get('name') == 'switch_mode' for spec in specs):
+        return (ROOT/'configs/policy/stage1-system-prompt.txt').read_text().strip()
+    return INSTRUCTIONS
+
+
 def model_tools(specs):
     tools=[]
     for spec in specs:
@@ -19,7 +25,7 @@ def model_tools(specs):
 
 
 def interface_manifest(policy_config, specs):
-    contract={'version':1,'policy':copy.deepcopy(policy_config),'system_prompt':INSTRUCTIONS,
+    contract={'version':1,'policy':copy.deepcopy(policy_config),'system_prompt':instructions(specs),
               'tools':model_tools(specs),'enable_thinking':False,'repetition_penalty':1.0,
               'max_generation_seconds':MAX_GENERATION_SECONDS,'observation_encoding':'json-compact-v1',
               'history_encoding':'goal-and-tool-results-v1'}
@@ -62,7 +68,7 @@ def sample_decision(policy, goal, state, specs, seed, history=(), reference=Fals
     current={'role':'user','content':json.dumps({'goal':goal,'state':state},ensure_ascii=False,separators=(',',':'))}
     retained=[compact_turn(turn) for turn in history[-policy.config['history_turns']:]]
     while True:
-        messages=[{'role':'system','content':INSTRUCTIONS},
+        messages=[{'role':'system','content':instructions(specs)},
                   *[message for turn in retained for message in turn],current]
         try:
             prompt_ids=policy.encode(messages,tools)

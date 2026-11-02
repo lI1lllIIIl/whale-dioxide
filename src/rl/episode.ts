@@ -2,10 +2,11 @@ import type { Config } from '../config.ts'
 import type { GamePort, Log, ToolResult, WorldState } from '../contracts.ts'
 import { Scheduler } from '../runtime/scheduler.ts'
 import { ActionError, failure } from '../runtime/errors.ts'
-import { callTool } from '../tools.ts'
+import { callTool, validate } from '../tools.ts'
 import { RewardTracker } from './reward.ts'
 import type { Task } from './tasks.ts'
 import { handoffRequest, handoffPacket } from '../runtime/handoff.ts'
+import { isStage1, switchModeSpec } from './stage1.ts'
 
 export class Episode {
   game: GamePort; task: Task; config: Config; log: Log; now: () => number
@@ -43,8 +44,22 @@ export class Episode {
       this.steps++
       if (rejectReason) result = { call_id: id, tool, status: 'failed', started_at: new Date().toISOString(), elapsed_ms: 0,
         error: { code: 'invalid_model_action', message: rejectReason } }
-      else if (!stop) result = await callTool(this.game, this.scheduler, id, tool, args, this.task.tool_timeout_ms,
-        AbortSignal.any([this.controller.signal, this.game.signal]))
+      else if (!stop) {
+        if (isStage1(this.task) && ['switch_mode', 'handoff'].includes(tool)) {
+          try {
+            if (tool === 'handoff') throw new ActionError('unknown_tool', 'Use switch_mode in phase-one tasks')
+            validate(switchModeSpec.parameters, args)
+            const a = args as { mode: string; payload: string | null }
+            if (a.mode !== 'thinking') throw new ActionError('unsupported_mode', 'Only thinking transitions are enabled in phase one')
+            this.game.stop()
+            result = { call_id: id, tool, status: 'succeeded', started_at: new Date().toISOString(), elapsed_ms: 0,
+              data: { result: { kind: 'mode_switch', from: 'task', to: 'thinking', payload: a.payload } } }
+          } catch (error) {
+            result = { call_id: id, tool, status: 'failed', started_at: new Date().toISOString(), elapsed_ms: 0, error: failure(error) }
+          }
+        } else result = await callTool(this.game, this.scheduler, id, tool, args, this.task.tool_timeout_ms,
+          AbortSignal.any([this.controller.signal, this.game.signal]))
+      }
     }
     try { state = this.game.observe() } catch { state = null }
     // A disconnected/poisoned session cannot supply valid success evidence.
@@ -55,14 +70,15 @@ export class Episode {
     const truncated = expired() || this.steps >= this.task.max_steps
     const request = handoffRequest(result)
     const handedOff = request && state && !dead ? handoffPacket(request, state, this.history) : null
-    const scored = this.tracker.update(state, this.now(), dead || stop || truncated || Boolean(handedOff), Boolean(rejectReason || (result && result.status !== 'succeeded')), result, args, request)
-    const terminated = scored.success || dead || stop || Boolean(handedOff)
-    const reason = scored.success ? 'goal_satisfied' : dead ? 'environment_terminated' : handedOff ? 'handoff_requested' : stop ? 'policy_finished' :
+    const switched = result?.tool === 'switch_mode' && result.status === 'succeeded' && state && !dead ? (result.data as any).result : null
+    const scored = this.tracker.update(state, this.now(), dead || stop || truncated || Boolean(handedOff || switched), Boolean(rejectReason || (result && result.status !== 'succeeded')), result, args, request, Boolean(switched))
+    const terminated = scored.success || dead || stop || Boolean(handedOff || switched)
+    const reason = scored.success ? 'goal_satisfied' : dead ? 'environment_terminated' : switched ? 'thinking_requested' : handedOff ? 'handoff_requested' : stop ? 'policy_finished' :
       truncated ? (expired() ? 'wall_budget' : 'step_budget') : 'continue'
     this.ended = terminated || truncated
     if (this.ended) { clearTimeout(this.timer); this.game.stop() }
     const transition = { observation: state, ...scored, terminated, truncated: truncated && !terminated, reason,
-      handoff: handedOff,
+      handoff: handedOff, mode_switch: switched,
       environment_error: abortError,
       step: this.steps, elapsed_ms: this.now() - this.started, tool_result: result }
     this.log('rl_transition', transition)

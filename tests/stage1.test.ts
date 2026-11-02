@@ -1,0 +1,92 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { readConfig } from '../src/config.ts'
+import { parseTasks, effectiveTask } from '../src/rl/tasks.ts'
+import { Episode } from '../src/rl/episode.ts'
+import { RewardTracker } from '../src/rl/reward.ts'
+import { conditionMet } from '../src/rl/conditions.ts'
+import { stage1Tools } from '../src/rl/stage1.ts'
+import { toolSpecs } from '../src/tools.ts'
+import type { GamePort, WorldState, ToolResult } from '../src/contracts.ts'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const generated = spawnSync('python3', ['-c', `import json
+from stage1.generator import FAMILIES,generate,task
+print(json.dumps([dict(spec=s,task=task(f,split=split,spec=s)) for f in FAMILIES for split in ['train','eval'] for seed in range(4) for outcome in ['solvable','blocked'] for s in [generate(f,split,seed,outcome)]]))`], { cwd: root, encoding: 'utf8', maxBuffer: 10000000 })
+assert.equal(generated.status, 0, generated.stderr)
+const cases = JSON.parse(generated.stdout)
+const config = await readConfig(fileURLToPath(new URL('../configs/rl/environment-stage1.json', import.meta.url)))
+function state(): WorldState { return { connected: true, observed_at: '', tick: 0, version: '1.20.4', dimension: 'overworld',
+  position: { x: 48.5, y: 100, z: .5 }, health: 20, food: 20, inventory: {}, held_item: null,
+  known_blocks: [], nearby_entities: [], time_of_day: 6000 } }
+const r = (tool: string, status: ToolResult['status'], args: any, code?: string) => ({
+  arguments: args, result: { call_id: 'test', tool, status, started_at: '', elapsed_ms: 0,
+    ...(code ? { error: { code, message: 'Test-only failure' } } : {}) } as ToolResult,
+})
+function port(): GamePort {
+  const unused = async () => { throw new Error('Unexpected game mutation') }
+  return { signal: new AbortController().signal, observe: state, findBlocks: () => [], navigate: unused,
+    collect: unused, craft: unused, place: unused, equip: unused, interact: unused, stop: () => {}, disconnect: () => {} }
+}
+
+test('generated cases across all families/splits pass the actual task schema', () => {
+  for (const sample of cases) {
+    parseTasks({ schema_version: 2, tasks: [sample.task] })
+    assert.equal(sample.spec.family, sample.task.id.replace('stage1-', ''))
+  }
+  assert.equal(stage1Tools(toolSpecs).filter(t => t.name === 'switch_mode').length, 1)
+  assert.equal(stage1Tools(toolSpecs).some(t => t.name === 'handoff'), false)
+})
+
+test('only genuine blocker evidence accepts thinking; solvable instances reject early exits', () => {
+  for (const sample of cases) {
+    const task = effectiveTask(sample.task, sample.spec.split), initial = state()
+    const tracker = new RewardTracker(task, initial, 0)
+    const early = tracker.update(initial, 1, true, false, undefined, {}, null, true)
+    assert.equal(early.thinking_accepted, false)
+    if (sample.spec.outcome !== 'blocked') continue
+    for (const evidence of task.handoff_rule!.evidence) {
+      assert.equal(evidence.kind, 'tool_result')
+      const e = evidence as any
+      const attempt = r(e.tool, e.status, e.arguments, e.error_code ?? undefined)
+      tracker.update(initial, 2, false, attempt.result.status !== 'succeeded', attempt.result, attempt.arguments)
+    }
+    const accepted = tracker.update(initial, 3, true, false, undefined, {}, null, true)
+    assert.equal(accepted.thinking_accepted, true)
+    assert.equal(accepted.success, false)
+    assert.equal(accepted.components.thinking, 1)
+  }
+})
+
+test('thinking switch is terminal and deduplicated without executing a thinking model', async () => {
+  const sample = cases.find((c: any) => c.spec.family === 'navigation' && c.spec.split === 'eval' && c.spec.outcome === 'blocked')
+  const task = effectiveTask(sample.task, 'eval')
+  const episode = new Episode(port(), task, config, () => {}, () => 0)
+  try {
+    const invalid = await episode.step('interrupt', 'switch_mode', { mode: 'interrupt', payload: null })
+    assert.equal(invalid.terminated, false); assert.equal(invalid.tool_result.error.code, 'unsupported_mode')
+    const old = await episode.step('old', 'handoff', {})
+    assert.equal(old.tool_result.error.code, 'unknown_tool')
+    const end = await episode.step('switch', 'switch_mode', { mode: 'thinking', payload: null })
+    assert.equal(end.reason, 'thinking_requested'); assert.equal(end.terminated, true)
+    assert.equal(end.success, false); assert.equal(end.thinking_accepted, false)
+    assert.deepEqual(end.mode_switch, { kind: 'mode_switch', from: 'task', to: 'thinking', payload: null })
+    assert.deepEqual(await episode.step('switch', 'switch_mode', { mode: 'thinking', payload: null }), end)
+    await assert.rejects(episode.step('late', 'observe', {}), /closed/)
+  } finally { episode.close() }
+})
+
+test('combat success requires the assigned species and server death confirmation', () => {
+  const before = state(), after = state()
+  const attempt = r('attack_entity', 'succeeded', { entity_id: 1 })
+  attempt.result.data = { result: { target_name: 'cow', death_confirmed: false } }
+  const condition = { kind: 'confirmed_kill', entity: 'cow' } as const
+  assert.equal(conditionMet(condition, before, after, [attempt]), false)
+  ;(attempt.result.data as any).result.death_confirmed = true
+  assert.equal(conditionMet(condition, before, after, [attempt]), true)
+  assert.equal(conditionMet({ ...condition, entity: 'pig' }, before, after, [attempt]), false)
+  attempt.result.status = 'failed'
+  assert.equal(conditionMet(condition, before, after, [attempt]), false)
+})

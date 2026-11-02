@@ -10,6 +10,7 @@ export type Condition =
   | { kind: 'held_item'; item: string; min_durability: number }
   | { kind: 'container_count'; position: { x: number; y: number; z: number }; item: string; count: number }
   | { kind: 'tool_result'; tool: string; status: 'succeeded' | 'failed'; error_code: string | null; arguments: Record<string, unknown> }
+  | { kind: 'confirmed_kill'; entity: string }
 export type Variant = { goal: string; conditions: Condition[]; handoff_rule: { reason: string; evidence: Condition[] } | null }
 
 export type Milestone = { id: string; items: string[]; count: number; weight: number }
@@ -34,6 +35,7 @@ const milestoneSchema = object({ id: text, count: integer(1, 4096), weight: numb
 const safeId = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/
 const position = object({ x: integer(-30000000, 30000000), y: integer(-2048, 2048), z: integer(-30000000, 30000000) })
 const conditionSchemas: Record<Condition['kind'], Schema> = {
+  confirmed_kill: object({ kind: { type: 'string', enum: ['confirmed_kill'] }, entity: text }),
   inventory_gain: object({ kind: { type: 'string', enum: ['inventory_gain'] }, item: text, count: integer(1, 64) }),
   inventory_count: object({ kind: { type: 'string', enum: ['inventory_count'] }, item: text, count: integer(0, 4096) }),
   at_position: object({ kind: { type: 'string', enum: ['at_position'] }, position, range: number(0, 3) }),

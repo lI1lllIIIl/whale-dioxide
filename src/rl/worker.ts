@@ -1,7 +1,8 @@
 // JSONL stdio bridge. Starting this process alone never starts Minecraft or connects a bot.
 import { createInterface } from 'node:readline'
 import { readConfig } from '../config.ts'
-import { readTasks, effectiveTask, type Task } from './tasks.ts'
+import { readTasks, effectiveTask, parseTasks, type Task } from './tasks.ts'
+import { isStage1, stage1Tools } from './stage1.ts'
 import { Episode } from './episode.ts'
 import { toolSpecs } from '../tools.ts'
 import { failure } from '../runtime/errors.ts'
@@ -11,6 +12,8 @@ const [configFile, tasksFile] = process.argv.slice(2)
 if (!configFile || !tasksFile) throw new Error('Usage: node src/rl/worker.ts CONFIG TASKS')
 const config = await readConfig(configFile)
 const catalogue = await readTasks(tasksFile)
+const tools = catalogue.tasks.every(isStage1) ? stage1Tools(toolSpecs) : toolSpecs
+if (catalogue.tasks.some(isStage1) && !catalogue.tasks.every(isStage1)) throw new Error('Do not mix phase-one and legacy task interfaces')
 let episode: Episode | null = null
 let connecting: GamePort | null = null
 let preparedTask: Task | null = null
@@ -24,27 +27,33 @@ async function begin() {
   await game.refreshInventory()
   for (const name of ['oak_log', 'birch_log', 'stone', 'coal_ore', 'iron_ore', 'crafting_table', 'furnace', 'chest', 'barrel', 'gold_block']) game.findBlocks(name, config.observation.radius, 2)
   episode = new Episode(game, preparedTask, config, log); connecting = null; preparedTask = null
-  return { observation: episode.observation(), task: episode.task, tools: toolSpecs }
+  return { observation: episode.observation(), task: episode.task, tools }
 }
 async function request(message: any) {
   switch (message.method) {
-    case 'spec': return { tools: toolSpecs, tasks: catalogue.tasks }
+    case 'spec': return { tools, tasks: catalogue.tasks }
     case 'connect': {
       if (episode || connecting) throw new Error('Close previous episode before reset')
-      const task = catalogue.tasks.find(task => task.id === message.task_id)
+      let task = catalogue.tasks.find(task => task.id === message.task_id)
       if (!task) throw new Error('Unknown task')
+      if (message.task_override !== undefined) {
+        const replacement = parseTasks({ schema_version: 2, tasks: [message.task_override] }).tasks[0]
+        if (!isStage1(task) || replacement.id !== task.id || replacement.scenario !== task.scenario ||
+            JSON.stringify(replacement.fixtures) !== JSON.stringify(task.fixtures)) throw new Error('Invalid generated task override')
+        task = replacement
+      } else if (isStage1(task)) throw new Error('Phase-one tasks require a generated instance')
       const { MineflayerGame } = await import('../environment/mineflayer.ts')
       connecting = await MineflayerGame.connect(config, log, shutdown.signal)
       if (task.scenario) {
         if (!message.defer_start || !['train', 'eval'].includes(message.split)) throw new Error('Actor scenarios require controller setup before begin')
         preparedTask = effectiveTask(task, message.split)
-        return { observation: connecting.observe(), task: preparedTask, tools: toolSpecs, prepared: true }
+        return { observation: connecting.observe(), task: preparedTask, tools, prepared: true }
       }
       // Deterministic client-state preprocessing, not a whole-world oracle.
       for (const name of ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'dark_oak_log', 'acacia_log',
         'stone', 'coal_ore', 'iron_ore', 'crafting_table', 'furnace']) connecting.findBlocks(name, config.observation.radius, 2)
       episode = new Episode(connecting, task, config, log); connecting = null
-      return { observation: episode.observation(), task, tools: toolSpecs }
+      return { observation: episode.observation(), task, tools }
     }
     case 'begin': return begin()
     case 'step':

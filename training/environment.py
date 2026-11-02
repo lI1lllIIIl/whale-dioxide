@@ -70,30 +70,36 @@ class MinecraftEnv:
         except (subprocess.SubprocessError, ValueError) as error:
             raise InfrastructureError('Fixture control failed: ' + str(getattr(error, 'stderr', error))) from error
 
-    def reset(self, task_id, split):
+    def reset(self, task_id, split, scenario_seed=None):
         if split not in ['train', 'eval'] or task_id not in self.tasks:
             raise ValueError('Unknown task or split')
         self.rpc('close')
         if self.peer: self.peer.close(); self.peer = None
         fixture = self.tasks[task_id]['fixtures'][split]
+        scenario = self.tasks[task_id].get('scenario')
+        generated = bool(scenario and scenario.startswith('stage1-'))
+        setup = None
+        override = {}
+        if generated:
+            from stage1.generator import generate, task
+            setup = generate(scenario.removeprefix('stage1-'), split, 0 if scenario_seed is None else scenario_seed)
+            override = {'task_override': task(setup['family'], split=split, spec=setup)}
         self.started_server = True
         restored = self.control('restore', fixture)
         manifest = json.dumps(restored['manifest'], sort_keys=True, separators=(',', ':')).encode()
         self.episode_id = uuid.uuid4().hex
-        scenario = self.tasks[task_id].get('scenario')
-        initial = self.rpc('connect', task_id=task_id, split=split, defer_start=bool(scenario))
+        initial = self.rpc('connect', task_id=task_id, split=split, defer_start=bool(scenario), **override)
         # Verify the restored snapshot actually produced the promised live initial state.
         state = initial['observation']; spawn = restored['manifest']['spawn']
         if not state['connected'] or state['inventory'] or state['health'] != 20 or state['food'] != 20 or any(
                 abs(state['position'][key] - spawn[key]) > 0.1 for key in ['x', 'y', 'z']):
             self.rpc('close'); raise InfrastructureError('Live initial player state does not match the clean fixture')
-        setup = None
         if scenario:
             from scripts.actor_scenarios import scene, scene_hash
             from scripts.actor_control import apply_scene, Peer, verify_initial
-            setup = scene(scenario, split)
+            if not generated: setup = scene(scenario, split)
             # Reject a stale generated task catalogue before running any scenario commands.
-            if setup['variant'] != self.tasks[task_id]['variants'][split]: raise InfrastructureError('Scenario generator and task catalogue differ')
+            if not generated and setup['variant'] != self.tasks[task_id]['variants'][split]: raise InfrastructureError('Scenario generator and task catalogue differ')
             (self.output_dir / ('scenario-'+self.episode_id+'.json')).write_text(json.dumps(setup,indent=2)+'\n')
             apply_scene(setup)
             if setup['peer']:
@@ -101,10 +107,15 @@ class MinecraftEnv:
                 self.peer.place(setup['peer']['position'])
             initial = self.rpc('begin')
             verify_initial(setup, initial['observation'])
+            if generated:
+                from stage1.runtime import verify_entities, activate
+                verify_entities(setup, initial['observation'])
+                activate(setup)
             manifest = json.dumps({'fixture':restored['manifest'],'scenario_sha256':scene_hash(setup)},sort_keys=True,separators=(',',':')).encode()
         return {**initial, 'episode_id': self.episode_id, 'fixture_id': fixture,
                 'fixture_sha256': hashlib.sha256(manifest).hexdigest(), 'split': split,
-                **({'scenario_sha256':scene_hash(setup)} if setup else {})}
+                **({'scenario_sha256':scene_hash(setup)} if setup else {}),
+                **({'instance_id':setup['instance_id'],'scenario_seed':setup['seed'],'family':setup['family']} if generated else {})}
 
     def step(self, tool, arguments, call_id=None):
         return self.rpc('step', call_id=call_id or uuid.uuid4().hex, tool=tool, args=arguments)

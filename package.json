@@ -7,7 +7,7 @@
   "engines": { "node": ">=24.0.0" },
   "scripts": {
     "check": "node scripts/check.mjs",
-    "test": "node tests/core.test.ts && node tests/rl.test.ts && node tests/combat.test.ts && node tests/ranged.test.ts && node tests/inventory.test.ts && node tests/handoff.test.ts && node tests/actor-scenes.test.ts",
+    "test": "node tests/core.test.ts && node tests/rl.test.ts && node tests/combat.test.ts && node tests/ranged.test.ts && node tests/inventory.test.ts && node tests/handoff.test.ts && node tests/actor-scenes.test.ts && node tests/stage1.test.ts",
     "rl:check": "python3 -m training.cli validate --config configs/rl/train-qwen35.json",
     "typecheck": "tsc --noEmit",
     "tools": "node src/cli.ts tools",

@@ -1,6 +1,7 @@
 import type { HandoffRequest, Inventory, ToolResult, WorldState } from '../contracts.ts'
 import type { Task } from './tasks.ts'
 import { conditionMet, justifiedHandoff, type Attempt } from './conditions.ts'
+import { isStage1 } from './stage1.ts'
 
 export class RewardTracker {
   task: Task
@@ -16,7 +17,7 @@ export class RewardTracker {
     this.initialState = structuredClone(initial)
     if (task.scenario && (!task.conditions || task.conditions.every(condition => conditionMet(condition, initial, initial, [])))) throw new Error('Scenario missing resolved conditions or already satisfied at reset')
   }
-  update(state: WorldState | null, now: number, failed: boolean, invalid: boolean, result?: ToolResult | null, args?: unknown, request: HandoffRequest | null = null) {
+  update(state: WorldState | null, now: number, failed: boolean, invalid: boolean, result?: ToolResult | null, args?: unknown, request: HandoffRequest | null = null, thinking = false) {
     if (result) this.attempts.push({ result, arguments: args })
     const elapsed = Math.max(0, now - this.lastMs) / 1000
     this.lastMs = Math.max(now, this.lastMs)
@@ -32,13 +33,16 @@ export class RewardTracker {
     const success = Boolean(live && state && (this.task.scenario ? this.task.conditions!.every(condition => conditionMet(condition, this.initialState, state, this.attempts)) :
       this.task.target && (state.inventory[this.task.target.item] ?? 0) - (this.initial[this.task.target.item] ?? 0) >= this.task.target.count))
     const accepted = Boolean(live && state && justifiedHandoff(this.task, request, this.initialState, state, this.attempts))
+    const thinkingAccepted = Boolean(thinking && isStage1(this.task) && live && state && this.task.handoff_rule &&
+      this.task.handoff_rule.evidence.every(condition => conditionMet(condition, this.initialState, state, this.attempts)))
     if (success && !this.successCredited) { components.success = this.task.reward.success; this.successCredited = true }
     if (accepted && !this.successCredited) { components.handoff = this.task.reward.success; this.successCredited = true }
-    if (failed && !success && !accepted) components.failure = this.task.reward.failure
+    if (thinkingAccepted && !this.successCredited) { components.thinking = this.task.reward.success; this.successCredited = true }
+    if (failed && !success && !accepted && !thinkingAccepted) components.failure = this.task.reward.failure
     if (invalid) components.invalid_action = this.task.reward.invalid_action
     const reward = Object.values(components).reduce((sum, value) => sum + value, 0)
     this.total += reward
     return { reward, total_reward: this.total, components, newly_completed: newlyCompleted,
-      completed: [...this.credited], success, handoff_accepted: accepted }
+      completed: [...this.credited], success, handoff_accepted: accepted, thinking_accepted: thinkingAccepted }
   }
 }

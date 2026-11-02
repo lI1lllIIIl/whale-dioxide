@@ -19,8 +19,8 @@ def transport_failure(transition):
     return True
 
 
-def collect_episode(env, policy, task_id, split, seed, deadline, reference=False, on_progress=None):
-    initial = env.reset(task_id, split)
+def collect_episode(env, policy, task_id, split, seed, deadline, reference=False, on_progress=None, scenario_seed=None):
+    initial = env.reset(task_id, split, **({'scenario_seed':scenario_seed} if scenario_seed is not None else {}))
     task = initial['task']; observation = initial['observation']
     tools = initial['tools']
     episode = {**{key: initial[key] for key in ['episode_id', 'fixture_id', 'fixture_sha256', 'split']},
@@ -28,6 +28,8 @@ def collect_episode(env, policy, task_id, split, seed, deadline, reference=False
                'initial_observation': copy.deepcopy(observation), 'steps': [], 'reward': 0.0,
                'interface_sha256': interface_manifest(policy.config, tools)['sha256']}
     if 'scenario_sha256' in initial: episode['scenario_sha256'] = initial['scenario_sha256']
+    for key in ['instance_id', 'scenario_seed', 'family']:
+        if key in initial: episode[key] = initial[key]
     history = []
     if on_progress: on_progress(episode)
     while True:
@@ -76,6 +78,8 @@ def collect_episode(env, policy, task_id, split, seed, deadline, reference=False
             episode['bootstrap_value'] = 0.0 if terminal else None
             if transition.get('handoff') is not None: episode['handoff'] = transition['handoff']
             episode['handoff_accepted'] = transition.get('handoff_accepted', False)
+            episode['thinking_accepted'] = transition.get('thinking_accepted', False)
+            if transition.get('mode_switch') is not None: episode['mode_switch'] = transition['mode_switch']
             return episode
 
 
@@ -94,8 +98,9 @@ def validate_group(episodes, group_size):
                 **{'nearby_entities': episode['initial_observation'].get('nearby_entities', [])}, **{key: episode['initial_observation'][key] for key in
                 ['version', 'dimension', 'position', 'health', 'food', 'inventory', 'time_of_day', 'known_blocks']}}
     # observed_at fields are timestamps, not a part of the physical initial state.
+    generated = episodes[0]['task_id'].startswith('stage1-')
     def stable(value):
-        if isinstance(value, dict): return {key: stable(item) for key, item in value.items() if key != 'observed_at' and not (key == 'id' and value.get('username'))}
+        if isinstance(value, dict): return {key: stable(item) for key, item in value.items() if key != 'observed_at' and not (key == 'id' and (value.get('username') or generated and value.get('category')))}
         if isinstance(value, list): return [stable(item) for item in value]
         return value
     if any(stable(initial(episode)) != stable(initial(episodes[0])) for episode in episodes):

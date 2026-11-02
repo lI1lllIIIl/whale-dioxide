@@ -1,9 +1,11 @@
 // Read-only access to the production registry; never connects to Minecraft.
 import { createInterface } from 'node:readline'
 import { toolSpecs, validate } from '../src/tools.ts'
+import { stage1Tools } from '../src/rl/stage1.ts'
 
-if (process.argv[2] === 'spec') {
-  console.log(JSON.stringify(toolSpecs.map(spec => ({ type: 'function', function: spec }))))
+if (['spec', 'spec-stage1'].includes(process.argv[2])) {
+  const tools = process.argv[2] === 'spec-stage1' ? stage1Tools(toolSpecs) : toolSpecs
+  console.log(JSON.stringify(tools.map(spec => ({ type: 'function', function: spec }))))
 } else {
   for await (const line of createInterface({ input: process.stdin })) {
     try {
