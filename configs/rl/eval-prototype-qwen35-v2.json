@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "environment": "configs/rl/environment.json",
+  "tasks": "configs/rl/tasks-prototype-eval.json",
+  "task_ids": [
+    "stone-pickaxe",
+    "iron-pickaxe"
+  ],
+  "seed": 20361101,
+  "max_groups": 2,
+  "group_size": 2,
+  "max_run_seconds": 1200,
+  "split": "eval",
+  "policy": "configs/policy/qwen35.json",
+  "optimizer": {
+    "learning_rate": 1e-05,
+    "clip_range": 0.2,
+    "kl_beta": 0.0,
+    "epochs_per_group": 1,
+    "max_grad_norm": 1.0
+  }
+}

@@ -1,0 +1,162 @@
+"""Frozen-backbone HF/PEFT policy. Construction is the only model-loading point."""
+import copy
+from collections.abc import Mapping
+import hashlib
+import json
+import time
+from pathlib import Path
+from scripts.local_model_server import eos_ids, parse_tools
+from .config import ROOT, local_path, read_policy
+from .objective import completion_logprobs
+
+
+class ContextBudgetError(RuntimeError):
+    pass
+
+
+class HFPolicy:
+    def __init__(self, config, seed, trainable, adapter_dir=None):
+        import torch
+        import transformers
+        import peft
+        import importlib.metadata
+        from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig, set_seed
+        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+        config = read_policy(config)
+        self.config = config; self.version = 0; self.trainable = trainable
+        if not torch.cuda.is_available():
+            raise RuntimeError('Real policy collection/training requires an available CUDA GPU')
+        set_seed(seed)
+        directory = local_path(config['model_dir'])
+        catalogue = json.loads((ROOT / 'environments/local-baseline-models.json').read_text())
+        expected = next((model for model in catalogue['models'] if model['id'] == config['model'] and model['revision'] == config['revision']), None)
+        if expected is None or directory.name != config['revision']:
+            raise ValueError('Model path does not match the pinned official catalogue')
+        # Prevent silent use of different/local fine-tuned weights under a base-model label.
+        for name, digest in expected['weight_sha256'].items():
+            with (directory / name).open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                    raise ValueError('Weight checksum mismatch: ' + name)
+        self.tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
+        loader = AutoModelForCausalLM if config['family'] == 'qwen3' else AutoModelForImageTextToText
+        kwargs = {'local_files_only': True, 'trust_remote_code': False, 'dtype': torch.bfloat16,
+                  'device_map': {'': 0}, 'attn_implementation': 'sdpa'}
+        if config['quantization'] == 'nf4':
+            kwargs['quantization_config'] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4',
+                bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
+        model = loader.from_pretrained(directory, **kwargs)
+        self.stop_ids = eos_ids(model.generation_config.eos_token_id, self.tokenizer.eos_token_id,
+                               self.tokenizer.convert_tokens_to_ids('<|im_end|>'))
+        if config['quantization'] == 'nf4':
+            model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=trainable,
+                gradient_checkpointing_kwargs={'use_reentrant': False})
+        else:
+            model.requires_grad_(False)
+            if trainable:
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+                model.enable_input_require_grads()
+        # Resolve actual text-layer Linear modules, including Qwen3.5's hybrid
+        # projections. Never train the unused vision tower or output head.
+        targets = [name for name, module in model.named_modules() if isinstance(module, torch.nn.Linear)
+                   and name and not any(part in name.lower() for part in ['visual', 'vision', 'lm_head'])]
+        if not targets:
+            raise RuntimeError('No text Linear targets found; refusing an empty adapter')
+        adapter = LoraConfig(r=config['lora_r'], lora_alpha=config['lora_alpha'], lora_dropout=0.0,
+                             target_modules=targets, bias='none', task_type='CAUSAL_LM')
+        self.model = get_peft_model(model, adapter)
+        # Exact behavior-policy scoring requires no dropout between generation
+        # and optimization. Qwen attention dropout is normally already zero.
+        for module in self.model.modules():
+            if isinstance(module, torch.nn.Dropout): module.p = 0.0
+        if not trainable: self.model.requires_grad_(False)
+        illegal = [name for name, param in self.model.named_parameters() if param.requires_grad and 'lora_' not in name]
+        if illegal: raise RuntimeError('Unexpected trainable base parameters: ' + str(illegal[:3]))
+        self.model.eval()
+        self.metadata = {'model': config['model'], 'revision': config['revision'], 'quantization': config['quantization'],
+                         'torch': torch.__version__, 'transformers': transformers.__version__, 'peft': peft.__version__,
+                         'bitsandbytes': importlib.metadata.version('bitsandbytes') if config['quantization'] == 'nf4' else None, 'eos_token_ids': self.stop_ids,
+                         'lora_targets': targets, 'lora_r': config['lora_r'], 'lora_alpha': config['lora_alpha'],
+                         'trainable_parameters': sum(p.numel() for p in self.model.parameters() if p.requires_grad),
+                         'compute_dtype': 'bfloat16', 'thinking': False,
+                         'max_context_tokens': config['max_context_tokens'], 'max_new_tokens': config['max_new_tokens'],
+                         'sampling': {key: config[key] for key in ['temperature', 'top_p', 'top_k']},
+                         'kl_reference': 'frozen quantized base with adapters disabled', 'base_weights_verified': True}
+        if adapter_dir is not None: self.load_evaluation_adapter(adapter_dir)
+
+    def load_evaluation_adapter(self, directory):
+        if self.trainable: raise ValueError('Adapter loading is evaluation-only; resume training is unsupported')
+        from peft import get_peft_model_state_dict, set_peft_model_state_dict
+        from safetensors.torch import load_file
+        directory = local_path(str(directory))
+        checkpoint = json.loads((directory.parent / 'checkpoint.json').read_text())
+        if checkpoint['config']['policy'] != self.config:
+            raise ValueError('Evaluation policy configuration differs from checkpoint')
+        for key in ['model', 'revision', 'quantization', 'lora_targets', 'lora_r', 'lora_alpha']:
+            if checkpoint['base'][key] != self.metadata[key]: raise ValueError('Checkpoint base/adapter identity mismatch: ' + key)
+        weights = directory / 'adapter_model.safetensors'
+        state = load_file(str(weights), device='cpu')
+        expected = get_peft_model_state_dict(self.model)
+        if set(state) != set(expected) or any(state[key].shape != expected[key].shape for key in state):
+            raise ValueError('Checkpoint adapter keys or shapes differ')
+        result = set_peft_model_state_dict(self.model, state)
+        if result.unexpected_keys: raise ValueError('Unexpected checkpoint keys')
+        self.model.requires_grad_(False); self.model.eval()
+        self.version = checkpoint['policy_version']
+        self.metadata['evaluated_adapter'] = {'path': str(directory.relative_to(ROOT)),
+            'sha256': hashlib.sha256(weights.read_bytes()).hexdigest(), 'policy_version': self.version}
+        self.metadata['checkpoint_interface_sha256'] = checkpoint.get('interface_sha256')
+
+    def encode(self, messages, tools):
+        messages = copy.deepcopy(messages)
+        for message in messages:
+            for call in message.get('tool_calls', []):
+                if isinstance(call['function']['arguments'], str):
+                    call['function']['arguments'] = json.loads(call['function']['arguments'])
+        tokens = self.tokenizer.apply_chat_template(messages, tools=tools, tokenize=True,
+                    add_generation_prompt=True, enable_thinking=False, return_dict=False)
+        if isinstance(tokens, Mapping): tokens = tokens['input_ids']
+        if not isinstance(tokens, list) or not tokens or any(type(token) is not int for token in tokens):
+            raise ValueError('Expected one flat list of prompt token IDs')
+        if len(tokens) + self.config['max_new_tokens'] > self.config['max_context_tokens']:
+            raise ContextBudgetError('Prompt plus reserved completion exceeds token budget')
+        return tokens
+
+    def sample(self, prompt_ids, tools, seed, reference=False, max_time=110):
+        import torch
+        from transformers import GenerationConfig, set_seed
+        self.model.eval(); set_seed(seed)
+        inputs = torch.tensor([prompt_ids], device=next(self.model.parameters()).device)
+        # Fresh GenerationConfig avoids inherited top-k, repetition penalties,
+        # forced tokens or other processors that would change the likelihood.
+        generation = GenerationConfig(do_sample=True, temperature=self.config['temperature'],
+            top_p=self.config['top_p'], top_k=self.config['top_k'],
+            repetition_penalty=1.0, eos_token_id=self.stop_ids, pad_token_id=self.tokenizer.eos_token_id,
+            max_new_tokens=self.config['max_new_tokens'], use_cache=True, max_time=max_time)
+        started = time.monotonic()
+        with torch.no_grad():
+            result = self.model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs), generation_config=generation)
+        ids = result[0, len(prompt_ids):].tolist()
+        raw = self.tokenizer.decode(ids, skip_special_tokens=False)
+        text = self.tokenizer.decode(ids, skip_special_tokens=True)
+        error = None
+        try:
+            if '<think>' in text and '</think>' not in text:
+                raise ValueError('Incomplete reasoning block')
+            text = text.split('</think>', 1)[-1].strip()
+            message = parse_tools(text, self.config['family'], tools)
+        except (ValueError, KeyError, TypeError) as caught:
+            error = str(caught); message = {'role': 'assistant', 'content': text}
+        with torch.no_grad():
+            old = completion_logprobs(self.model, prompt_ids, ids).cpu().tolist()
+            ref = None
+            if reference:
+                with self.model.disable_adapter():
+                    ref = completion_logprobs(self.model, prompt_ids, ids).cpu().tolist()
+        return {'policy_version': self.version, 'prompt_ids': prompt_ids, 'completion_ids': ids,
+                'completion_mask': [1] * len(ids), 'old_logprobs': old, 'reference_logprobs': ref,
+                'raw': raw, 'message': message, 'parse_error': error, 'sampling_seed': seed,
+                'eos_reached': bool(ids and ids[-1] in self.stop_ids), 'inference_seconds': time.monotonic()-started}
+
+    def save(self, directory):
+        self.model.save_pretrained(directory)
+        self.tokenizer.save_pretrained(directory)

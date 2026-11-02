@@ -1,0 +1,50 @@
+{
+  "installed_at_utc": "2026-10-31T09:31:12.213829+00:00",
+  "components": {
+    "node": {
+      "version": "24.21.0",
+      "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-x64.tar.xz",
+      "sha256": "fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6",
+      "relative_path": ".runtime/node-v24.21.0-linux-x64"
+    },
+    "java17": {
+      "version": "17.0.21+9",
+      "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21%2B9/OpenJDK17U-jre_x64_linux_hotspot_17.0.21_9.tar.gz",
+      "sha256": "9f41bf88c7900c7097444a1bdeb84146ae692bc08842490ab098063c74bf9a8a",
+      "relative_path": ".runtime/temurin-jre17.0.21_9"
+    },
+    "uv": {
+      "version": "0.13.6",
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.6/uv-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645",
+      "relative_path": ".runtime/uv-0.13.6"
+    },
+    "minecraft_server": {
+      "version": "1.20.4",
+      "url": "https://piston-data.mojang.com/v1/objects/8dd1a28015f51b1803213892b50b7b4fc76e594d/server.jar",
+      "sha1": "8dd1a28015f51b1803213892b50b7b4fc76e594d",
+      "sha256": "c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363",
+      "bind": "127.0.0.1:25565",
+      "relative_path": "servers/aimc-1.20.4"
+    }
+  },
+  "gpu_lock": "environments/gpu-requirements.lock",
+  "note": "Binary assets, node_modules, Python environments and server worlds are excluded from source bundles.",
+  "gpu_environment": {
+    "python": "3.13.11",
+    "torch": "2.14.1+cu130",
+    "cuda_runtime": "13.0",
+    "relative_path": ".venv-gpu",
+    "requirements_lock": "environments/gpu-requirements.lock",
+    "requirements_lock_sha256": "3a14d32fdae4e40163a642b1b08e214881843e5b6fd4e5dab25d9edb75fd3f8f",
+    "verification_report": ".runtime/gpu-check.json",
+    "verification": {
+      "forward_ok": true,
+      "backward_ok": true,
+      "compute_capability": [
+        12,
+        0
+      ]
+    }
+  }
+}

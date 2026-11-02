@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "experiment_id": "text-smoke-v1",
+  "status": "planned",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 25565,
+    "username": "AIMC",
+    "version": "1.20.4",
+    "auth": "offline"
+  },
+  "observation": {
+    "radius": 16
+  },
+  "runtime": {
+    "connect_timeout_ms": 30000,
+    "tool_timeout_ms": 60000,
+    "cancellation_grace_ms": 1000,
+    "run_timeout_ms": 300000,
+    "stop_on_damage": true
+  },
+  "agent": {
+    "goal": "Connect to the prepared Minecraft server and inspect the current state.",
+    "max_turns": 8,
+    "history_turns": 4,
+    "max_context_chars": 32000
+  },
+  "model": {
+    "endpoint_env": "AIMC_MODEL_ENDPOINT",
+    "model_env": "AIMC_MODEL",
+    "api_key_env": "AIMC_MODEL_API_KEY",
+    "timeout_ms": 60000,
+    "max_completion_tokens": 1024
+  },
+  "evaluation": {
+    "fixture_id": "manual_smoke_v1",
+    "world_seed": null,
+    "success": {
+      "kind": "connected",
+      "item": null,
+      "count": 1
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "aimc",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Text observations and bounded function calls for Minecraft research",
+  "engines": { "node": ">=24.0.0" },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "test": "node tests/core.test.ts && node tests/rl.test.ts && node tests/combat.test.ts && node tests/ranged.test.ts && node tests/inventory.test.ts && node tests/handoff.test.ts && node tests/actor-scenes.test.ts",
+    "rl:check": "python3 -m training.cli validate --config configs/rl/train-qwen35.json",
+    "typecheck": "tsc --noEmit",
+    "tools": "node src/cli.ts tools",
+    "run": "node src/cli.ts run",
+    "script": "node src/cli.ts script",
+    "call": "node src/cli.ts call"
+  },
+  "dependencies": {
+    "mineflayer": "4.39.0",
+    "mineflayer-pathfinder": "2.4.5",
+    "vec3": "0.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "typescript": "5.9.3"
+  }
+}

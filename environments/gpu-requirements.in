@@ -1,0 +1,4 @@
+# Linux x86_64 / CPython 3.13, RTX 5080 Laptop environment.
+# Resolve against the official cu130 index; no model or RL framework is selected yet.
+torch==2.14.1+cu130
+numpy>=2,<3

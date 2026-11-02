@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "experiment_id": "jarvis-vla-atomic-v1",
+  "status": "planned",
+  "stage": "P1",
+  "description": "Design only; no runtime adapter consumes this configuration yet.",
+  "actor": {
+    "source_id": "jarvis_vla",
+    "model_id": "CraftJarvis/JarvisVLA-Qwen2-VL-7B",
+    "trainable": false
+  },
+  "planner": {
+    "mode": "disabled",
+    "model": null
+  },
+  "observations": {
+    "policy_fields": [
+      "rgb"
+    ],
+    "evaluation_only_fields": [
+      "inventory",
+      "world_state"
+    ],
+    "design_status": "proposed"
+  },
+  "control": {
+    "action_space": "keyboard_mouse",
+    "mapping_verified": false,
+    "env_ticks_per_second": null,
+    "action_repeat": null
+  },
+  "environment": {
+    "backend": "MineStudio",
+    "minecraft_version": null,
+    "difficulty": null,
+    "initial_state": "controlled_task_fixture",
+    "world_seed_application_verified": false,
+    "reset_semantics_verified": false,
+    "fixture_initialization": "Resolve each pinned upstream task and base config; initialization is separate from actor control."
+  },
+  "evaluation": {
+    "development_world_seeds": [
+      0,
+      1,
+      2
+    ],
+    "world_seeds": [
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109
+    ],
+    "policy_seed": 0,
+    "trials_per_seed": 1,
+    "variant": "actor_only",
+    "tasks": [
+      {
+        "id": "kill_zombie",
+        "instruction": "kill_entity:zombie",
+        "instruction_format": "upstream_task_key; record the wrapper-rendered model prompt at runtime",
+        "upstream_task_config": "jarvisvla/evaluate/config/kill/kill_zombie.yaml",
+        "fixture": {
+          "initial_inventory": [
+            {
+              "type": "diamond_sword",
+              "quantity": 1
+            }
+          ],
+          "mobs": [
+            {
+              "name": "zombie",
+              "number": 1
+            }
+          ],
+          "initialization_commands": [
+            "/time set night"
+          ],
+          "scope": "Summary only; preserve and resolve the full pinned upstream task and base configs."
+        },
+        "success_criterion": "At least one kill_entity(zombie) task event, confirmed by continuous-video evidence.",
+        "judge": "upstream_task_event_with_video_review"
+      },
+      {
+        "id": "mine_stone",
+        "instruction": "mine_block:stone",
+        "instruction_format": "upstream_task_key; record the wrapper-rendered model prompt at runtime",
+        "upstream_task_config": "jarvisvla/evaluate/config/mine/mine_stone.yaml",
+        "fixture": {
+          "initial_inventory": [
+            {
+              "type": "stone_shovel",
+              "quantity": 1
+            },
+            {
+              "type": "stone_pickaxe",
+              "quantity": 1
+            }
+          ],
+          "scope": "Summary only; preserve and resolve the full pinned upstream task and base configs."
+        },
+        "success_criterion": "At least one mine_block(stone) task event, confirmed by continuous-video evidence; do not require a stone item in inventory.",
+        "judge": "upstream_task_event_with_video_review"
+      }
+    ],
+    "max_env_steps_per_episode": 3000,
+    "max_wall_seconds_per_episode": 300,
+    "continuous_video_required": true,
+    "action_trace_required": true,
+    "episode_reset": "independent_fixture_per_task_and_seed",
+    "unrun_episode_policy": "retain_in_assigned_episode_accounting",
+    "seed_application": "explicit_overrides_after_reset_validation"
+  },
+  "budget": {
+    "parallel_envs": 1,
+    "max_run_wall_seconds": 7200
+  },
+  "runtime_readiness": {
+    "adapter_implemented": false,
+    "weights_available": false,
+    "environment_verified": false,
+    "dependency_lock_available": false
+  },
+  "inference": {
+    "backend": "vllm",
+    "base_url": null,
+    "model_revision": null
+  }
+}

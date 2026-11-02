@@ -1,0 +1,69 @@
+"""Dependency-free validation. No model or environment is created here."""
+import json
+import math
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def object_keys(value, keys, label):
+    if not isinstance(value, dict) or set(value) != set(keys.split()):
+        raise ValueError(f'{label}: expected exactly {keys}')
+
+
+def bounded(value, minimum, maximum, label, integer=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= maximum or (integer and not isinstance(value, int)):
+        raise ValueError(f'{label}: invalid number')
+
+
+def local_path(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError('Expected a local path')
+    path = (ROOT / value).resolve()
+    if not path.is_relative_to(ROOT):
+        raise ValueError('Configuration paths must stay within the workspace')
+    return path
+
+
+def read_config(path):
+    data = json.loads(Path(path).read_text())
+    object_keys(data, 'schema_version environment tasks task_ids seed max_groups group_size max_run_seconds split policy optimizer', 'training')
+    if data['schema_version'] != 1 or data['split'] not in ['train', 'eval']:
+        raise ValueError('Invalid training schema or split')
+    for key, low, high in [('seed', 0, 2**31-1), ('max_groups', 1, 10000), ('group_size', 2, 32), ('max_run_seconds', 1, 86400)]:
+        bounded(data[key], low, high, key, True)
+    for key in ['environment', 'tasks']:
+        if not local_path(data[key]).is_file(): raise ValueError('Missing ' + key)
+    tasks = json.loads(local_path(data['tasks']).read_text())
+    if tasks.get('schema_version') not in [1, 2] or not isinstance(tasks.get('tasks'), list): raise ValueError('Invalid task catalogue')
+    known = {task['id'] for task in tasks['tasks']}
+    if not isinstance(data['task_ids'], list) or not data['task_ids'] or len(set(data['task_ids'])) != len(data['task_ids']) or any(task not in known for task in data['task_ids']):
+        raise ValueError('Invalid selected task IDs')
+    env = json.loads(local_path(data['environment']).read_text())
+    if env['server']['host'] != '127.0.0.1' or env['server']['port'] != 25565 or env['server']['username'] != 'AIMCRL':
+        raise ValueError('RL controller only owns the isolated loopback server and AIMCRL player')
+    data['policy'] = read_policy(data['policy'])
+    o = data['optimizer']
+    object_keys(o, 'learning_rate clip_range kl_beta epochs_per_group max_grad_norm', 'optimizer')
+    for key, low, high in [('learning_rate', 1e-8, 1e-3), ('clip_range', .01, .5), ('kl_beta', 0, 1), ('max_grad_norm', .01, 10)]:
+        bounded(o[key], low, high, key)
+    bounded(o['epochs_per_group'], 1, 1, 'epochs_per_group', True)
+    return data
+
+
+def read_policy(value):
+    p = json.loads(local_path(value).read_text()) if isinstance(value, str) else dict(value)
+    object_keys(p, 'model revision model_dir family max_context_tokens max_new_tokens history_turns quantization lora_r lora_alpha temperature top_p top_k', 'policy')
+    if (p['model'], p['family']) not in [('Qwen/Qwen3.5-4B', 'qwen35'), ('Qwen/Qwen3-4B-Instruct-2507', 'qwen3')]:
+        raise ValueError('Unsupported model/family')
+    import re
+    if not isinstance(p['revision'], str) or not re.fullmatch('[0-9a-f]{40}', p['revision']): raise ValueError('Pin a full model revision')
+    local_path(p['model_dir'])
+    for key, low, high in [('max_context_tokens', 1024, 16384), ('max_new_tokens', 16, 1024), ('history_turns', 1, 12), ('lora_r', 1, 64), ('lora_alpha', 1, 128)]:
+        bounded(p[key], low, high, key, True)
+    if p['max_new_tokens'] >= p['max_context_tokens'] or p['quantization'] not in ['nf4', 'none']:
+        raise ValueError('Invalid context or quantization setting')
+    # The behavior policy and optimized likelihood must be the same distribution.
+    if (p['temperature'], p['top_p'], p['top_k']) != (1.0, 1.0, 0):
+        raise ValueError('On-policy trainer requires temperature=1, top_p=1, top_k=0')
+    return p

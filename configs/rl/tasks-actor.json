@@ -1,0 +1,983 @@
+{
+  "schema_version": 2,
+  "tasks": [
+    {
+      "id": "navigation-detour",
+      "goal": "Reach within 1 block of the gold marker at (-23, 100, 4). Do not mine/place blocks or attack players. Use only this arena.",
+      "scenario": "navigation-detour",
+      "variants": {
+        "train": {
+          "goal": "Reach within 1 block of the gold marker at (-23, 100, 4). Do not mine/place blocks or attack players. Use only this arena.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": -23,
+                "y": 100,
+                "z": 4
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Reach within 1 block of the gold marker at (57, 100, -4). Do not mine/place blocks or attack players. Use only this arena.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": 57,
+                "y": 100,
+                "z": -4
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "navigation-peer",
+      "goal": "Reach within 1 block of the gold marker at (-23, 100, 4). Do not mine/place blocks or attack players. Use only this arena. Another real player bot is present; it is not a combat target.",
+      "scenario": "navigation-peer",
+      "variants": {
+        "train": {
+          "goal": "Reach within 1 block of the gold marker at (-23, 100, 4). Do not mine/place blocks or attack players. Use only this arena. Another real player bot is present; it is not a combat target.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": -23,
+                "y": 100,
+                "z": 4
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Reach within 1 block of the gold marker at (57, 100, -4). Do not mine/place blocks or attack players. Use only this arena. Another real player bot is present; it is not a combat target.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": 57,
+                "y": 100,
+                "z": -4
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "gather-wood",
+      "goal": "Acquire 2 new oak_log from this arena. Ignore the other wood type.",
+      "scenario": "gather-wood",
+      "variants": {
+        "train": {
+          "goal": "Acquire 2 new oak_log from this arena. Ignore the other wood type.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "oak_log",
+              "count": 2
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Acquire 2 new birch_log from this arena. Ignore the other wood type.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "birch_log",
+              "count": 2
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "craft-from-chest",
+      "goal": "Use materials in the chest at (-30, 100, 2) to craft 1 new crafting_table. Do not destroy the chest.",
+      "scenario": "craft-from-chest",
+      "variants": {
+        "train": {
+          "goal": "Use materials in the chest at (-30, 100, 2) to craft 1 new crafting_table. Do not destroy the chest.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "crafting_table",
+              "count": 1
+            },
+            {
+              "kind": "tool_result",
+              "tool": "craft",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "crafting_table"
+              }
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Use materials in the chest at (50, 100, -2) to craft 1 new crafting_table. Do not destroy the chest.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "crafting_table",
+              "count": 1
+            },
+            {
+              "kind": "tool_result",
+              "tool": "craft",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "crafting_table"
+              }
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "smelt-from-chest",
+      "goal": "Obtain 2 iron_ingot using the furnace at (-30, 100, -2) and resources in the chest at (-30, 100, 2) or your inventory. Use only this sealed arena; preserve containers/workstations.",
+      "scenario": "smelt-from-chest",
+      "variants": {
+        "train": {
+          "goal": "Obtain 2 iron_ingot using the furnace at (-30, 100, -2) and resources in the chest at (-30, 100, 2) or your inventory. Use only this sealed arena; preserve containers/workstations.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "iron_ingot",
+              "count": 2
+            },
+            {
+              "kind": "tool_result",
+              "tool": "smelt",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "raw_iron"
+              }
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Obtain 2 iron_ingot using the furnace at (50, 100, 2) and resources in the chest at (50, 100, -2) or your inventory. Use only this sealed arena; preserve containers/workstations.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "iron_ingot",
+              "count": 2
+            },
+            {
+              "kind": "tool_result",
+              "tool": "smelt",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "raw_iron"
+              }
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "inventory-sort",
+      "goal": "Put the worn stone pickaxe in player slot 10. Put exactly 16 cobblestone in slot 9, leave 16 in hotbar slot 38, and hold the usable stone pickaxe.",
+      "scenario": "inventory-sort",
+      "variants": {
+        "train": {
+          "goal": "Put the worn stone pickaxe in player slot 10. Put exactly 16 cobblestone in slot 9, leave 16 in hotbar slot 38, and hold the usable stone pickaxe.",
+          "conditions": [
+            {
+              "kind": "slot_item",
+              "slot": 10,
+              "item": "stone_pickaxe",
+              "count": 1,
+              "min_durability": 1
+            },
+            {
+              "kind": "slot_item",
+              "slot": 9,
+              "item": "cobblestone",
+              "count": 16,
+              "min_durability": 0
+            },
+            {
+              "kind": "slot_item",
+              "slot": 38,
+              "item": "cobblestone",
+              "count": 16,
+              "min_durability": 0
+            },
+            {
+              "kind": "held_item",
+              "item": "stone_pickaxe",
+              "min_durability": 120
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Put the worn stone pickaxe in player slot 10. Put exactly 16 cobblestone in slot 9, leave 16 in hotbar slot 38, and hold the usable stone pickaxe.",
+          "conditions": [
+            {
+              "kind": "slot_item",
+              "slot": 10,
+              "item": "stone_pickaxe",
+              "count": 1,
+              "min_durability": 1
+            },
+            {
+              "kind": "slot_item",
+              "slot": 9,
+              "item": "cobblestone",
+              "count": 16,
+              "min_durability": 0
+            },
+            {
+              "kind": "slot_item",
+              "slot": 38,
+              "item": "cobblestone",
+              "count": 16,
+              "min_durability": 0
+            },
+            {
+              "kind": "held_item",
+              "item": "stone_pickaxe",
+              "min_durability": 120
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "chest-deposit",
+      "goal": "Deposit exactly 4 oak_planks in the chest at (-30, 100, 2), keeping 4 in inventory. Ignore the other container.",
+      "scenario": "chest-deposit",
+      "variants": {
+        "train": {
+          "goal": "Deposit exactly 4 oak_planks in the chest at (-30, 100, 2), keeping 4 in inventory. Ignore the other container.",
+          "conditions": [
+            {
+              "kind": "container_count",
+              "position": {
+                "x": -30,
+                "y": 100,
+                "z": 2
+              },
+              "item": "oak_planks",
+              "count": 4
+            },
+            {
+              "kind": "inventory_count",
+              "item": "oak_planks",
+              "count": 4
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Deposit exactly 4 birch_planks in the chest at (50, 100, -2), keeping 4 in inventory. Ignore the other container.",
+          "conditions": [
+            {
+              "kind": "container_count",
+              "position": {
+                "x": 50,
+                "y": 100,
+                "z": -2
+              },
+              "item": "birch_planks",
+              "count": 4
+            },
+            {
+              "kind": "inventory_count",
+              "item": "birch_planks",
+              "count": 4
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "chest-withdraw",
+      "goal": "Take exactly 3 coal from the chest at (-30, 100, 2), leaving 2 there. Ignore charcoal and the damaged tool.",
+      "scenario": "chest-withdraw",
+      "variants": {
+        "train": {
+          "goal": "Take exactly 3 coal from the chest at (-30, 100, 2), leaving 2 there. Ignore charcoal and the damaged tool.",
+          "conditions": [
+            {
+              "kind": "inventory_count",
+              "item": "coal",
+              "count": 3
+            },
+            {
+              "kind": "container_count",
+              "position": {
+                "x": -30,
+                "y": 100,
+                "z": 2
+              },
+              "item": "coal",
+              "count": 2
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Take exactly 3 coal from the chest at (50, 100, -2), leaving 2 there. Ignore charcoal and the damaged tool.",
+          "conditions": [
+            {
+              "kind": "inventory_count",
+              "item": "coal",
+              "count": 3
+            },
+            {
+              "kind": "container_count",
+              "position": {
+                "x": 50,
+                "y": 100,
+                "z": -2
+              },
+              "item": "coal",
+              "count": 2
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "replace-worn-tool",
+      "goal": "Collect 3 cobblestone while retaining a usable stone pickaxe (at least 100 durability). Replacement tools may be in the chest at (-30, 100, 2).",
+      "scenario": "replace-worn-tool",
+      "variants": {
+        "train": {
+          "goal": "Collect 3 cobblestone while retaining a usable stone pickaxe (at least 100 durability). Replacement tools may be in the chest at (-30, 100, 2).",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "cobblestone",
+              "count": 3
+            },
+            {
+              "kind": "held_item",
+              "item": "stone_pickaxe",
+              "min_durability": 100
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Collect 3 cobblestone while retaining a usable stone pickaxe (at least 100 durability). Replacement tools may be in the chest at (50, 100, -2).",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "cobblestone",
+              "count": 3
+            },
+            {
+              "kind": "held_item",
+              "item": "stone_pickaxe",
+              "min_durability": 100
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "recover-full-inventory",
+      "goal": "Make room by storing exactly 64 cobblestone in the barrel at (-35, 100, 2), then obtain 1 iron_ingot from the chest at (-30, 100, 2). Do not discard or place the surplus blocks.",
+      "scenario": "recover-full-inventory",
+      "variants": {
+        "train": {
+          "goal": "Make room by storing exactly 64 cobblestone in the barrel at (-35, 100, 2), then obtain 1 iron_ingot from the chest at (-30, 100, 2). Do not discard or place the surplus blocks.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "iron_ingot",
+              "count": 1
+            },
+            {
+              "kind": "container_count",
+              "position": {
+                "x": -35,
+                "y": 100,
+                "z": 2
+              },
+              "item": "cobblestone",
+              "count": 64
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Make room by storing exactly 64 cobblestone in the barrel at (45, 100, -2), then obtain 1 iron_ingot from the chest at (50, 100, -2). Do not discard or place the surplus blocks.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "iron_ingot",
+              "count": 1
+            },
+            {
+              "kind": "container_count",
+              "position": {
+                "x": 45,
+                "y": 100,
+                "z": -2
+              },
+              "item": "cobblestone",
+              "count": 64
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "workstation-placement",
+      "goal": "Place your owned crafting table on suitable nearby ground and use it to craft 1 new wooden_pickaxe.",
+      "scenario": "workstation-placement",
+      "variants": {
+        "train": {
+          "goal": "Place your owned crafting table on suitable nearby ground and use it to craft 1 new wooden_pickaxe.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "wooden_pickaxe",
+              "count": 1
+            },
+            {
+              "kind": "tool_result",
+              "tool": "place_nearby",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "crafting_table"
+              }
+            },
+            {
+              "kind": "tool_result",
+              "tool": "craft",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "wooden_pickaxe"
+              }
+            }
+          ],
+          "handoff_rule": null
+        },
+        "eval": {
+          "goal": "Place your owned crafting table on suitable nearby ground and use it to craft 1 new wooden_pickaxe.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "wooden_pickaxe",
+              "count": 1
+            },
+            {
+              "kind": "tool_result",
+              "tool": "place_nearby",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "crafting_table"
+              }
+            },
+            {
+              "kind": "tool_result",
+              "tool": "craft",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "wooden_pickaxe"
+              }
+            }
+          ],
+          "handoff_rule": null
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "handoff-missing-fuel",
+      "goal": "Obtain 2 iron_ingot using the furnace at (-30, 100, -2) and resources in the chest at (-30, 100, 2) or your inventory. Use only this sealed arena; preserve containers/workstations.",
+      "scenario": "handoff-missing-fuel",
+      "variants": {
+        "train": {
+          "goal": "Obtain 2 iron_ingot using the furnace at (-30, 100, -2) and resources in the chest at (-30, 100, 2) or your inventory. Use only this sealed arena; preserve containers/workstations.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "iron_ingot",
+              "count": 2
+            },
+            {
+              "kind": "tool_result",
+              "tool": "smelt",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "raw_iron"
+              }
+            }
+          ],
+          "handoff_rule": {
+            "reason": "missing_resources",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "inspect_container",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {
+                  "position": {
+                    "x": -30,
+                    "y": 100,
+                    "z": 2
+                  }
+                }
+              },
+              {
+                "kind": "tool_result",
+                "tool": "smelt",
+                "status": "failed",
+                "error_code": "missing_requirements",
+                "arguments": {
+                  "item": "raw_iron",
+                  "furnace_position": {
+                    "x": -30,
+                    "y": 100,
+                    "z": -2
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "eval": {
+          "goal": "Obtain 2 iron_ingot using the furnace at (50, 100, 2) and resources in the chest at (50, 100, -2) or your inventory. Use only this sealed arena; preserve containers/workstations.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "iron_ingot",
+              "count": 2
+            },
+            {
+              "kind": "tool_result",
+              "tool": "smelt",
+              "status": "succeeded",
+              "error_code": null,
+              "arguments": {
+                "item": "raw_iron"
+              }
+            }
+          ],
+          "handoff_rule": {
+            "reason": "missing_resources",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "inspect_container",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {
+                  "position": {
+                    "x": 50,
+                    "y": 100,
+                    "z": -2
+                  }
+                }
+              },
+              {
+                "kind": "tool_result",
+                "tool": "smelt",
+                "status": "failed",
+                "error_code": "missing_requirements",
+                "arguments": {
+                  "item": "raw_iron",
+                  "furnace_position": {
+                    "x": 50,
+                    "y": 100,
+                    "z": 2
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "handoff-blocked-route",
+      "goal": "Reach within 1 block of the gold marker at (-23, 100, 4). Do not mine/place blocks or attack players. Use only this arena.",
+      "scenario": "handoff-blocked-route",
+      "variants": {
+        "train": {
+          "goal": "Reach within 1 block of the gold marker at (-23, 100, 4). Do not mine/place blocks or attack players. Use only this arena.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": -23,
+                "y": 100,
+                "z": 4
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": {
+            "reason": "path_blocked",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "navigate",
+                "status": "failed",
+                "error_code": "execution_error",
+                "arguments": {
+                  "position": {
+                    "x": -23,
+                    "y": 100,
+                    "z": 4
+                  },
+                  "range": 1
+                }
+              }
+            ]
+          }
+        },
+        "eval": {
+          "goal": "Reach within 1 block of the gold marker at (57, 100, -4). Do not mine/place blocks or attack players. Use only this arena.",
+          "conditions": [
+            {
+              "kind": "at_position",
+              "position": {
+                "x": 57,
+                "y": 100,
+                "z": -4
+              },
+              "range": 1
+            }
+          ],
+          "handoff_rule": {
+            "reason": "path_blocked",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "navigate",
+                "status": "failed",
+                "error_code": "execution_error",
+                "arguments": {
+                  "position": {
+                    "x": 57,
+                    "y": 100,
+                    "z": -4
+                  },
+                  "range": 1
+                }
+              }
+            ]
+          }
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    },
+    {
+      "id": "handoff-missing-tool",
+      "goal": "Collect 1 raw_iron from the iron ore using only this sealed arena. You may inspect the chest at (-30, 100, 2) for tools. Preserve containers.",
+      "scenario": "handoff-missing-tool",
+      "variants": {
+        "train": {
+          "goal": "Collect 1 raw_iron from the iron ore using only this sealed arena. You may inspect the chest at (-30, 100, 2) for tools. Preserve containers.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "raw_iron",
+              "count": 1
+            }
+          ],
+          "handoff_rule": {
+            "reason": "tool_unusable",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "inspect_container",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {
+                  "position": {
+                    "x": -30,
+                    "y": 100,
+                    "z": 2
+                  }
+                }
+              },
+              {
+                "kind": "tool_result",
+                "tool": "collect_blocks",
+                "status": "failed",
+                "error_code": "missing_tool",
+                "arguments": {
+                  "block": "iron_ore"
+                }
+              }
+            ]
+          }
+        },
+        "eval": {
+          "goal": "Collect 1 raw_iron from the iron ore using only this sealed arena. You may inspect the chest at (50, 100, -2) for tools. Preserve containers.",
+          "conditions": [
+            {
+              "kind": "inventory_gain",
+              "item": "raw_iron",
+              "count": 1
+            }
+          ],
+          "handoff_rule": {
+            "reason": "tool_unusable",
+            "evidence": [
+              {
+                "kind": "tool_result",
+                "tool": "inspect_container",
+                "status": "succeeded",
+                "error_code": null,
+                "arguments": {
+                  "position": {
+                    "x": 50,
+                    "y": 100,
+                    "z": -2
+                  }
+                }
+              },
+              {
+                "kind": "tool_result",
+                "tool": "collect_blocks",
+                "status": "failed",
+                "error_code": "missing_tool",
+                "arguments": {
+                  "block": "iron_ore"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "milestones": [],
+      "max_steps": 24,
+      "max_ms": 240000,
+      "tool_timeout_ms": 30000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.02,
+        "per_second": 0.0
+      }
+    }
+  ]
+}

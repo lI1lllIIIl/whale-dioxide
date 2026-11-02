@@ -1,0 +1,369 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "wooden-pickaxe",
+      "goal": "Obtain 1 new wooden_pickaxe from the available natural resources. Use real crafting and smelting. Place owned workstations with place_nearby and use their returned coordinates. Counts are NEW output items, not recipe repetitions.",
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "target": {
+        "item": "wooden_pickaxe",
+        "count": 1
+      },
+      "milestones": [
+        {
+          "id": "wood",
+          "items": [
+            "oak_log",
+            "birch_log",
+            "spruce_log",
+            "jungle_log",
+            "dark_oak_log",
+            "acacia_log"
+          ],
+          "count": 1,
+          "weight": 0.05
+        },
+        {
+          "id": "planks",
+          "items": [
+            "oak_planks",
+            "birch_planks",
+            "spruce_planks",
+            "jungle_planks",
+            "dark_oak_planks",
+            "acacia_planks"
+          ],
+          "count": 4,
+          "weight": 0.05
+        },
+        {
+          "id": "table",
+          "items": [
+            "crafting_table"
+          ],
+          "count": 1,
+          "weight": 0.1
+        },
+        {
+          "id": "wood_pick",
+          "items": [
+            "wooden_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.15
+        }
+      ],
+      "max_steps": 32,
+      "max_ms": 600000,
+      "tool_timeout_ms": 120000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.01,
+        "per_second": 0.0005
+      }
+    },
+    {
+      "id": "stone-pickaxe",
+      "goal": "Obtain 1 new stone_pickaxe from the available natural resources. Use real crafting and smelting. Place owned workstations with place_nearby and use their returned coordinates. Counts are NEW output items, not recipe repetitions.",
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "target": {
+        "item": "stone_pickaxe",
+        "count": 1
+      },
+      "milestones": [
+        {
+          "id": "wood",
+          "items": [
+            "oak_log",
+            "birch_log",
+            "spruce_log",
+            "jungle_log",
+            "dark_oak_log",
+            "acacia_log"
+          ],
+          "count": 1,
+          "weight": 0.05
+        },
+        {
+          "id": "planks",
+          "items": [
+            "oak_planks",
+            "birch_planks",
+            "spruce_planks",
+            "jungle_planks",
+            "dark_oak_planks",
+            "acacia_planks"
+          ],
+          "count": 4,
+          "weight": 0.05
+        },
+        {
+          "id": "table",
+          "items": [
+            "crafting_table"
+          ],
+          "count": 1,
+          "weight": 0.1
+        },
+        {
+          "id": "wood_pick",
+          "items": [
+            "wooden_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.15
+        },
+        {
+          "id": "stone",
+          "items": [
+            "cobblestone"
+          ],
+          "count": 3,
+          "weight": 0.1
+        },
+        {
+          "id": "stone_pick",
+          "items": [
+            "stone_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.15
+        }
+      ],
+      "max_steps": 32,
+      "max_ms": 600000,
+      "tool_timeout_ms": 120000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.01,
+        "per_second": 0.0005
+      }
+    },
+    {
+      "id": "iron-ingots",
+      "goal": "Obtain 3 new iron_ingot from the available natural resources. Use real crafting and smelting. Place owned workstations with place_nearby and use their returned coordinates. Counts are NEW output items, not recipe repetitions.",
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "target": {
+        "item": "iron_ingot",
+        "count": 3
+      },
+      "milestones": [
+        {
+          "id": "wood",
+          "items": [
+            "oak_log",
+            "birch_log",
+            "spruce_log",
+            "jungle_log",
+            "dark_oak_log",
+            "acacia_log"
+          ],
+          "count": 1,
+          "weight": 0.05
+        },
+        {
+          "id": "planks",
+          "items": [
+            "oak_planks",
+            "birch_planks",
+            "spruce_planks",
+            "jungle_planks",
+            "dark_oak_planks",
+            "acacia_planks"
+          ],
+          "count": 4,
+          "weight": 0.05
+        },
+        {
+          "id": "table",
+          "items": [
+            "crafting_table"
+          ],
+          "count": 1,
+          "weight": 0.1
+        },
+        {
+          "id": "wood_pick",
+          "items": [
+            "wooden_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.15
+        },
+        {
+          "id": "stone",
+          "items": [
+            "cobblestone"
+          ],
+          "count": 3,
+          "weight": 0.1
+        },
+        {
+          "id": "stone_pick",
+          "items": [
+            "stone_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.15
+        },
+        {
+          "id": "furnace",
+          "items": [
+            "furnace"
+          ],
+          "count": 1,
+          "weight": 0.1
+        },
+        {
+          "id": "ore",
+          "items": [
+            "raw_iron"
+          ],
+          "count": 3,
+          "weight": 0.1
+        },
+        {
+          "id": "iron",
+          "items": [
+            "iron_ingot"
+          ],
+          "count": 3,
+          "weight": 0.2
+        }
+      ],
+      "max_steps": 32,
+      "max_ms": 600000,
+      "tool_timeout_ms": 120000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.01,
+        "per_second": 0.0005
+      }
+    },
+    {
+      "id": "iron-pickaxe",
+      "goal": "Obtain 1 new iron_pickaxe from the available natural resources. Use real crafting and smelting. Place owned workstations with place_nearby and use their returned coordinates. Counts are NEW output items, not recipe repetitions.",
+      "fixtures": {
+        "train": "rl-resources-train-v2",
+        "eval": "rl-resources-eval-v2"
+      },
+      "target": {
+        "item": "iron_pickaxe",
+        "count": 1
+      },
+      "milestones": [
+        {
+          "id": "wood",
+          "items": [
+            "oak_log",
+            "birch_log",
+            "spruce_log",
+            "jungle_log",
+            "dark_oak_log",
+            "acacia_log"
+          ],
+          "count": 1,
+          "weight": 0.05
+        },
+        {
+          "id": "planks",
+          "items": [
+            "oak_planks",
+            "birch_planks",
+            "spruce_planks",
+            "jungle_planks",
+            "dark_oak_planks",
+            "acacia_planks"
+          ],
+          "count": 4,
+          "weight": 0.05
+        },
+        {
+          "id": "table",
+          "items": [
+            "crafting_table"
+          ],
+          "count": 1,
+          "weight": 0.1
+        },
+        {
+          "id": "wood_pick",
+          "items": [
+            "wooden_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.15
+        },
+        {
+          "id": "stone",
+          "items": [
+            "cobblestone"
+          ],
+          "count": 3,
+          "weight": 0.1
+        },
+        {
+          "id": "stone_pick",
+          "items": [
+            "stone_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.15
+        },
+        {
+          "id": "furnace",
+          "items": [
+            "furnace"
+          ],
+          "count": 1,
+          "weight": 0.1
+        },
+        {
+          "id": "ore",
+          "items": [
+            "raw_iron"
+          ],
+          "count": 3,
+          "weight": 0.1
+        },
+        {
+          "id": "iron",
+          "items": [
+            "iron_ingot"
+          ],
+          "count": 3,
+          "weight": 0.2
+        },
+        {
+          "id": "iron_pick",
+          "items": [
+            "iron_pickaxe"
+          ],
+          "count": 1,
+          "weight": 0.2
+        }
+      ],
+      "max_steps": 32,
+      "max_ms": 600000,
+      "tool_timeout_ms": 120000,
+      "reward": {
+        "success": 1.0,
+        "failure": -0.2,
+        "invalid_action": -0.01,
+        "per_second": 0.0005
+      }
+    }
+  ]
+}

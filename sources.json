@@ -1,0 +1,34 @@
+{
+  "schema_version": 2,
+  "checked_at_utc": "2026-10-31",
+  "verification_scope": "Selected official source/API declarations and package manifests; integration with a real game has not run.",
+  "upstreams": [
+    {
+      "id": "mineflayer",
+      "repository": "https://github.com/PrismarineJS/mineflayer",
+      "code_revision": "5a252e6d258882b042e60e21c37d552cdf3b3380",
+      "package": "mineflayer",
+      "package_version": "4.39.0",
+      "role": "game_client_and_primitives",
+      "runtime_verified": false
+    },
+    {
+      "id": "mineflayer_pathfinder",
+      "repository": "https://github.com/PrismarineJS/mineflayer-pathfinder",
+      "code_revision": "b07a419a4181d242bc4b9f8648a4f624e587c18f",
+      "package": "mineflayer-pathfinder",
+      "package_version": "2.4.5",
+      "role": "bounded_navigation",
+      "runtime_verified": false
+    }
+  ],
+  "research_decisions": {
+    "observation": "client_known_structured_text",
+    "action_space": "function_calls",
+    "executor": "mineflayer",
+    "initial_model": null,
+    "selection_basis": "User approved the text/function-call architecture on 2026-10-31.",
+    "visual_history": "legacy/visual-v1"
+  },
+  "dependency_provenance": "package-lock.json pins npm distributions and transitive packages. Reference source commits are not assertions that the npm tarballs are identical Git trees."
+}

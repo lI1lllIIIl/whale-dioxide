@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "checked_at_utc": "2026-10-30",
+  "verification_scope": "Official repository metadata and selected documentation/entry points; no runtime reproduction or full code audit.",
+  "upstreams": [
+    {
+      "id": "jarvis_vla",
+      "repository": "https://github.com/CraftJarvis/JarvisVLA",
+      "observed_branch": "master",
+      "code_revision": "0aafd2ed0ba9270f40d710440ca70cdc3fa48a11",
+      "paper": "https://arxiv.org/abs/2503.16365",
+      "model_card": "https://huggingface.co/CraftJarvis/JarvisVLA-Qwen2-VL-7B",
+      "role": "initial_actor",
+      "environment_backend": "MineStudio",
+      "local_checkout": null,
+      "runtime_verified": false,
+      "weights_revision": null,
+      "weights_sha256": null
+    },
+    {
+      "id": "steve1",
+      "repository": "https://github.com/Shalev-Lifshitz/STEVE-1",
+      "observed_branch": "main",
+      "code_revision": "903b244796322f4d0073a8f62c05f51eac3aed52",
+      "paper": "https://arxiv.org/abs/2306.00937",
+      "role": "optional_comparison_actor",
+      "environment_backend": "MineRL",
+      "local_checkout": null,
+      "runtime_verified": false,
+      "weights_revision": null,
+      "weights_sha256": null
+    }
+  ],
+  "research_decisions": {
+    "initial_actor": "jarvis_vla",
+    "selection_basis": "User confirmed the prior conversation decision in this chat on 2026-10-30.",
+    "comparison_actor": "steve1"
+  }
+}
