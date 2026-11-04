@@ -4,6 +4,7 @@ import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import json
+from .context import ContextMemory, clean, compact_turn
 from typing import Any, Awaitable, Callable, Protocol
 
 
@@ -98,6 +99,7 @@ class Session:
     initial: list[dict]
     pending: list[dict] = field(default_factory=list)
     history: list[list[dict]] = field(default_factory=list)
+    memory: ContextMemory = field(default_factory=ContextMemory)
 
 
 def entry_messages(options, entry):
@@ -175,18 +177,26 @@ async def _run(options, payload):
         mode = machine.mode
         config, session = options.modes[mode], sessions[mode]
         tools = [*config.tools, SWITCH_TOOL]
-        fresh = [] if not config.observe else [{'role': 'user', 'content': json.dumps(
-            {'kind': 'observation', 'state': await config.observe()}, ensure_ascii=False)}]
+        state = await config.observe() if config.observe else None
+        session.memory.observe(state)
         await checkpoint()
-        retained = session.history[-options.history_turns:]
-        while True:
-            messages = [{'role': 'system', 'content': config.prompt}, *session.initial,
-                        *[m for batch in retained for m in batch], *session.pending, *fresh]
-            if len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False)) <= options.max_context_chars:
-                break
-            if not retained:
-                raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
-            retained = retained[1:]
+        retained = [compact_turn(batch, fresh_observation=bool(config.observe)) for batch in session.history[-options.history_turns:]]
+        fitted = False
+        for facts in session.memory.views():
+            observation = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
+            if facts: observation['memory'] = facts
+            fresh = [] if not observation else [{'role': 'user', 'content': json.dumps(observation, ensure_ascii=False, separators=(',', ':'))}]
+            while True:
+                messages = [{'role': 'system', 'content': config.prompt}, *session.initial,
+                            *[m for batch in retained for m in batch], *session.pending, *fresh]
+                if len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False)) <= options.max_context_chars:
+                    fitted = True
+                    break
+                if not retained: break
+                retained = retained[1:]
+            if fitted: break
+        if not fitted:
+            raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
         options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools)})
         reply = await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
         # Cancellation must be observed before a late provider can start an action.
@@ -197,9 +207,12 @@ async def _run(options, payload):
             return {'reason': 'model_finished', 'mode': mode.value, 'turns': turn + 1,
                     'switches': switches, 'text': reply['message'].get('content')}
         assistant = copy.deepcopy(reply['message']); assistant['content'] = None
-        batch = [*session.pending, *fresh, assistant]
+        # Memory is re-rendered separately; never copy it back into history.
+        history_fresh = [] if not config.observe else [{'role':'user','content':json.dumps({'kind':'observation','state':clean(state)},ensure_ascii=False)}]
+        batch = [*session.pending, *history_fresh, assistant]
         entry = target_messages = None
         for call in calls:
+            args = None
             try:
                 if len(calls) != 1:
                     raise HarnessError('multiple_calls', 'Use one call per turn; no action was executed')
@@ -234,12 +247,14 @@ async def _run(options, payload):
                           'error': {'code': getattr(error, 'code', 'invalid_arguments' if isinstance(error, json.JSONDecodeError) else 'execution_error'),
                                     'message': str(error)}}
             await checkpoint()
+            session.memory.record(result, args if 'args' in locals() else None)
             batch.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
             options.log('harness_tool_result', {'mode': mode.value, 'turn': turn, 'result': copy.deepcopy(result)})
         session.pending = []
         session.history = [*session.history, batch][-options.history_turns:]
         if entry:
             if entry.target in sessions:
+                sessions[entry.target].memory.invalidate('mode_reentry')
                 sessions[entry.target].pending.extend(target_messages)
             else:
                 sessions[entry.target] = Session(target_messages)

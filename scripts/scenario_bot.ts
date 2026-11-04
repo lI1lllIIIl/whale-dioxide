@@ -1,6 +1,6 @@
 // Controller-owned real passive peer; no model, commands, combat or pathfinding.
 import mineflayer from 'mineflayer'
-const bot = mineflayer.createBot({ host: '127.0.0.1', port: 25565, username: 'AIMCPeer', version: '1.20.4', auth: 'offline', respawn: false, logErrors: false })
+const bot = mineflayer.createBot({ host: '127.0.0.1', port: Number(process.env.AIMC_SERVER_PORT ?? 25565), username: 'AIMCPeer', version: '1.20.4', auth: 'offline', respawn: false, logErrors: false })
 let closing = false
 function close() { if (!closing) { closing = true; bot.quit('Actor scenario controller closed') } }
 bot.once('spawn', () => { bot.clearControlStates(); process.stdout.write(JSON.stringify({ ready: true, username: bot.username }) + '\n') })

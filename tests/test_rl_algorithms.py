@@ -57,18 +57,31 @@ class OfflineAlgorithmTests(unittest.TestCase):
         self.assertAlmostEqual(advantage[0], 2.1); self.assertAlmostEqual(returns[0], 2.3)
         with self.assertRaises(ValueError): generalized_advantages([math.nan], [0], 1, 1)
 
-    def test_environment_reward_is_on_last_token_and_budgets_are_terminal(self):
+    def test_environment_reward_is_on_tool_decisions_and_budgets_are_terminal(self):
         episode = {'reward': 1., 'reason': 'step_budget', 'terminated': False, 'truncated': True, 'steps': [
-            {'sample': {'completion_ids': [3, 4], 'old_values': [0., 0.]}, 'transition': {'reward': .25}},
-            {'sample': {'completion_ids': [5], 'old_values': [0.]}, 'transition': {'reward': .75}}]}
+            {'sample': {'completion_ids': [3, 4], 'old_value': 0.}, 'transition': {'reward': .25}},
+            {'sample': {'completion_ids': [5], 'old_value': 0.}, 'transition': {'reward': .75}}]}
         target = ppo_targets(episode, algorithm())
-        self.assertEqual(target['returns'], [1., 1., .75])
+        self.assertEqual(target['returns'], [1., .75])
         episode['reason'] = 'collector_cut'
         with self.assertRaisesRegex(ValueError, 'bootstrap'): ppo_targets(episode, algorithm())
         episode['bootstrap_value'] = .5
-        self.assertEqual(ppo_targets(episode, algorithm())['returns'], [1.5, 1.5, 1.25])
+        self.assertEqual(ppo_targets(episode, algorithm())['returns'], [1.5, 1.25])
         episode['terminal_for_learning'] = True
         with self.assertRaisesRegex(ValueError, 'Terminal'): ppo_targets(episode, algorithm())
+
+    def test_decision_gae_does_not_decay_through_function_syntax_tokens(self):
+        setting = algorithm(); setting['gae_lambda'] = .95
+        def episode(length):
+            return {'reward': .98, 'terminated': True, 'steps': [
+                {'sample': {'completion_ids': [3]*length, 'old_value': .2}, 'transition': {'reward': -.01}},
+                {'sample': {'completion_ids': [4], 'old_value': .3}, 'transition': {'reward': .99}}]}
+        short, long = ppo_targets(episode(1), setting), ppo_targets(episode(200), setting)
+        self.assertEqual(short, long)
+        self.assertAlmostEqual(short['advantages'][0], .7455)
+        self.assertAlmostEqual(short['returns'][0], .9455)
+        legacy = episode(1); legacy['steps'][0]['sample']['old_values'] = [.2]
+        with self.assertRaisesRegex(ValueError, 'recollect'): ppo_targets(legacy, setting)
 
 
 @unittest.skipUnless(importlib.util.find_spec('torch'), 'PyTorch required for real CPU optimizer tests')
@@ -108,7 +121,7 @@ class CpuAlgorithmTests(unittest.TestCase):
                 'bootstrap_value': 0., 'reason': 'goal_satisfied' if reward else 'policy_finished', 'reward': reward,
                 'success': bool(reward),
                 'steps': [{'sample': {'policy_version': 0, 'prompt_ids': [0, 1], 'completion_ids': ids,
-                    'completion_mask': [1]*len(ids), 'old_logprobs': logprobs.tolist(), 'old_values': values.tolist(), 'reference_logprobs': None},
+                    'completion_mask': [1]*len(ids), 'old_logprobs': logprobs.tolist(), 'old_value': float(values), 'reference_logprobs': None},
                     'transition': {'reward': reward}}]})
 
     def optimizer(self):
@@ -135,9 +148,30 @@ class CpuAlgorithmTests(unittest.TestCase):
             self.policy.value_head.weight.fill_(1.)
             self.policy.value_head.bias.zero_()
         _, values = completion_statistics(self.model, [0, 1], [2, 3], self.policy.value_head)
-        expected = self.model.embedding(torch.tensor([1, 2])).sum(-1)
+        expected = self.model.embedding(torch.tensor(1)).sum()
         self.assertTrue(torch.allclose(values, expected))
         self.assertEqual(len(self.model.lm_head._forward_pre_hooks), 0)
+
+    def test_ppo_weights_complete_decisions_equally_instead_of_completion_lengths(self):
+        from training.objective import completion_statistics
+        results = []
+        for length in [1, 20]:
+            policy = copy.deepcopy(self.policy)
+            episode = copy.deepcopy(self.episodes[0])
+            episode['steps'] = []
+            for ids, reward in [([2]*length, 0.), ([3], 1.)]:
+                with self.torch.no_grad():
+                    probs, value = completion_statistics(policy.model, [0, 1], ids, policy.value_head)
+                episode['steps'].append({'sample': {'policy_version': 0, 'prompt_ids': [0, 1],
+                    'completion_ids': ids, 'completion_mask': [1]*len(ids), 'old_logprobs': probs.tolist(),
+                    'old_value': float(value)}, 'transition': {'reward': reward}})
+            setting = algorithm(); setting.update(minibatch_episodes=1, gamma=0., normalize_advantages=False)
+            optimizer = self.torch.optim.AdamW(trainable_parameters(policy), lr=.01)
+            result = update_group(policy, optimizer, [episode], {**SETTINGS, 'epochs_per_group': 1}, algorithm=setting)
+            results.append(result['updates'][0])
+        for result in results:
+            self.assertAlmostEqual(result['actor_loss'], -.5, places=5)
+            self.assertAlmostEqual(result['value_loss'], .25, places=5)
 
     def test_value_clipping_has_the_expected_gradient(self):
         from training.objective import clipped_value_loss
@@ -169,7 +203,7 @@ class CpuAlgorithmTests(unittest.TestCase):
         self.episodes[0]['split'] = 'eval'
         with self.assertRaisesRegex(ValueError, 'Evaluation'): update_group(self.policy, self.optimizer(), self.episodes, SETTINGS, algorithm=algorithm())
         self.episodes[0]['split'] = 'train'
-        self.episodes[0]['steps'][0]['sample']['old_values'] = [math.nan, 0.]
+        self.episodes[0]['steps'][0]['sample']['old_value'] = math.nan
         with self.assertRaisesRegex(ValueError, 'value'): validate_group(self.episodes, 2)
 
     def test_budget_failure_never_starts_optimizer_step(self):
@@ -254,7 +288,7 @@ class CpuAlgorithmTests(unittest.TestCase):
         for episode in episodes:
             sample = episode['steps'][0]['sample']
             with torch.no_grad(): old, values = completion_statistics(model, sample['prompt_ids'], sample['completion_ids'], policy.value_head)
-            sample['old_logprobs'] = old.tolist(); sample['old_values'] = values.tolist()
+            sample['old_logprobs'] = old.tolist(); sample['old_value'] = float(values)
         optimizer = torch.optim.AdamW(trainable_parameters(policy), lr=.001)
         result = update_group(policy, optimizer, episodes, {**SETTINGS, 'epochs_per_group': 1}, algorithm=algorithm())
         self.assertEqual(result['optimizer_steps'], 1)
@@ -298,7 +332,7 @@ class CpuAlgorithmTests(unittest.TestCase):
             episode.update(task_id=args[2], policy_version=policy.version, interface_sha256=contract['sha256'])
             sample = episode['steps'][0]['sample']; sample['policy_version'] = policy.version
             with torch.no_grad(): probs, values = completion_statistics(policy.model, sample['prompt_ids'], sample['completion_ids'], policy.value_head)
-            sample.update(old_logprobs=probs.tolist(), old_values=values.tolist())
+            sample.update(old_logprobs=probs.tolist(), old_value=float(values))
             return episode
         def save(path):
             path.mkdir(); torch.save(policy.model.state_dict(), path/'actor.pt')

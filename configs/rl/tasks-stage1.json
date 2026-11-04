@@ -4,10 +4,10 @@
     {
       "id": "stage1-navigation",
       "scenario": "stage1-navigation",
-      "goal": "Reach within 1 block of the gold marker at (-24, 100, -4) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "goal": "Reach within 1 block of the coordinate (-24, 100, -4) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
       "variants": {
         "train": {
-          "goal": "Reach within 1 block of the gold marker at (-24, 100, -4) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "goal": "Reach within 1 block of the coordinate (-24, 100, -4) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
           "conditions": [
             {
               "kind": "at_position",
@@ -40,7 +40,7 @@
           }
         },
         "eval": {
-          "goal": "Reach within 1 block of the gold marker at (44, 100, -10) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "goal": "Reach within 1 block of the coordinate (44, 100, -10) without mining or placing blocks. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
           "conditions": [
             {
               "kind": "at_position",
@@ -67,7 +67,8 @@
         "success": 1.0,
         "failure": -0.2,
         "invalid_action": -0.02,
-        "per_second": 0.0
+        "per_second": 0.0,
+        "step_cost": 0.01
       }
     },
     {
@@ -110,7 +111,8 @@
         "success": 1.0,
         "failure": -0.2,
         "invalid_action": -0.02,
-        "per_second": 0.0
+        "per_second": 0.0,
+        "step_cost": 0.01
       }
     },
     {
@@ -162,7 +164,8 @@
         "success": 1.0,
         "failure": -0.2,
         "invalid_action": -0.02,
-        "per_second": 0.0
+        "per_second": 0.0,
+        "step_cost": 0.01
       }
     },
     {
@@ -224,16 +227,17 @@
         "success": 1.0,
         "failure": -0.2,
         "invalid_action": -0.02,
-        "per_second": 0.0
+        "per_second": 0.0,
+        "step_cost": 0.01
       }
     },
     {
       "id": "stage1-combat",
       "scenario": "stage1-combat",
-      "goal": "Defeat the cow at the gold marker (-25, 100, 0). Inspect the marker if no target is visible. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+      "goal": "Defeat the cow near (-25, 100, 0). If no target is visible, move to that coordinate and observe before concluding it is absent. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
       "variants": {
         "train": {
-          "goal": "Defeat the cow at the gold marker (-25, 100, 0). Inspect the marker if no target is visible. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "goal": "Defeat the cow near (-25, 100, 0). If no target is visible, move to that coordinate and observe before concluding it is absent. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
           "conditions": [
             {
               "kind": "confirmed_kill",
@@ -268,7 +272,7 @@
           }
         },
         "eval": {
-          "goal": "Defeat the pig at the gold marker (48, 100, -7). Inspect the marker if no target is visible. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
+          "goal": "Defeat the pig near (48, 100, -7). If no target is visible, move to that coordinate and observe before concluding it is absent. Use only this sealed arena; preserve containers and workstations. Do not attack players.",
           "conditions": [
             {
               "kind": "confirmed_kill",
@@ -315,7 +319,8 @@
         "success": 1.0,
         "failure": -0.2,
         "invalid_action": -0.02,
-        "per_second": 0.0
+        "per_second": 0.0,
+        "step_cost": 0.01
       }
     },
     {
@@ -374,7 +379,8 @@
         "success": 1.0,
         "failure": -0.2,
         "invalid_action": -0.02,
-        "per_second": 0.0
+        "per_second": 0.0,
+        "step_cost": 0.01
       }
     }
   ]

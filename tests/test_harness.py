@@ -330,3 +330,35 @@ class ConfigTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MemoryIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mode_memory_is_private_and_container_facts_are_stale_on_return(self):
+        count = 0
+        position = {'x': 1, 'y': 100, 'z': 2}
+        async def task(messages, _):
+            nonlocal count
+            count += 1
+            if count == 1: return reply(call('inspect-own', 'inspect_container', {'position': position}))
+            if count == 2: return switch('to-thinking', 'thinking', 'explicit-help')
+            observation = json.loads(messages[-1]['content'])
+            fact = observation['memory']['containers'][0]
+            self.assertTrue(fact['requires_inspection'])
+            self.assertNotIn('slots', fact)
+            self.assertNotIn('thinking-only-data', json.dumps(messages))
+            return reply()
+        async def thinking(messages, _):
+            self.assertNotIn('private-item-key', json.dumps(messages))
+            return switch('return', 'task', 'explicit-return')
+        async def execute(call_, args):
+            return {'tool': 'inspect_container', 'status': 'succeeded', 'data': {'result': {
+                'position': position, 'slots': [{'slot': 0, 'item': {'name': 'iron_ingot', 'count': 1,
+                    'item_key': 'private-item-key'}}]}}}
+        opts = options(task=ModelDouble(task), thinking=ModelDouble(thinking))
+        opts.modes[Mode.TASK].tools = [{'name': 'inspect_container'}]
+        opts.modes[Mode.TASK].execute = execute
+        opts.modes[Mode.TASK].observe = lambda: asyncio.sleep(0, result={'health': 20})
+        result = await run_harness(opts)
+        self.assertEqual(result['switches'], 2)
+
+if __name__ == '__main__': unittest.main()

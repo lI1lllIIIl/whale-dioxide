@@ -1,6 +1,6 @@
 # PPO / GRPO 算法后端
 
-本次范围是 Python 训练后端、概率／价值对齐、更新与边界检查点。未修改任务生成器、任务目录、奖励定义或 Minecraft 重置流程，也没有启动真实 Qwen 训练。三模式 harness 尚未接入该训练器；这里继续使用已有单 actor 采样接口，避免同时改变策略接口和算法。
+当前后端提供 GRPO 与工具决策级 PPO。2026-11-02 修正了 PPO 的价值与 GAE 粒度；相关上下文与动作成本更改见 [核心修复](core-context-reward-ppo.md)。本次修复不恢复已暂停的模型／游戏实验。三模式 harness 尚未接入完整 RL 模式循环，原子采样器与 harness 共用上下文事实管理。
 
 ## 文件与配置
 
@@ -11,13 +11,13 @@
 - `training/trainer.py` / `cli.py`：保持原有场景采样调用，选择算法、记录更新、导出检查点。
 - `configs/rl/train-actor-ppo-qwen35.json` / `train-actor-grpo-qwen35.json`：各自独立的 v2 示例，不覆盖原配置。
 
-v1 配置继续按历史 GRPO 设置解析：组内归一化、整组一次更新。v2 显式填写 `algorithm`，允许每个新分组 1–8 个优化 epoch，`minibatch_episodes` 控制每次 optimizer.step 使用多少条完整轨迹。每个 minibatch 内按轨迹等权，轨迹内 assistant token 取均值。
+v1 配置继续按历史 GRPO 设置解析：组内归一化、整组一次更新。v2 显式填写 `algorithm`，允许每个新分组 1–8 个优化 epoch，`minibatch_episodes` 控制每次 optimizer.step 使用多少条完整轨迹。每个 minibatch 内轨迹等权。GRPO 在轨迹内平均生成 token；PPO 在轨迹内平均工具决策，再对各决策的生成 token 取均值。
 
 两个新示例均选择 `inventory-sort`、`replace-worn-tool`，2 组 × 每组 4 条轨迹，2 个 epoch，每个 minibatch 2 条轨迹，运行上限 7200 秒。它们是联调配置，不是已批准的正式实验预算。不要把旧的 1 组导航烟测配置当作这两个任务的训练入口。
 
 ## 统一概率与损失边界
 
-模型固定 revision、NF4/BF16、LoRA rank 和采样设置继续来自公共 policy profile，提示词与工具构建函数不变。两种算法都保存采样时的精确 prompt/completion token、旧策略概率及 policy_version；组内完成全部采样后才开始更新。prompt、system 和 tool 返回均没有训练标签。
+模型固定 revision、NF4/BF16、LoRA rank 和采样设置继续来自公共 policy profile，提示词、工具、上下文版本由公共接口摘要固定。两种算法都保存采样时的精确 prompt/completion token、旧策略概率及 policy_version；组内完成全部采样后才开始更新。prompt、system 和 tool 返回均没有训练标签。
 
 每次成功的 optimizer.step 将 policy_version 加一。多个 epoch 使用同一批冻结的旧概率，不重新采样、不重算“旧概率”。下一批轨迹必须来自更新后的策略版本，旧轨迹不能重新送入一次新的 update_group。
 
@@ -29,21 +29,21 @@ v1 配置继续按历史 GRPO 设置解析：组内归一化、整组一次更�
 
 这保留现有奖励语义：全部任务失败时，惩罚差异仍可产生非零优势。算法层不把该情况伪装成任务进步，也不偷偷改变奖励。正式实验应结合任务完成、合理交接、失败原因和零方差组比例审查训练信号。
 
-## PPO 的 token 与价值对齐
+## PPO 的工具决策与价值对齐
 
-PPO 使用 assistant-token 级状态与价值：
+一次完整模型回复及其执行反馈构成一个决策步，包括被拒绝的调用或主动结束：
 
-1. 预测第一个 completion token 的状态是 prompt 最后一个位置的隐藏状态。
-2. 预测后续 completion token 的状态是前一个 token 所在位置的隐藏状态。
-3. 一次模型回复产生的环境 reward 只记在该回复最后一个生成 token 上，包括回复末尾的 EOS（如有）。其余 token 的环境 reward 为零。
-4. 下一次回复的第一个 token 状态来自加入实际工具反馈／观察后的新 prompt。观察和工具文本不作为 action，不计算损失，也不增加额外 GAE 步。
-5. 将 episode 中 assistant token 顺序拼接，用固定的采样时 `old_values` 计算 GAE 和 return，再按原回复边界切片用于训练。
+1. 价值头只读取 prompt 最后一个位置的隐藏状态，在生成任何调用 token 之前预测一个标量 V(s)。采样记录为 `old_value`。
+2. 环境给出的该次 transition reward 直接作为该决策步奖励，不再放到回复末尾 token。
+3. 按实际工具决策顺序，用冻结的采样价值计算 GAE 和 return。gamma、lambda 的单位是一次决策，不是生成 token 或游戏秒数；默认 gamma=1、lambda=0.95。
+4. 同一决策优势用于该回复的全部生成 token。actor 仍使用逐 token 概率比的 clipped surrogate，先对回复 token 求均值，再对决策求均值，不使用完整字符串概率乘积的裁剪。
+5. critic 每次决策只拟合一个 return，使用相对冻结 `old_value` 的 clipped value loss，不重复按回复长度计算价值损失。
 
-价值头读取真正传给输出 embedding / lm_head 的最后隐藏状态，通过可移除的 forward pre-hook 捕获，只保留评分所需的末尾位置；不请求所有层的 output_hidden_states。正常及异常路径都会移除 hook。
+回复更长不会额外增加 GAE 时间步，也不会增大该决策在 actor/critic 损失中的权重。观察、提示词和工具反馈没有预测标签，但它们作为输入可以影响可训练 LoRA 的梯度。
 
-PPO 支持 gamma、gae_lambda、优势归一化、value_coefficient 和 value_clip_range。gamma 和 lambda 的单位是**生成 token**，不是游戏秒数或一次工具调用；示例 gamma=1，避免额外引入按生成长度折扣 reward 的效应。GAE 的 lambda 仍按 token 生效。
+价值头使用输出 embedding 的可移除 forward pre-hook，只计算末尾 prompt 位置，不请求所有层隐藏状态。正常及异常路径都会移除 hook。优势／return 和旧概率、旧价值在同一组全部 epoch 中固定。没有额外 entropy bonus 或自适应 KL 控制器；KL 默认仍为 0。
 
-actor 使用逐 token 概率比的 clipped surrogate；critic 使用相对采样时旧价值的 clipped value loss。优势／return 和旧概率、旧价值在所有 epoch 中固定。没有额外 entropy bonus 或自适应 KL 控制器；KL 系数与原配置一致，默认仍为 0。
+旧 `old_values` token 数组不能送入新 PPO 更新；新记录要求有限标量 `old_value`。检查点写入 `credit_assignment=tool-decision-ppo-v2`，旧 token 级 PPO 检查点在恢复前拒绝，不能静默混用 critic 语义。
 
 ## 终局与截断
 

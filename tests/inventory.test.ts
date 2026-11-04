@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { itemView, itemKey, moveSlots, swapSlots, transferTargets, type SlotItem, type SlotPort } from '../src/environment/inventory.ts'
+import { itemView, itemKey, moveSlots, swapSlots, transferTargets, storeCraftCursor, type SlotItem, type SlotPort } from '../src/environment/inventory.ts'
 import { ActionError } from '../src/runtime/errors.ts'
 import { callTool, toolSpecs, validate } from '../src/tools.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
@@ -105,4 +105,59 @@ test('inventory tool routing deduplicates calls and rejects protected slots', as
   await callTool(game, scheduler, 'id', 'move_inventory_item', args, 100, signal())
   assert.equal(calls, 1)
   assert.throws(() => validate(toolSpecs.find(x => x.name === 'move_inventory_item')!.parameters, { ...args, source_slot: -999 }), /range/)
+})
+
+
+test('confirmed crafted cursor is stored using only player slots, merging before empty storage', async () => {
+  const slots = Array(46).fill(null); slots[0] = stack(3, 1); slots[9] = stack(3, 63)
+  const w = windowPort(slots)
+  // Pick up a simulated server-confirmed crafted output, then remove its old slot.
+  w.slots[45] = stack(3, 4); await w.port.click(45, 0)
+  await storeCraftCursor(w.port, 3, signal())
+  assert.equal(w.port.cursor(), null)
+  assert.equal(w.slots[0]?.count, 1) // crafting output slot is never clicked
+  assert.equal(w.slots[9]?.count, 64)
+  assert.equal(w.slots[10]?.count, 3)
+  assert.equal(w.confirmations(), 2)
+})
+
+test('craft cursor storage rejects unexpected output, full storage and unconfirmed clicks', async () => {
+  const slots = Array(46).fill(null); slots[45] = stack(3, 1)
+  const unexpected = windowPort(slots); await unexpected.port.click(45, 0)
+  await assert.rejects(storeCraftCursor(unexpected.port, 4, signal()), /unexpected item/)
+  assert.equal(unexpected.clicks(), 1)
+  const rejected = windowPort(slots); await rejected.port.click(45, 0)
+  rejected.port.click = async () => {}
+  await assert.rejects(storeCraftCursor(rejected.port, 3, signal()), /did not confirm/)
+  assert.equal(rejected.port.cursor()?.count, 1)
+  const full = windowPort(slots); await full.port.click(45, 0)
+  for (let i = 9; i <= 44; i++) full.slots[i] = stack(1, 64)
+  await assert.rejects(storeCraftCursor(full.port, 3, signal()), /No player storage capacity/)
+  assert.equal(full.clicks(), 1)
+})
+
+test('craft reconciles leftover input cursor and a server result not taken by the client', async () => {
+  for (const resultStillInGrid of [false, true]) {
+    const slots = Array(46).fill(null)
+    const w = windowPort(slots)
+    const recipe = { result: { id: 3, count: 1 }, delta: [{ id: 1, count: -4 }, { id: 3, count: 1 }] }
+    const game: any = {
+      storageReady() { assert.equal(w.port.cursor(), null) }, check() {},
+      inventory() { return { crafting_table: w.slots.slice(9, 45).reduce((n, item) => n + (item?.type === 3 ? item.count : 0), 0) } },
+      confirmInventory: async () => {}, slotPort: () => w.port,
+      waitUntil: async (predicate: () => boolean) => { assert.ok(predicate()) },
+      bot: { inventory: {}, registry: { itemsByName: { crafting_table: { id: 3 } } }, recipesFor: () => [recipe],
+        craft: async () => {
+          // Server state after a failed predicted put-away: 16 unused planks
+          // carried, one real result either stored or waiting in grid slot 0.
+          w.slots[9] = stack(1, 16); await w.port.click(9, 0)
+          w.slots[resultStillInGrid ? 0 : 10] = stack(3, 1)
+        } },
+    }
+    const result: any = await MineflayerGame.prototype.craft.call(game, 'crafting_table', 1, null, signal())
+    assert.equal(result.produced, 1)
+    assert.equal(w.port.cursor(), null)
+    assert.equal(w.slots.slice(9, 45).reduce((n, item) => n + (item?.type === 1 ? item.count : 0), 0), 16)
+    assert.equal(w.slots[0], null)
+  }
 })

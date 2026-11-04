@@ -1,10 +1,10 @@
-"""Shared on-policy updates, with GRPO or token-level actor-critic PPO advantages."""
+"""Shared on-policy updates, with trajectory GRPO or tool-decision PPO advantages."""
 import math
 import random
 import time
 from .config import read_algorithm
 from .environment import InfrastructureError
-from .objective import group_advantages, generalized_advantages, token_loss, clipped_value_loss, completion_statistics
+from .objective import group_advantages, generalized_advantages, token_loss, clipped_value_loss, completion_statistics, PPO_CREDIT_VERSION
 from .rollout import validate_group
 
 
@@ -19,14 +19,14 @@ def trainable_parameters(policy):
 def ppo_targets(episode, settings):
     rewards, values = [], []
     for step in episode['steps']:
-        n = len(step['sample']['completion_ids'])
-        old = step['sample'].get('old_values')
-        if not isinstance(old, list) or len(old) != n:
-            raise ValueError('PPO requires exact old values for every completion token')
+        sample = step['sample']
+        old = sample.get('old_value')
+        if 'old_values' in sample or type(old) not in (int, float) or not math.isfinite(old):
+            raise ValueError('PPO requires one finite decision-level old_value; recollect legacy token-value rollouts')
         reward = step['transition']['reward']
         if not math.isfinite(reward): raise ValueError('Nonfinite transition reward')
-        rewards.extend([0.0] * (n-1) + [reward])
-        values.extend(old)
+        rewards.append(reward)
+        values.append(old)
     if not math.isclose(sum(rewards), episode['reward'], abs_tol=1e-8, rel_tol=1e-8):
         raise ValueError('Episode reward does not match transition rewards')
     terminal = episode.get('terminal_for_learning')
@@ -98,36 +98,43 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
                 for index in indices:
                     episode = episodes[index]
                     count = sum(len(step['sample']['completion_ids']) for step in episode['steps'])
-                    start = 0
-                    for step in episode['steps']:
+                    for decision_index, step in enumerate(episode['steps']):
                         check_budget()
                         sample = step['sample']; n = len(sample['completion_ids'])
                         new, values = completion_statistics(policy.model, sample['prompt_ids'], sample['completion_ids'], head if targets is not None else None)
                         old = torch.tensor(sample['old_logprobs'], device=new.device)
                         ref = sample.get('reference_logprobs')
                         reference = None if ref is None else torch.tensor(ref, device=new.device)
-                        advantage = advantages[index] if targets is None else torch.tensor(targets[index]['advantages'][start:start+n], device=new.device)
+                        advantage = advantages[index] if targets is None else targets[index]['advantages'][decision_index]
                         actor = token_loss(new, old, advantage, settings['clip_range'], reference, settings['kl_beta'])
-                        critic = new.new_zeros(n)
-                        if targets is not None:
+                        if targets is None:
+                            weight = 1/(len(indices)*count)
+                            actor_loss = actor.sum()*weight
+                            critic_loss = new.new_zeros(())
+                        else:
+                            if values is None or values.ndim != 0:
+                                raise ValueError('PPO critic must predict one value before the tool decision')
                             target = targets[index]
-                            critic = clipped_value_loss(values,
-                                torch.tensor(target['old_values'][start:start+n], device=values.device),
-                                torch.tensor(target['returns'][start:start+n], device=values.device), algorithm['value_clip_range'])
-                        weight = 1/(len(indices)*count)
-                        loss = (actor + (algorithm['value_coefficient']*critic if targets is not None else 0)).sum()*weight
+                            weight = 1/(len(indices)*len(episode['steps']))
+                            actor_loss = actor.mean()*weight
+                            critic_loss = clipped_value_loss(values.reshape(1),
+                                torch.tensor([target['old_values'][decision_index]], device=values.device),
+                                torch.tensor([target['returns'][decision_index]], device=values.device),
+                                algorithm['value_clip_range']).mean()*weight
+                        loss = actor_loss + (algorithm['value_coefficient']*critic_loss if targets is not None else 0)
                         if not torch.isfinite(loss): raise ValueError('Nonfinite RL loss')
                         loss.backward()
-                        actor_total += float(actor.detach().sum())*weight
-                        critic_total += float(critic.detach().sum())*weight
+                        actor_total += float(actor_loss.detach())
+                        critic_total += float(critic_loss.detach())
+                        # PPO decisions, rather than verbose completions, have equal weight.
+                        metric_weight = weight if targets is None else weight/n
                         with torch.no_grad():
                             logratio = new.detach()-old
-                            approx_kl += float((logratio.exp()-1-logratio).sum())*weight
-                            clip_fraction += float(((logratio.exp()-1).abs() > settings['clip_range']).float().sum())*weight
+                            approx_kl += float((logratio.exp()-1-logratio).sum())*metric_weight
+                            clip_fraction += float(((logratio.exp()-1).abs() > settings['clip_range']).float().sum())*metric_weight
                             if reference is not None:
                                 delta = reference-new.detach()
-                                ref_kl += float((delta.exp()-1-delta).sum())*weight
-                        start += n
+                                ref_kl += float((delta.exp()-1-delta).sum())*metric_weight
                 check_budget()
                 if not all(math.isfinite(v) for v in [actor_total, critic_total, approx_kl, ref_kl, clip_fraction]):
                     raise ValueError('Nonfinite optimizer statistics')
@@ -140,7 +147,8 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
                 updates.append({'epoch': epoch, 'episodes': indices, 'actor_loss': actor_total,
                     'value_loss': critic_total, 'approx_kl': approx_kl, 'reference_kl': ref_kl if settings['kl_beta'] else None,
                     'clip_fraction': clip_fraction, 'gradient_norm': float(norm)})
-        result = {'algorithm': algorithm['name'], 'optimizer_steps': applied, 'advantages': advantages, 'updates': updates}
+        result = {'algorithm': algorithm['name'], 'credit_assignment': PPO_CREDIT_VERSION if targets is not None else 'episode-grpo-v1',
+                  'optimizer_steps': applied, 'advantages': advantages, 'updates': updates}
         if targets is not None:
             returns = [r for target in targets for r in target['returns']]
             old_values = [v for target in targets for v in target['old_values']]

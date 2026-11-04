@@ -27,24 +27,35 @@ def run(config, policy, environment, directory, train=False, resume=None):
         group_dir = directory / f'group-{index:04d}'; group_dir.mkdir(exist_ok=False)
         episodes = []
         try:
-            for member in range(config['group_size']):
-                def progress(partial):
-                    path = group_dir / f'partial-episode-{member:03d}.json'
-                    temporary = path.with_suffix('.tmp')
-                    temporary.write_text(json.dumps(partial, ensure_ascii=False) + '\n')
-                    temporary.replace(path)
-                    if partial['steps']:
-                        transition = partial['steps'][-1]['transition']
-                        tool = transition.get('tool_result') or {}
-                        print(json.dumps({'task_id': task_id, 'episode': member, 'step': len(partial['steps']),
-                            'tool': tool.get('tool'), 'status': tool.get('status'), 'reward': partial['reward'],
-                            'reason': transition['reason']}), flush=True)
-                episode = collect_episode(environment, policy, task_id, config['split'],
-                    config['seed'] + index * 100000 + member * 1000, deadline,
-                    reference=bool(config['optimizer']['kl_beta']), on_progress=progress,
-                    **({'scenario_seed': config['seed']+index} if task_id.startswith('stage1-') else {}))
-                episodes.append(episode)
-                (group_dir / f'episode-{member:03d}.json').write_text(json.dumps(episode, ensure_ascii=False) + '\n')
+            if config.get('parallel_rollouts'):
+                if resume is not None:
+                    raise ValueError('Parallel rollouts do not support resume')
+                from .parallel import collect_group
+                adapter = None
+                if index > 0:
+                    adapter = str(directory / f'group-{index-1:04d}' / 'adapter')
+                episodes = collect_group(config, policy, group_dir, index, task_id, deadline, adapter)
+                for member, episode in enumerate(episodes):
+                    (group_dir / f'episode-{member:03d}.json').write_text(json.dumps(episode, ensure_ascii=False) + '\n')
+            else:
+                for member in range(config['group_size']):
+                    def progress(partial):
+                        path = group_dir / f'partial-episode-{member:03d}.json'
+                        temporary = path.with_suffix('.tmp')
+                        temporary.write_text(json.dumps(partial, ensure_ascii=False) + '\n')
+                        temporary.replace(path)
+                        if partial['steps']:
+                            transition = partial['steps'][-1]['transition']
+                            tool = transition.get('tool_result') or {}
+                            print(json.dumps({'task_id': task_id, 'episode': member, 'step': len(partial['steps']),
+                                'tool': tool.get('tool'), 'status': tool.get('status'), 'reward': partial['reward'],
+                                'reason': transition['reason']}), flush=True)
+                    episode = collect_episode(environment, policy, task_id, config['split'],
+                        config['seed'] + index * 100000 + member * 1000, deadline,
+                        reference=bool(config['optimizer']['kl_beta']), on_progress=progress,
+                        **({'scenario_seed': config['seed']+index} if task_id.startswith('stage1-') else {}))
+                    episodes.append(episode)
+                    (group_dir / f'episode-{member:03d}.json').write_text(json.dumps(episode, ensure_ascii=False) + '\n')
             validate_group(episodes, config['group_size'])
             if time.monotonic() >= deadline: raise InfrastructureError('Run budget exhausted before optimizer update')
             update = update_group(policy, optimizer, episodes, config['optimizer'], deadline, config.get('algorithm'), seed=config['seed']+index) if train else {'optimizer_steps': 0, 'reason': 'collection_only'}

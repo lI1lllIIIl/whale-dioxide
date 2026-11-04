@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import random
 from .config import local_path
+from .objective import PPO_CREDIT_VERSION
 
 
 def digest(path):
@@ -45,7 +46,9 @@ def save_checkpoint(directory, policy, optimizer, config, interface_sha256, next
     torch.save(rng_state(), directory/'rng.pt')
     artifacts = [p for p in directory.rglob('*') if p.is_file() and
                  (p.is_relative_to(directory/'adapter') or p.name in ['optimizer.pt', 'rng.pt'])]
-    record = {'schema_version': 2, 'base': policy.metadata, 'policy_version': policy.version,
+    record = {'schema_version': 2,
+              'credit_assignment': PPO_CREDIT_VERSION if config['algorithm']['name'] == 'ppo' else 'episode-grpo-v1',
+              'base': policy.metadata, 'policy_version': policy.version,
               'config': config, 'interface_sha256': interface_sha256, 'next_group': next_group,
               'tasks_sha256': digest(local_path(config['tasks'])),
               'artifacts_sha256': {p.relative_to(directory).as_posix(): digest(p) for p in artifacts}}
@@ -60,6 +63,8 @@ def restore_checkpoint(directory, policy, optimizer, config, interface_sha256):
     directory = local_path(str(directory))
     record = json.loads((directory/'checkpoint.json').read_text())
     if record.get('schema_version') != 2: raise ValueError('Resume requires a complete schema-v2 boundary checkpoint')
+    if config['algorithm']['name'] == 'ppo' and record.get('credit_assignment') != PPO_CREDIT_VERSION:
+        raise ValueError('PPO checkpoint credit assignment differs; legacy token-value resume is unsupported')
     expected = {k: v for k, v in config.items() if k not in ['max_groups', 'max_run_seconds']}
     saved = {k: v for k, v in record['config'].items() if k not in ['max_groups', 'max_run_seconds']}
     if expected != saved: raise ValueError('Resume configuration differs beyond run/group budgets')

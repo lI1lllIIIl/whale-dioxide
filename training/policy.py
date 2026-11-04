@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from scripts.local_model_server import eos_ids, parse_tools
 from .config import ROOT, local_path, read_policy
-from .objective import completion_logprobs, completion_statistics
+from .objective import completion_logprobs, completion_statistics, PPO_CREDIT_VERSION
 
 
 class ContextBudgetError(RuntimeError):
@@ -87,7 +87,7 @@ class HFPolicy:
                          'max_context_tokens': config['max_context_tokens'], 'max_new_tokens': config['max_new_tokens'],
                          'sampling': {key: config[key] for key in ['temperature', 'top_p', 'top_k']},
                          'kl_reference': 'frozen quantized base with adapters disabled', 'base_weights_verified': True}
-        self.metadata['value_head'] = {'enabled': with_value_head, 'alignment': 'pre-completion-token-v1',
+        self.metadata['value_head'] = {'enabled': with_value_head, 'alignment': 'pre-decision-v2',
             'trainable_parameters': sum(p.numel() for p in self.value_head.parameters() if p.requires_grad) if self.value_head is not None else 0}
         if adapter_dir is not None: self.load_evaluation_adapter(adapter_dir)
 
@@ -104,6 +104,8 @@ class HFPolicy:
         from safetensors.torch import load_file
         directory = local_path(str(directory))
         checkpoint = json.loads((directory.parent / 'checkpoint.json').read_text())
+        if not evaluation and self.value_head is not None and checkpoint.get('credit_assignment') != PPO_CREDIT_VERSION:
+            raise ValueError('PPO checkpoint uses incompatible token-level credit assignment')
         if checkpoint['config']['policy'] != self.config:
             raise ValueError('Evaluation policy configuration differs from checkpoint')
         for key in ['model', 'revision', 'quantization', 'lora_targets', 'lora_r', 'lora_alpha']:
@@ -174,14 +176,14 @@ class HFPolicy:
         with torch.no_grad():
             old, values = completion_statistics(self.model, prompt_ids, ids, self.value_head)
             old = old.cpu().tolist()
-            values = None if values is None else values.cpu().tolist()
+            values = None if values is None else float(values.detach().cpu())
             ref = None
             if reference:
                 with self.model.disable_adapter():
                     ref = completion_logprobs(self.model, prompt_ids, ids).cpu().tolist()
         return {'policy_version': self.version, 'prompt_ids': prompt_ids, 'completion_ids': ids,
                 'completion_mask': [1] * len(ids), 'old_logprobs': old, 'reference_logprobs': ref,
-                **({'old_values': values} if values is not None else {}),
+                **({'old_value': values} if values is not None else {}),
                 'raw': raw, 'message': message, 'parse_error': error, 'sampling_seed': seed,
                 'eos_reached': bool(ids and ids[-1] in self.stop_ids), 'inference_seconds': time.monotonic()-started}
 

@@ -38,7 +38,10 @@ class GeneratorTests(unittest.TestCase):
             train = [generate(family, 'train', seed) for seed in range(32)]
             evaluation = [generate(family, 'eval', seed) for seed in range(32)]
             if family not in ['combat','interaction']:
-                self.assertGreater(len({digest(s['commands']) for s in train}), 4)
+                # Navigation now varies the goal coordinate rather than a placed
+                # landmark, so the variant is part of the sampled setup.
+                setups = {digest([s['commands'], s['variant']]) for s in train}
+                self.assertGreater(len(setups), 4)
             self.assertTrue(any(s['outcome']=='blocked' for s in train))
             self.assertTrue(any(s['outcome']=='solvable' for s in train))
             self.assertTrue(all(t['instance_id'] != e['instance_id'] and t['spawn'] != e['spawn'] for t,e in zip(train,evaluation)))
@@ -72,6 +75,17 @@ class GeneratorTests(unittest.TestCase):
                         seen.add(nxt);q.append(nxt)
             goal=s['variant']['conditions'][0]['position']; target=(goal['x']+32,goal['z'])
             self.assertEqual(target in seen,outcome=='solvable')
+
+    def test_navigation_and_combat_targets_are_coordinates_without_visible_landmarks(self):
+        for split in ['train','eval']:
+            for seed in [0,4,7]:
+                for family in ['navigation','combat']:
+                    s = generate(family,split,seed,'solvable')
+                    self.assertFalse([c for c in s['commands'] if 'gold_block' in c], family)
+                    self.assertNotIn('marker', s['variant']['goal'], family)
+                    if family == 'navigation':
+                        goal = s['variant']['conditions'][0]['position']
+                        self.assertIn(f"({goal['x']}, {goal['y']}, {goal['z']})", s['variant']['goal'])
 
     def test_existing_profile_but_new_prompt_is_fingerprinted(self):
         config = read_config(ROOT/'configs/rl/train-stage1-qwen35.json')

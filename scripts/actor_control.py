@@ -1,5 +1,6 @@
 """Private deterministic scene setup and real-peer lifecycle; no model access."""
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -10,7 +11,7 @@ import uuid
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
-from scripts.baseline_fixture import console, SERVER
+from scripts.baseline_fixture import console, SERVER, PORT
 from scripts.rl_fixture import confirm_setup
 
 
@@ -34,7 +35,8 @@ class Peer:
     def __init__(self, output):
         self.stderr=Path(output).open('x')
         self.process=subprocess.Popen(['node','scripts/scenario_bot.ts'],cwd=ROOT,stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE,stderr=self.stderr,text=True)
+                                      stdout=subprocess.PIPE,stderr=self.stderr,text=True,
+                                      env={**os.environ,'AIMC_SERVER_PORT':str(PORT)})
         response=queue.Queue()
         threading.Thread(target=lambda:response.put(self.process.stdout.readline()),daemon=True).start()
         try:
@@ -44,6 +46,9 @@ class Peer:
     def place(self, position):
         console(f'tp AIMCPeer {position["x"]} {position["y"]} {position["z"]}')
         acknowledge()
+        # Entity teleports reach the observing client over later ticks; give the
+        # initial observation time to see the peer at its expected position.
+        time.sleep(.75)
     def close(self):
         try:
             if self.process.poll() is None:

@@ -20,17 +20,19 @@ export type Task = {
   scenario?: string; variants?: { train: Variant; eval: Variant }
   conditions?: Condition[]; handoff_rule?: Variant['handoff_rule']
   max_steps: number; max_ms: number; tool_timeout_ms: number
-  reward: { success: number; failure: number; invalid_action: number; per_second: number }
+  reward: { success: number; failure: number; invalid_action: number; per_second: number; step_cost?: number }
 }
 export type Tasks = { schema_version: 1 | 2; tasks: Task[] }
 const text: Schema = { type: 'string', minLength: 1, maxLength: 500 }
 const integer = (minimum: number, maximum: number): Schema => ({ type: 'integer', minimum, maximum })
 const number = (minimum: number, maximum: number): Schema => ({ type: 'number', minimum, maximum })
 const object = (properties: Record<string, Schema>): Schema => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false })
+const rewardSchema: Schema = { ...object({ success: number(0, 10), failure: number(-10, 0),
+  invalid_action: number(-1, 0), per_second: number(0, 0.1), step_cost: number(0, 1) }),
+  required: ['success', 'failure', 'invalid_action', 'per_second'] }
 const taskSchema = object({ id: text, goal: text, fixtures: object({ train: text, eval: text }),
   target: object({ item: text, count: integer(1, 64) }), max_steps: integer(1, 200), max_ms: integer(1000, 3600000),
-  tool_timeout_ms: integer(1000, 300000), reward: object({ success: number(0, 10), failure: number(-10, 0),
-    invalid_action: number(-1, 0), per_second: number(0, 0.1) }) })
+  tool_timeout_ms: integer(1000, 300000), reward: rewardSchema })
 const milestoneSchema = object({ id: text, count: integer(1, 4096), weight: number(0, 10) })
 const safeId = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/
 const position = object({ x: integer(-30000000, 30000000), y: integer(-2048, 2048), z: integer(-30000000, 30000000) })

@@ -1,6 +1,8 @@
 """Trajectory-group GRPO objective; imports torch only when actually evaluated."""
 import math
 
+PPO_CREDIT_VERSION = 'tool-decision-ppo-v2'
+
 
 def group_advantages(rewards):
     if len(rewards) < 2 or any(not math.isfinite(value) for value in rewards):
@@ -44,7 +46,9 @@ def completion_statistics(model, prompt_ids, completion_ids, value_head=None):
         # for output_hidden_states would retain every layer on the GPU.
         def capture(module, inputs):
             hidden = inputs[0][:, -(len(completion_ids)+1):]
-            captured.append(value_head(hidden.float())[0, :-1, 0])
+            # First retained hidden state is the last prompt token, before
+            # any token of this complete tool decision has been generated.
+            captured.append(value_head(hidden[:, :1].float())[0, 0, 0])
         handle = model.get_output_embeddings().register_forward_pre_hook(capture)
     try:
         logits = model(input_ids=tokens, attention_mask=torch.ones_like(tokens),
@@ -58,8 +62,8 @@ def completion_statistics(model, prompt_ids, completion_ids, value_head=None):
     logprobs = logits.gather(-1, targets[:, None]).squeeze(-1) - logits.logsumexp(-1)
     values = None
     if value_head is not None:
-        if len(captured) != 1 or captured[0].shape != logprobs.shape:
-            raise ValueError('Output embedding hook did not supply aligned completion values')
+        if len(captured) != 1 or captured[0].ndim != 0:
+            raise ValueError('Output embedding hook did not supply one pre-decision value')
         values = captured[0]
     return logprobs, values
 
@@ -69,7 +73,7 @@ def completion_logprobs(model, prompt_ids, completion_ids):
 
 
 def generalized_advantages(rewards, values, gamma, lam, bootstrap=0.0):
-    """GAE over assistant tokens only; callers supply a valid boundary value."""
+    """GAE over complete tool decisions; callers supply a valid boundary value."""
     if not rewards or len(rewards) != len(values) or any(not math.isfinite(v) for v in [*rewards, *values, bootstrap]):
         raise ValueError('Expected aligned finite rewards/values')
     if not 0 <= gamma <= 1 or not 0 <= lam <= 1:

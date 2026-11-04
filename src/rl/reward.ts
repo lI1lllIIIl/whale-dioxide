@@ -17,11 +17,12 @@ export class RewardTracker {
     this.initialState = structuredClone(initial)
     if (task.scenario && (!task.conditions || task.conditions.every(condition => conditionMet(condition, initial, initial, [])))) throw new Error('Scenario missing resolved conditions or already satisfied at reset')
   }
-  update(state: WorldState | null, now: number, failed: boolean, invalid: boolean, result?: ToolResult | null, args?: unknown, request: HandoffRequest | null = null, thinking = false) {
+  update(state: WorldState | null, now: number, failed: boolean, invalid: boolean, result?: ToolResult | null, args?: unknown, request: HandoffRequest | null = null, thinking = false, decision = false) {
     if (result) this.attempts.push({ result, arguments: args })
     const elapsed = Math.max(0, now - this.lastMs) / 1000
     this.lastMs = Math.max(now, this.lastMs)
     const components: Record<string, number> = { time: -elapsed * this.task.reward.per_second }
+    if (decision) components.step = -(this.task.reward.step_cost ?? 0)
     const newlyCompleted: string[] = []
     const live = Boolean(state?.connected && state.health > 0)
     if (live && state) for (const milestone of this.task.milestones) {

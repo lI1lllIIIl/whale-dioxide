@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "environment": "configs/rl/environment-stage1.json",
+  "tasks": "configs/rl/tasks-stage1.json",
+  "task_ids": [
+    "stage1-gathering",
+    "stage1-production",
+    "stage1-inventory"
+  ],
+  "seed": 20261102,
+  "max_groups": 3,
+  "group_size": 4,
+  "max_run_seconds": 4500,
+  "split": "train",
+  "policy": "configs/policy/qwen35.json",
+  "optimizer": {
+    "learning_rate": 1e-05,
+    "clip_range": 0.2,
+    "kl_beta": 0.0,
+    "epochs_per_group": 1,
+    "max_grad_norm": 1.0
+  },
+  "algorithm": {
+    "name": "grpo",
+    "minibatch_episodes": 4
+  }
+}

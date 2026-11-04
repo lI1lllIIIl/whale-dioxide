@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import shutil
 import time
-from baseline_fixture import ROOT, SERVER, console, hashes, start, stop
+from baseline_fixture import ROOT, SERVER, PORT, SUFFIX, console, hashes, start, stop
 from server_control import server_lock
 
 FIXTURES = {'rl-resources-train-v1': -32, 'rl-resources-eval-v1': 48,
@@ -21,7 +21,7 @@ FIXTURES = {'rl-resources-train-v1': -32, 'rl-resources-eval-v1': 48,
 def directory(fixture_id):
     if fixture_id not in FIXTURES:
         raise ValueError('Unknown RL fixture')
-    return ROOT / 'data/fixtures' / fixture_id
+    return ROOT / f'data/fixtures{SUFFIX}' / fixture_id
 
 
 def commands(fixture_id):
@@ -76,7 +76,7 @@ def confirm_setup(script):
 
 def run(action, fixture_id):
     properties = (SERVER / 'server.properties').read_text()
-    if 'server-ip=127.0.0.1' not in properties or 'server-port=25565' not in properties:
+    if 'server-ip=127.0.0.1' not in properties or f'server-port={PORT}' not in properties:
         raise RuntimeError('Only the isolated loopback server may be controlled')
     if action == 'stop':
         stop(); return {'stopped': True}
@@ -85,7 +85,7 @@ def run(action, fixture_id):
         if dest.exists():
             raise RuntimeError('Refusing to overwrite fixture')
         stop()
-        backup = ROOT / 'data/backups' / (fixture_id + '-' + str(time.time_ns()))
+        backup = ROOT / f'data/backups{SUFFIX}' / (fixture_id + '-' + str(time.time_ns()))
         backup.mkdir(parents=True, exist_ok=False)
         shutil.copytree(SERVER / 'world', backup / 'world')
         start()
@@ -118,7 +118,7 @@ def run(action, fixture_id):
     if (dest / 'world/playerdata' / (player_uuid() + '.dat')).exists():
         raise RuntimeError('RL fixture contains an existing AIMCRL player; prepare a clean fixture')
     stop()
-    retired = ROOT / 'data/rl-worlds' / str(time.time_ns())
+    retired = ROOT / f'data/rl-worlds{SUFFIX}' / str(time.time_ns())
     retired.parent.mkdir(parents=True, exist_ok=True)
     (SERVER / 'world').rename(retired)
     shutil.copytree(dest / 'world', SERVER / 'world')

@@ -9,3 +9,5 @@ Counts are NEW output items, not recipe repetitions. Inventory crafting uses tab
 Navigation does not dig or place; collection does not obtain tools; crafting does not obtain ingredients. Inspect actual failures and update your approach.
 Known blocks and nearby entities are limited to client-loaded terrain. Attack only the assigned observed non-player target. Death must be confirmed separately from attacks or shots sent.
 The evaluator checks actual world state. When the goal is complete, respond briefly.
+
+Persistent memory contains historical tool evidence, not task completion. Container slots are last-observed facts; inspect again if requires_inspection is true or facts are omitted. Use confirmed operations and past failures to avoid undoing progress or repeating unchanged failures. Other modes do not share this memory.

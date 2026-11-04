@@ -7,6 +7,7 @@ The fixture intentionally supplies logs on a flat platform; it is not exploratio
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,9 +15,15 @@ import time
 from server_control import server_lock
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT / 'servers/aimc-1.20.4'
-FIXTURE = ROOT / 'data/fixtures/log-platform-v1'
-SESSION = 'aimc-server'
+# AIMC_INSTANCE selects an independent server on this host: instance 0 owns
+# 127.0.0.1:25565 and the unsuffixed paths, extra instances add a port offset
+# and a "-N" path suffix so several isolated experiments can run in parallel.
+INSTANCE = int(os.environ.get('AIMC_INSTANCE', '0'))
+SUFFIX = '' if INSTANCE == 0 else f'-{INSTANCE}'
+PORT = 25565 + INSTANCE
+SERVER = ROOT / f'servers/aimc-1.20.4{SUFFIX}'
+FIXTURE = ROOT / f'data/fixtures{SUFFIX}/log-platform-v1'
+SESSION = f'aimc-server{SUFFIX}'
 
 
 def tmux(*args, check=True):
@@ -51,7 +58,10 @@ def start():
         raise RuntimeError('AIMC server is already running')
     latest = SERVER / 'logs/latest.log'
     before = latest.stat().st_mtime_ns if latest.exists() else None
-    tmux('new-session', '-d', '-s', SESSION, '-c', str(ROOT), 'bash scripts/start-server.sh')
+    # tmux panes inherit the tmux server's environment, not this process's, so
+    # the instance selector must be part of the pane command itself.
+    tmux('new-session', '-d', '-s', SESSION, '-c', str(ROOT),
+         f'AIMC_INSTANCE={INSTANCE} bash scripts/start-server.sh')
     for _ in range(120):
         if not alive():
             raise RuntimeError('Server exited during startup')
@@ -71,7 +81,7 @@ def main():
     parser.add_argument('action', choices=['create', 'restore', 'stop', 'start'])
     args = parser.parse_args()
     properties = (SERVER / 'server.properties').read_text()
-    if 'server-ip=127.0.0.1' not in properties or 'server-port=25565' not in properties:
+    if 'server-ip=127.0.0.1' not in properties or f'server-port={PORT}' not in properties:
         raise RuntimeError('Only the isolated loopback server may be controlled')
     if args.action == 'stop':
         stop(); return

@@ -5,6 +5,7 @@ import math
 import time
 from .environment import InfrastructureError
 from .interface import INSTRUCTIONS, interface_manifest, sample_decision
+from harness.context import ContextMemory
 
 
 def transport_failure(transition):
@@ -31,12 +32,13 @@ def collect_episode(env, policy, task_id, split, seed, deadline, reference=False
     for key in ['instance_id', 'scenario_seed', 'family']:
         if key in initial: episode[key] = initial[key]
     history = []
+    memory = ContextMemory()
     if on_progress: on_progress(episode)
     while True:
         if time.monotonic() >= deadline:
             raise InfrastructureError('Overall run budget exhausted; partial group must not train')
         decision = sample_decision(policy, task['goal'], observation, tools, seed+len(episode['steps']),
-                                   history=history, reference=reference,
+                                   history=history, reference=reference, memory=memory,
                                    max_time=max(1, deadline-time.monotonic()))
         messages = decision['messages']; sample = decision['sample']; current = messages[-1]
         calls = sample['message'].get('tool_calls', [])
@@ -66,6 +68,11 @@ def collect_episode(env, policy, task_id, split, seed, deadline, reference=False
         if on_progress: on_progress(episode)
         if transport_failure(transition):
             raise InfrastructureError('Game transport failed during rollout')
+        arguments = None
+        if len(calls) == 1:
+            try: arguments = json.loads(calls[0]['function']['arguments'])
+            except (ValueError, TypeError): pass
+        memory.record(transition.get('tool_result'), arguments)
         history.append([current, sample['message'], *feedback])
         history = history[-policy.config['history_turns']:]
         observation = transition['observation']
@@ -117,9 +124,10 @@ def validate_group(episodes, group_size):
                 raise ValueError('Invalid token IDs')
             if any(not math.isfinite(value) for value in sample['old_logprobs']):
                 raise ValueError('Nonfinite old likelihoods')
-            values = sample.get('old_values')
-            if values is not None and (len(values) != n or any(not math.isfinite(value) for value in values)):
-                raise ValueError('Invalid old value predictions')
+            if 'old_values' in sample:
+                raise ValueError('Legacy token-level value buffer; recollect with decision-level values')
+            if 'old_value' in sample and (type(sample['old_value']) not in (int, float) or not math.isfinite(sample['old_value'])):
+                raise ValueError('Invalid decision-level value prediction')
             reference = sample.get('reference_logprobs')
             if reference is not None and (len(reference) != n or any(not math.isfinite(value) for value in reference)):
                 raise ValueError('Invalid reference likelihoods')

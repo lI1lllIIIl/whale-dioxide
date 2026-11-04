@@ -90,3 +90,60 @@ test('combat success requires the assigned species and server death confirmation
   attempt.result.status = 'failed'
   assert.equal(conditionMet(condition, before, after, [attempt]), false)
 })
+
+test('stage-one decision cost charges successful and invalid turns once, including terminal decisions', async () => {
+  const sample = cases.find((c: any) => c.spec.family === 'navigation' && c.spec.outcome === 'solvable')
+  const task = effectiveTask(sample.task, sample.spec.split)
+  assert.equal(task.reward.step_cost, .01)
+  const episode = new Episode(port(), task, config, () => {}, () => 0)
+  try {
+    const first = await episode.step('observe-once', 'observe', {})
+    assert.equal(first.reward, -.01)
+    assert.deepEqual(await episode.step('observe-once', 'observe', {}), first)
+    assert.equal(episode.tracker.total, -.01)
+    const invalid = await episode.step('bad', 'nonexistent', {})
+    assert.equal(invalid.components.step, -.01)
+    assert.equal(invalid.components.invalid_action, -.02)
+    assert.equal(invalid.reward, -.03)
+    const finish = await episode.step('finish', '__finish__', {})
+    assert.ok(Math.abs(finish.reward - (-.21)) < 1e-10)
+    assert.equal(finish.components.failure, -.2)
+  } finally { episode.close() }
+})
+
+test('step exhaustion adds failure once and an already expired decision incurs no action cost', async () => {
+  const sample = cases.find((c: any) => c.spec.family === 'navigation' && c.spec.outcome === 'solvable')
+  const task = effectiveTask(sample.task, sample.spec.split)
+  const episode = new Episode(port(), task, config, () => {}, () => 0)
+  try {
+    let last: any
+    for (let i = 0; i < 24; i++) last = await episode.step('o-'+i, 'observe', {})
+    assert.equal(last.reason, 'step_budget')
+    assert.ok(Math.abs(last.total_reward - (-.44)) < 1e-10)
+    assert.equal(last.components.failure, -.2)
+  } finally { episode.close() }
+  let now = 0
+  const expired = new Episode(port(), task, config, () => {}, () => now)
+  try {
+    now = task.max_ms + 1
+    const late = await expired.step('late', 'observe', {})
+    assert.equal(late.step, 0)
+    assert.equal(late.components.step, undefined)
+    assert.equal(late.reward, -.2)
+  } finally { expired.close() }
+})
+
+test('successful task completion still pays the action cost, and invalid cost configs are rejected', async () => {
+  const sample = cases.find((c: any) => c.spec.family === 'interaction' && c.spec.outcome === 'solvable')
+  const task = effectiveTask(sample.task, sample.spec.split)
+  const game = port(); game.interact = async () => ({})
+  const episode = new Episode(game, task, config, () => {}, () => 0)
+  try {
+    const args = task.conditions![0] as any
+    const result = await episode.step('activate', 'interact', args.arguments)
+    assert.equal(result.success, true)
+    assert.equal(result.reward, .99)
+  } finally { episode.close() }
+  const bad = structuredClone(sample.task); bad.reward.step_cost = -.01
+  assert.throws(() => parseTasks({ schema_version: 2, tasks: [bad] }), /out of range/)
+})

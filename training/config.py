@@ -29,7 +29,10 @@ def read_config(path):
     data = json.loads(Path(path).read_text())
     keys = 'schema_version environment tasks task_ids seed max_groups group_size max_run_seconds split policy optimizer'
     # Resolved v1 configurations may contain the explicit legacy algorithm defaults.
-    object_keys(data, keys + (' algorithm' if 'algorithm' in data else ''), 'training')
+    optional = (' algorithm' if 'algorithm' in data else '') + (' parallel_rollouts' if 'parallel_rollouts' in data else '')
+    object_keys(data, keys + optional, 'training')
+    if 'parallel_rollouts' in data and type(data['parallel_rollouts']) is not bool:
+        raise ValueError('parallel_rollouts must be a boolean')
     if type(data['schema_version']) is not int or data['schema_version'] not in [1, 2] or data['split'] not in ['train', 'eval']:
         raise ValueError('Invalid training schema or split')
     if data['schema_version'] == 2 and 'algorithm' not in data:
@@ -45,7 +48,7 @@ def read_config(path):
     if not isinstance(data['task_ids'], list) or not data['task_ids'] or len(set(data['task_ids'])) != len(data['task_ids']) or any(task not in known for task in data['task_ids']):
         raise ValueError('Invalid selected task IDs')
     env = json.loads(local_path(data['environment']).read_text())
-    if env['server']['host'] != '127.0.0.1' or env['server']['port'] != 25565 or env['server']['username'] != 'AIMCRL':
+    if env['server']['host'] != '127.0.0.1' or not 25565 <= env['server']['port'] <= 25569 or env['server']['username'] != 'AIMCRL':
         raise ValueError('RL controller only owns the isolated loopback server and AIMCRL player')
     data['policy'] = read_policy(data['policy'])
     o = data['optimizer']

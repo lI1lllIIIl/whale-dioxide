@@ -7,9 +7,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def lock_name():
+    # Read lazily: a spawned rollout worker sets AIMC_INSTANCE after importing
+    # this module, and must still take its own instance's lock.
+    instance = int(os.environ.get('AIMC_INSTANCE', '0'))
+    return '.runtime/minecraft-control.lock' if instance == 0 else f'.runtime/minecraft-control-{instance}.lock'
+
+
 @contextmanager
 def server_lock(inherited_fd=None, *, lock_path=None):
-    path = Path(lock_path) if lock_path is not None else ROOT / '.runtime/minecraft-control.lock'
+    path = Path(lock_path) if lock_path is not None else ROOT / lock_name()
     path.parent.mkdir(exist_ok=True)
     owned = inherited_fd is None
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600) if owned else inherited_fd

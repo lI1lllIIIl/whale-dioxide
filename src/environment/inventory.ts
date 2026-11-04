@@ -32,6 +32,39 @@ export type SlotPort = {
   slots(): (SlotItem | null)[]; cursor(): SlotItem | null
   click(slot: number, button: 0 | 1): Promise<void>; confirm(): Promise<void>
 }
+
+// A modern server can reject the predicted put-away of recipe output or
+// leftover inputs. Call only after a full resync with a validated recipe item.
+export async function storeCraftCursor(port: SlotPort, outputType: number, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const initial = port.cursor()
+  if (!initial) return
+  if (initial.type !== outputType) throw new ActionError('effect_unconfirmed', 'Craft left an unexpected item on the cursor')
+  const key = itemKey(initial)
+  const targets = Array.from({ length: 36 }, (_, i) => i + 9)
+    .sort((a, b) => Number(!port.slots()[a]) - Number(!port.slots()[b]))
+  for (const target of targets) {
+    signal.throwIfAborted()
+    const cursor = port.cursor()
+    if (!cursor) return
+    if (itemKey(cursor) !== key) throw new ActionError('effect_unconfirmed', 'Craft output cursor changed unexpectedly')
+    const destination = port.slots()[target]
+    if (destination && itemKey(destination) !== key) continue
+    const before = destination?.count ?? 0
+    const moved = Math.min(cursor.count, (destination?.stackSize ?? cursor.stackSize) - before)
+    if (moved <= 0) continue
+    const remaining = cursor.count - moved
+    await port.click(target, 0)
+    await port.confirm()
+    signal.throwIfAborted()
+    const after = port.slots()[target], carried = port.cursor()
+    if (!after || itemKey(after) !== key || after.count !== before + moved ||
+        (remaining === 0 ? carried !== null : !carried || itemKey(carried) !== key || carried.count !== remaining)) {
+      throw new ActionError('effect_unconfirmed', 'Server did not confirm storing the crafted cursor item')
+    }
+  }
+  if (port.cursor()) throw new ActionError('effect_unconfirmed', 'No player storage capacity for crafted output')
+}
 function sourceItem(port: SlotPort, source: number, key: string): SlotItem {
   if (port.cursor()) throw new ActionError('cursor_occupied', 'Inventory operation requires an empty cursor')
   const item = port.slots()[source]

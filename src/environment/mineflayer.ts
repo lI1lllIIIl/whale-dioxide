@@ -8,7 +8,7 @@ import { ActionError } from '../runtime/errors.ts'
 import { meleeAttack, attackableCategory } from './combat.ts'
 import { arrowSolution, crossbowState, rangedVolley, type RangedWeapon } from './ranged.ts'
 import type { Config } from '../config.ts'
-import { itemKey, itemView, slotViews, moveSlots, swapSlots, transferTargets, type SlotPort } from './inventory.ts'
+import { itemKey, itemView, slotViews, moveSlots, swapSlots, transferTargets, storeCraftCursor, type SlotPort } from './inventory.ts'
 
 const vec = (p: Position) => new Vec3(p.x, p.y, p.z)
 const plain = (p: Position): Position => ({ x: p.x, y: p.y, z: p.z })
@@ -369,7 +369,7 @@ export class MineflayerGame implements GamePort {
   }
 
   async craft(name: string, count: number, tablePosition: Position | null, signal: AbortSignal) {
-    this.check(signal)
+    this.storageReady(signal)
     const bot = this.bot
     const item = bot.registry.itemsByName[name]
     if (!item) throw new ActionError('unknown_item', `Unknown item: ${name}`)
@@ -396,6 +396,24 @@ export class MineflayerGame implements GamePort {
       // otherwise an earlier window_items packet can satisfy _syncWindow.
       await delay(150, undefined, { signal })
       await this.confirmInventory(signal)
+      const port = this.slotPort(bot.inventory, signal)
+      const allowed = new Set([item.id, ...recipe.delta.map(delta => delta.id)])
+      const settleCursor = async () => {
+        const carried = port.cursor()
+        if (carried && !allowed.has(carried.type)) throw new ActionError('effect_unconfirmed', 'Craft left an unexpected item on the cursor')
+        if (carried) await storeCraftCursor(port, carried.type, signal)
+      }
+      // A rejected put-away can leave either the result or remaining inputs
+      // carried. Store only items belonging to this recipe, confirming each click.
+      await settleCursor()
+      const expected = (index + 1) * recipe.result.count
+      if (!table && (this.inventory()[name] ?? 0) - before < expected && port.slots()[0]?.type === item.id) {
+        // The server may still have the real result in the 2x2 grid after the
+        // client's result click was rejected while carrying leftover inputs.
+        await port.click(0, 0)
+        await port.confirm()
+        await settleCursor()
+      }
       await this.waitUntil(() => (this.inventory()[name] ?? 0) - before >= (index + 1) * recipe.result.count, signal)
     }
     await this.waitUntil(() => (this.inventory()[name] ?? 0) - before >= count, signal)

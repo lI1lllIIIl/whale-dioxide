@@ -81,8 +81,9 @@ def _generate(family, split, seed, outcome='auto', difficulty='auto'):
     target = pos(rng.randint(8, 10), rng.choice([-4, 4]))
     if family == 'navigation':
         extent = wall(blocked)
-        block({**target, 'y': 99}, 'gold_block')
-        goal = f'Reach within 1 block of the gold marker at {label(target)} without mining or placing blocks.'
+        # The goal is a pure coordinate. The observation already reports the
+        # bot's own position, so no visible landmark is placed at the target.
+        goal = f'Reach within 1 block of the coordinate {label(target)} without mining or placing blocks.'
         conditions = [dict(kind='at_position', position=target, range=1)]
         plan = [action('navigate', position=target, range=1)]
         if difficulty == 'recovery' and not blocked:
@@ -173,8 +174,8 @@ def _generate(family, split, seed, outcome='auto', difficulty='auto'):
             plan = [dict(move=dict(source=slot, target=dest, count=count))]
     elif family == 'combat':
         operation = 'cow' if split == 'train' else 'pig'
-        marker = pos(7, 0); block({**marker, 'y': 99}, 'gold_block')
-        goal = f'Defeat the {operation} at the gold marker {label(marker)}. Inspect the marker if no target is visible.'
+        marker = pos(7, 0)
+        goal = f'Defeat the {operation} near {label(marker)}. If no target is visible, move to that coordinate and observe before concluding it is absent.'
         conditions = [dict(kind='confirmed_kill', entity=operation)]
         give(36, 'iron_sword', damage=0)
         if not blocked:
@@ -238,7 +239,7 @@ def task(family, seed=0, split=None, spec=None):
     return dict(id='stage1-'+family, scenario='stage1-'+family, goal=variants['train']['goal'], variants=variants,
         fixtures=dict(train='rl-resources-train-v2', eval='rl-resources-eval-v2'), milestones=[],
         max_steps=24, max_ms=240000, tool_timeout_ms=90000,
-        reward=dict(success=1., failure=-.2, invalid_action=-.02, per_second=0.))
+        reward=dict(success=1., failure=-.2, invalid_action=-.02, per_second=0., step_cost=.01))
 
 
 def catalogue(): return dict(schema_version=2, tasks=[task(f) for f in FAMILIES])

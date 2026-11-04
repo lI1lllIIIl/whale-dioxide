@@ -38,10 +38,12 @@ export class Episode {
   private async execute(id: string, tool: string, args: unknown, rejectReason?: string) {
     let result: ToolResult | null = null
     let state: WorldState | null = null
+    let decision = false
     const expired = () => this.controller.signal.aborted || this.now() - this.started >= this.task.max_ms
     const stop = tool === '__finish__' && !expired() && !rejectReason
     if (!expired() && !this.game.signal.aborted) {
       this.steps++
+      decision = true
       if (rejectReason) result = { call_id: id, tool, status: 'failed', started_at: new Date().toISOString(), elapsed_ms: 0,
         error: { code: 'invalid_model_action', message: rejectReason } }
       else if (!stop) {
@@ -71,7 +73,7 @@ export class Episode {
     const request = handoffRequest(result)
     const handedOff = request && state && !dead ? handoffPacket(request, state, this.history) : null
     const switched = result?.tool === 'switch_mode' && result.status === 'succeeded' && state && !dead ? (result.data as any).result : null
-    const scored = this.tracker.update(state, this.now(), dead || stop || truncated || Boolean(handedOff || switched), Boolean(rejectReason || (result && result.status !== 'succeeded')), result, args, request, Boolean(switched))
+    const scored = this.tracker.update(state, this.now(), dead || stop || truncated || Boolean(handedOff || switched), Boolean(rejectReason || (result && result.status !== 'succeeded')), result, args, request, Boolean(switched), decision)
     const terminated = scored.success || dead || stop || Boolean(handedOff || switched)
     const reason = scored.success ? 'goal_satisfied' : dead ? 'environment_terminated' : switched ? 'thinking_requested' : handedOff ? 'handoff_requested' : stop ? 'policy_finished' :
       truncated ? (expired() ? 'wall_budget' : 'step_budget') : 'continue'
