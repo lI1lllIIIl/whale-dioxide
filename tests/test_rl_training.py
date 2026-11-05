@@ -24,6 +24,19 @@ class OfflineContracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'On-policy'):
                 read_config(path)
 
+    def test_only_evaluation_may_use_single_episode_groups(self):
+        source = json.loads((ROOT / 'configs/rl/eval-stage1-qwen35.json').read_text())
+        source['group_size'] = 1
+        source['algorithm']['minibatch_episodes'] = 1
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'one.json'
+            path.write_text(json.dumps(source))
+            self.assertEqual(read_config(path)['group_size'], 1)
+            source['split'] = 'train'
+            path.write_text(json.dumps(source))
+            with self.assertRaisesRegex(ValueError, 'two episodes'):
+                read_config(path)
+
     def test_group_advantages_and_zero_variance(self):
         self.assertEqual(group_advantages([1, 1, 1]), [0, 0, 0])
         values = group_advantages([0, 1, 2])

@@ -37,7 +37,9 @@ def read_config(path):
         raise ValueError('Invalid training schema or split')
     if data['schema_version'] == 2 and 'algorithm' not in data:
         raise ValueError('Schema v2 requires algorithm')
-    group_minimum = 1 if data['schema_version'] == 2 and isinstance(data.get('algorithm'), dict) and data['algorithm'].get('name') == 'ppo' else 2
+    # The group minimum is enforced by read_algorithm, which allows a single
+    # episode only for evaluation (no within-group advantage to compute).
+    group_minimum = 1
     for key, low, high in [('seed', 0, 2**31-1), ('max_groups', 1, 10000), ('group_size', group_minimum, 32), ('max_run_seconds', 1, 86400)]:
         bounded(data[key], low, high, key, True)
     for key in ['environment', 'tasks']:
@@ -56,13 +58,13 @@ def read_config(path):
     for key, low, high in [('learning_rate', 1e-8, 1e-3), ('clip_range', .01, .5), ('kl_beta', 0, 1), ('max_grad_norm', .01, 10)]:
         bounded(o[key], low, high, key)
     bounded(o['epochs_per_group'], 1, 8 if data['schema_version'] == 2 else 1, 'epochs_per_group', True)
-    data['algorithm'] = read_algorithm(data.get('algorithm'), data['group_size'])
+    data['algorithm'] = read_algorithm(data.get('algorithm'), data['group_size'], data['split'])
     if data['schema_version'] == 1 and data['algorithm']['name'] != 'grpo':
         raise ValueError('Use schema v2 for PPO')
     return data
 
 
-def read_algorithm(value, group_size):
+def read_algorithm(value, group_size, split='train'):
     if value is None:
         return {'name': 'grpo', 'minibatch_episodes': group_size}
     if not isinstance(value, dict) or value.get('name') not in ['grpo', 'ppo']:
@@ -79,7 +81,7 @@ def read_algorithm(value, group_size):
         bounded(value['value_clip_range'], .001, 10, 'value_clip_range')
         if type(value['normalize_advantages']) is not bool:
             raise ValueError('normalize_advantages must be boolean')
-    elif group_size < 2:
+    elif group_size < 2 and split != 'eval':
         raise ValueError('GRPO requires at least two episodes per group')
     return dict(value)
 
