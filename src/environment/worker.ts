@@ -28,6 +28,21 @@ async function request(message: any) {
       if (!game) throw new Error('No active game session')
       game.signal.throwIfAborted()
       return game.observe()
+    case 'navigation_probe':
+      if (!game?.navigationProbe) throw new Error('Navigation probe is unavailable')
+      game.signal.throwIfAborted()
+      return game.navigationProbe()
+    case 'recover': {
+      if (!game?.recoverNavigation || !scheduler) throw new Error('Navigation recovery is unavailable')
+      if (typeof message.call_id !== 'string' || !message.call_id) throw new Error('Missing recovery call ID')
+      if (message.mode !== 'shore' && message.mode !== 'backtrack') throw new Error('Invalid recovery mode')
+      const result = await scheduler.run(message.call_id, 'navigation_recovery',
+        { mode: message.mode, target: message.target ?? null }, Math.min(config.runtime.tool_timeout_ms, 15000),
+        AbortSignal.any([shutdown.signal, game.signal]), signal => game!.recoverNavigation!(message.mode, message.target ?? null, signal))
+      log('navigation_recovery_result', result)
+      if (scheduler.poisoned || game.signal.aborted) throw new ActionError('session_invalid', 'Recovery disconnected the game session', result)
+      return result
+    }
     case 'step': {
       if (!game || !scheduler) throw new Error('No active game session')
       if (typeof message.call_id !== 'string' || !message.call_id) throw new Error('Missing call ID')

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "environment": "configs/text-smoke.json",
+  "policy": "configs/policy/qwen35.json",
+  "seed": 101,
+  "max_turns": 24,
+  "max_run_seconds": 300
+}
