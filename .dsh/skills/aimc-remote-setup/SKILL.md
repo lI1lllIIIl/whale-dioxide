@@ -235,6 +235,20 @@ cd /workspace/aimc && . scripts/env.sh
 python3 scripts/summarize_stage1_runs.py runs/stage1-eval-base-* runs/stage1-eval-post-* --compare
 ```
 
+## 8c. 覆盖式评测（20+ 个不同场景）
+
+小样本评测（3 任务 × 2 组 × 2 条）只能看方向。要评估能力，用**不同场景**而不是重复采样：
+
+- 场景由 `stage1.generator` 从 `scenario_seed = config.seed + group_index` 生成；
+  用 eval split 时可以把 `group_size` 设为 1（`read_config` 仅对 eval 放宽），一个场景一条轨迹。
+- 先离线挑 seed：枚举 `base+0..N-1`，按 `(family, outcome, difficulty)` 统计覆盖，
+  让 6 个任务族都至少包含 blocked 和 recovery 变体。参考 `configs/rl/eval-stage1-coverage-qwen35.json`
+  （seed 20260389，20 场景：14 solvable / 6 blocked，12 basic / 8 recovery）。
+- 串行跑（一个模型加载）约 56 min/20 场景；base 与 adapter 各一次，再用
+  `summarize_stage1_runs.py --compare` 按 family/outcome/difficulty 对比。
+- 阻塞型场景（blocked）现在两个策略都是 0 成功：训练集里没有 blocked 样本，模型不会
+  在确认资源不可得后请求交接，而是一直试到预算上限。
+
 注意 2026-11-05 之前 `collect` + `parallel_rollouts` 有 bug（组间错误接力 checkpoint、CLI adapter
 不到 worker），现已修复并有 `tests/test_trainer_parallel.py` 覆盖；旧版本只能串行评测。
 
