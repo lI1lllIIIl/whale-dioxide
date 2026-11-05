@@ -7,7 +7,20 @@ from .rollout import collect_episode, validate_group
 from .environment import InfrastructureError
 
 
-def run(config, policy, environment, directory, train=False, resume=None):
+def rollout_adapter(train, index, directory, adapter_dir=None):
+    """Return the adapter a parallel worker must load, or None for the base policy.
+
+    Training groups chain from the previous group's saved checkpoint. Collection
+    (evaluation) groups never chain: the policy under test is the adapter passed
+    on the command line, which must reach every worker because the coordinator's
+    in-memory policy is not shared with the spawned processes.
+    """
+    if not train:
+        return str(adapter_dir) if adapter_dir is not None else None
+    return str(directory / f'group-{index-1:04d}' / 'adapter') if index > 0 else None
+
+
+def run(config, policy, environment, directory, train=False, resume=None, adapter_dir=None):
     optimizer = None
     if train:
         if config['split'] != 'train': raise ValueError('Evaluation fixtures cannot update the model')
@@ -31,9 +44,7 @@ def run(config, policy, environment, directory, train=False, resume=None):
                 if resume is not None:
                     raise ValueError('Parallel rollouts do not support resume')
                 from .parallel import collect_group
-                adapter = None
-                if index > 0:
-                    adapter = str(directory / f'group-{index-1:04d}' / 'adapter')
+                adapter = rollout_adapter(train, index, directory, adapter_dir)
                 episodes = collect_group(config, policy, group_dir, index, task_id, deadline, adapter)
                 for member, episode in enumerate(episodes):
                     (group_dir / f'episode-{member:03d}.json').write_text(json.dumps(episode, ensure_ascii=False) + '\n')
@@ -70,6 +81,9 @@ def run(config, policy, environment, directory, train=False, resume=None):
             (group_dir / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
             if train:
                 save_checkpoint(group_dir, policy, optimizer, config, episodes[0]['interface_sha256'], index+1)
+                # Parallel workers share the device with this coordinator. Release the
+                # update's cached activations so the next group's workers can load.
+                torch.cuda.empty_cache()
             groups.append(result)
             print(json.dumps({'group': index, **result}), flush=True)
         except BaseException as error:

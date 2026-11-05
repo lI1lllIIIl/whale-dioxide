@@ -69,7 +69,8 @@ def main():
         if actual['sha256'] != contract['sha256']: raise ValueError('Worker tool registry changed since validation')
         manifest['status'] = 'running'; save()
         if args.resume is not None: manifest['resumed_from'] = str(local_path(str(args.resume)).relative_to(ROOT))
-        result = run(config, policy, environment, directory, train=args.command == 'train', resume=args.resume)
+        result = run(config, policy, environment, directory, train=args.command == 'train',
+                     resume=args.resume, adapter_dir=args.adapter)
         manifest.update({'status': 'completed', **result})
     except BaseException as error:
         manifest['status'] = 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed'
