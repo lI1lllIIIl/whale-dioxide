@@ -104,3 +104,21 @@ cd /workspace/aimc && . scripts/env.sh
   --adapter runs/stage1-train-3task-20261105-v2/group-0005/adapter
 python3 scripts/summarize_stage1_runs.py runs/stage1-coverage-base-* runs/stage1-coverage-post-* --compare
 ```
+
+## 本地归档（远端已可清理）
+
+远端主机在 2026-11-05 关闭前，必要产物已取回本地并校验：
+
+| 本地路径 | 内容 | SHA-256 |
+|---|---|---|
+| `dist/aimc-export/aimc-essential-20261105.tar.gz` | 最终 adapter、6 组 checkpoint/result、20 场景两套完整轨迹、12 条小评测、manifest/源码快照、fixture 清单 | `1fba8970…` |
+| `dist/aimc-export/aimc-meta-20261105.tgz` | group-0005 的 checkpoint/result/rng/episode 与 group-0001..4 的 episode | `a9512c49…` |
+| `runs/stage1-train-3task-20261105-v2/` | 解包后 6 组训练产物（adapter 82 MB + 18 条轨迹） | — |
+| `runs/stage1-coverage-base-20261105/`、`runs/stage1-coverage-post-20261105/` | 各 20 条评测轨迹 | — |
+
+校验方式：adapter 的 SHA-256 与 `group-0005/checkpoint.json` 的 `artifacts_sha256` 一致；
+本地 `summarize_stage1_runs.py --compare` 复算结果与远端完全相同。
+
+**未取回**：`optimizer.pt`（每组 125 MB，仅影响精确续训）、group-0000..0004 的 adapter（各 82 MB）、
+失败的第一轮 4 路 run（835 MB）与 parallel-test 完整目录（209 MB）。远端 SSH 实测约 0.1 MB/s，
+这些合计约 1.5 GB，判断为不必要。
