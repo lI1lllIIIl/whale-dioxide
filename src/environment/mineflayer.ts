@@ -9,6 +9,7 @@ import { meleeAttack, attackableCategory } from './combat.ts'
 import { arrowSolution, crossbowState, rangedVolley, type RangedWeapon } from './ranged.ts'
 import type { Config } from '../config.ts'
 import { itemKey, itemView, slotViews, moveSlots, swapSlots, transferTargets, storeCraftCursor, type SlotPort } from './inventory.ts'
+import { findDryShore } from './recovery.ts'
 
 const vec = (p: Position) => new Vec3(p.x, p.y, p.z)
 const plain = (p: Position): Position => ({ x: p.x, y: p.y, z: p.z })
@@ -146,6 +147,75 @@ export class MineflayerGame implements GamePort {
           category: entity.kind ?? 'unknown', attackable: entity.type !== 'player' && entity.isValid !== false && entity.health !== 0 && attackableCategory(entity.kind),
           ...(entity.username ? { username: entity.username } : {}) })),
     }
+  }
+
+  // Harness-only terrain sample. It is intentionally separate from WorldState
+  // so an existing trained checkpoint keeps the same model input contract.
+  navigationProbe() {
+    this.signal.throwIfAborted()
+    if (!this.ready || !this.bot.entity) throw new ActionError('not_ready', 'Bot has not finished spawning')
+    const bot = this.bot
+    const origin = bot.entity.position
+    const y = Math.floor(origin.y)
+    const directions: Record<string, { status: string; target: Position | null }> = {}
+    const headings: Record<string, [number, number]> = {
+      N: [0, -1], NE: [1, -1], E: [1, 0], SE: [1, 1],
+      S: [0, 1], SW: [-1, 1], W: [-1, 0], NW: [-1, -1],
+    }
+    const liquid = (name: string) => name === 'water' || name === 'bubble_column'
+    for (const [name, [dx, dz]] of Object.entries(headings)) {
+      let status = 'dry'
+      let target: Position | null = null
+      for (const distance of [3, 6, 9, 12]) {
+        const point = new Vec3(Math.floor(origin.x + dx * distance), y, Math.floor(origin.z + dz * distance))
+        const feet = bot.blockAt(point)
+        const head = bot.blockAt(point.offset(0, 1, 0))
+        const ground = bot.blockAt(point.offset(0, -1, 0))
+        if (!feet || !head || !ground) { status = 'unknown'; break }
+        if ([feet.name, head.name, ground.name].includes('lava')) { status = 'lava'; break }
+        if (liquid(feet.name) || liquid(head.name)) { status = 'water'; break }
+        if (feet.boundingBox === 'block' && head.boundingBox === 'block') { status = 'blocked'; break }
+        if (ground.boundingBox !== 'block') {
+          const below = bot.blockAt(point.offset(0, -2, 0))
+          const deep = bot.blockAt(point.offset(0, -3, 0))
+          if (!below || !deep) { status = 'unknown'; break }
+          if (below.boundingBox !== 'block' && deep.boundingBox !== 'block') { status = 'drop'; break }
+        }
+        target = { x: point.x, y, z: point.z }
+      }
+      directions[name] = { status, target: status === 'dry' ? target : null }
+    }
+    const motion = bot.entity as typeof bot.entity & { isInWater?: boolean; isCollidedHorizontally?: boolean }
+    return { in_water: Boolean(motion.isInWater),
+      horizontal_collision: Boolean(motion.isCollidedHorizontally),
+      on_ground: Boolean(bot.entity.onGround), directions }
+  }
+
+  async recoverNavigation(mode: 'shore' | 'backtrack', target: Position | null, signal: AbortSignal) {
+    this.check(signal)
+    const start = plain(this.bot.entity.position)
+    if (mode === 'shore') {
+      const motion = this.bot.entity as typeof this.bot.entity & { isInWater?: boolean }
+      if (!motion.isInWater) throw new ActionError('not_in_water', 'Shore recovery requires the bot to be in water')
+      target = findDryShore(start, point => this.bot.blockAt(vec(point)))
+      if (!target) throw new ActionError('no_dry_shore', 'No loaded dry shore was found within eight blocks')
+    } else if (mode === 'backtrack') {
+      if (!target || ![target.x, target.y, target.z].every(Number.isFinite) || distance(start, target) > 24) {
+        throw new ActionError('invalid_recovery_target', 'Backtrack target must be a known nearby position')
+      }
+    } else {
+      throw new ActionError('invalid_recovery_mode', 'Unknown recovery mode')
+    }
+    this.log('navigation_recovery_started', { mode, start, target })
+    await this.navigate(target, 2, signal)
+    this.check(signal)
+    const end = plain(this.bot.entity.position)
+    if (mode === 'shore' && (this.bot.entity as typeof this.bot.entity & { isInWater?: boolean }).isInWater) {
+      throw new ActionError('shore_unconfirmed', 'Bot remained in water after reaching the shore target')
+    }
+    const result = { mode, start, target, end, recovered: true }
+    this.log('navigation_recovery_finished', result)
+    return result
   }
 
   check(signal: AbortSignal) { signal.throwIfAborted(); this.signal.throwIfAborted() }

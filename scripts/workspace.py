@@ -97,7 +97,9 @@ def check_workspace():
         require(result.returncode == 0, result.stderr.strip() or 'RL configuration validation failed')
         print(f"OK {path.relative_to(ROOT)}: offline RL configuration")
     for path in sorted((ROOT / 'configs/harness').glob('*.json')):
-        result = subprocess.run(['python3', '-m', 'harness.cli', 'validate', '--config', str(path)],
+        kind = read_json(path).get('modes')
+        module = 'harness.cli' if kind is not None else 'harness.trained'
+        result = subprocess.run(['python3', '-m', module, 'validate', '--config', str(path)],
                                 cwd=ROOT, capture_output=True, text=True)
         require(result.returncode == 0, result.stderr.strip() or 'Harness configuration validation failed')
         print(f"OK {path.relative_to(ROOT)}: offline harness configuration")

@@ -39,6 +39,8 @@ export type Log = (type: string, data: unknown) => void
 export type GamePort = {
   signal: AbortSignal
   observe(): WorldState
+  navigationProbe?(): unknown
+  recoverNavigation?(mode: 'shore' | 'backtrack', target: Position | null, signal: AbortSignal): Promise<unknown>
   findBlocks(block: string, radius: number, limit: number): unknown
   navigate(position: Position, range: number, signal: AbortSignal): Promise<unknown>
   collect(block: string, count: number, radius: number, signal: AbortSignal): Promise<unknown>

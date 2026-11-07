@@ -71,5 +71,11 @@ class GameClient:
     async def observe(self):
         return await self.rpc('observe')
 
+    async def probe(self):
+        return await self.rpc('navigation_probe')
+
+    async def recover(self, mode, target=None):
+        return await self.rpc('recover', call_id=uuid.uuid4().hex, mode=mode, target=target)
+
     async def execute(self, call, args):
         return await self.rpc('step', call_id=call['id'], tool=call['function']['name'], args=args)
