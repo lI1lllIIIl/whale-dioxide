@@ -20,11 +20,18 @@ from training.checkpoint import digest, save_checkpoint
 from training.config import ROOT, local_path, read_policy, read_algorithm
 from training.policy import HFPolicy
 from training.fragments import FragmentCollector, WorldBoundary
+from training.objective import PPO_CREDIT_VERSION
 from harness.interrupts import configured_manager, settings as interrupt_settings
 
 
 def load_config(path):
-    c = json.loads(Path(path).read_text())
+    c = validate_config(json.loads(Path(path).read_text()))
+    if c.get('initial_checkpoint'):
+        stage_checkpoint(c['initial_checkpoint'],c,interface(c))
+    return c
+
+
+def validate_config(c):
     if 'interrupts' in c:
         if c['interrupts'] is None: raise ValueError('interrupts must be an object')
         c['interrupts'] = interrupt_settings(c['interrupts'])
@@ -32,30 +39,27 @@ def load_config(path):
         raise ValueError('Only survival Task/Thinking PPO train is supported')
     if c['group_size'] != 1 or c['algorithm']['normalize_advantages']:
         raise ValueError('Single-trajectory PPO uses unnormalized critic advantages')
-    if not 1 <= c['max_groups'] <= 6 or not 1 <= c['max_run_seconds'] <= 10800:
-        raise ValueError('Configured profile exceeds six fragments / three hours')
-    if not 1 <= c['episode_seconds'] <= 1200 or not 1 <= c['max_turns'] <= 120:
-        raise ValueError('Invalid per-world budget')
     if 'task_turn_budget' in c and 'fragment_decisions' in c:
         raise ValueError('Use fragment_decisions instead of the legacy task_turn_budget')
     c['fragment_decisions'] = c.pop('task_turn_budget', c.get('fragment_decisions', 8))
     c.setdefault('task_max_decisions', 64); c.setdefault('task_max_seconds', 600)
     c.setdefault('max_worlds', c['max_groups'])
-    for key, maximum in [('fragment_decisions', 24), ('task_max_decisions', 256),
-                         ('task_max_seconds', 1200), ('max_worlds', 6)]:
-        if type(c[key]) is not int or not 1 <= c[key] <= maximum:
-            raise ValueError('Invalid '+key)
+    for key in ('max_groups', 'max_run_seconds', 'episode_seconds', 'max_turns',
+                'fragment_decisions', 'task_max_decisions', 'task_max_seconds', 'max_worlds'):
+        if type(c[key]) is not int or c[key] < 1:
+            raise ValueError(key+' must be a positive integer')
     if c['instance'] != 10 or c['reward_source'] != 'harness/game_progress.py':
         raise ValueError('Use dedicated instance 10 and the Harness global reward')
     c['policy'] = read_policy(c['policy'])
     if c['role'] == 'survival-thinking':
         c['task_policy'] = read_policy(c['task_policy'])
-        record=json.loads((local_path(c['task_adapter']).parent/'checkpoint.json').read_text())
-        if record['config']['policy'] != c['task_policy']:
-            raise ValueError('Frozen Task policy differs from checkpoint')
-        weights=local_path(c['task_adapter'])/'adapter_model.safetensors'
-        if digest(weights) != record['artifacts_sha256']['adapter/adapter_model.safetensors']:
-            raise ValueError('Frozen Task adapter checksum differs')
+        if c.get('task_adapter'):
+            record=json.loads((local_path(c['task_adapter']).parent/'checkpoint.json').read_text())
+            if record['config']['policy'] != c['task_policy']:
+                raise ValueError('Frozen Task policy differs from checkpoint')
+            weights=local_path(c['task_adapter'])/'adapter_model.safetensors'
+            if digest(weights) != record['artifacts_sha256']['adapter/adapter_model.safetensors']:
+                raise ValueError('Frozen Task adapter checksum differs')
     else:
         c['thinking_policy'] = read_policy(c['thinking_policy'])
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
@@ -63,6 +67,8 @@ def load_config(path):
             raise ValueError('Task training starts a fresh actor/critic; an existing Task adapter requires a full resume')
     if c.get('interrupts', {}).get('enabled'):
         if not c.get('interrupt_policy'): raise ValueError('Event interrupts require an explicit frozen interrupt_policy')
+        c['interrupt_policy'] = read_policy(c['interrupt_policy'])
+    elif c.get('interrupt_policy'):
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
     read_algorithm(c['algorithm'], 1)
     e=json.loads(local_path(c['environment']).read_text())
@@ -123,8 +129,45 @@ def interface(c):
     if c.get('interrupts', {}).get('enabled'):
         contract.update(version='survival-role-fragments-interrupt-v4', interrupts=c['interrupts'],
                         interrupt_semantics='attributed-events; drained tool chains; private suspended context; deferred scoring')
+    # Frozen peer weights change between alternating stages. Keep a separate
+    # identity for the role's own training contract, without weakening resume.
+    role_contract = {k:v for k,v in contract.items() if k not in ('peers', 'peer_adapters')}
+    contract['role_sha256'] = hashlib.sha256(json.dumps(role_contract,sort_keys=True).encode()).hexdigest()
     contract['sha256']=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).hexdigest()
     return contract
+
+
+def stage_checkpoint(directory, c, contract):
+    """Validate a stage source offline; peers may have advanced since it was saved."""
+    directory = local_path(str(directory))
+    record = json.loads((directory/'checkpoint.json').read_text())
+    if record.get('schema_version') != 2 or record.get('credit_assignment') != PPO_CREDIT_VERSION:
+        raise ValueError('Stage initialization requires a complete decision-PPO checkpoint')
+    saved = record['config']
+    if saved['role'] != c['role']:
+        raise ValueError('Stage checkpoint belongs to a different role')
+    if saved.get('role_interface_sha256') != contract['role_sha256']:
+        raise ValueError('Stage checkpoint role interface differs or was not recorded')
+    if saved['algorithm'] != c['algorithm'] or saved['optimizer'] != c['optimizer']:
+        raise ValueError('Stage checkpoint optimizer/algorithm settings differ')
+    for name in ('adapter/adapter_model.safetensors', 'adapter/value_head.pt', 'optimizer.pt'):
+        if digest(directory/name) != record['artifacts_sha256'].get(name):
+            raise ValueError('Stage checkpoint artifact mismatch: '+name)
+    return record
+
+
+def initialize_stage(directory, policy, optimizer, c, contract):
+    """Continue one role's training state with fresh trajectories and new peers."""
+    record = stage_checkpoint(directory,c,contract)
+    import torch
+    directory = local_path(str(directory))
+    policy.load_training_adapter(directory/'adapter')
+    optimizer.load_state_dict(torch.load(directory/'optimizer.pt', map_location='cpu', weights_only=True))
+    if policy.version != record['policy_version']:
+        raise ValueError('Stage checkpoint policy version differs')
+    # The new stage's configured seed controls sampling; no old world, pending
+    # request, trajectory, or RNG stream is resumed here.
+    return dict(checkpoint=str(directory.relative_to(ROOT)), policy_version=policy.version)
 
 
 class SurvivalWorld:
@@ -335,6 +378,8 @@ def main():
     out=Path(args.output).resolve()
     if out==ROOT/'runs' or not out.is_relative_to(ROOT/'runs'): raise ValueError('Use a fresh runs/ output')
     out.mkdir(exist_ok=False)
+    c['role_interface_sha256'] = contract['role_sha256']
+    (out/'resolved-config.json').write_text(json.dumps(c,indent=2)+'\n')
     from scripts.workspace import archive_sources,source_files
     hashes=archive_sources(out/'workspace-source.zip',source_files())
     m=dict(status='preparing',started_at_utc=datetime.now(timezone.utc).isoformat(),config=c,
@@ -350,10 +395,11 @@ def main():
         with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock'):
             if thinking_train:
                 thinking=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True,enable_thinking=True)
-                task=HFPolicy(c['task_policy'],c['seed'],trainable=False,adapter_dir=local_path(c['task_adapter']))
+                task=HFPolicy(c['task_policy'],c['seed'],trainable=False,
+                    adapter_dir=local_path(c['task_adapter']) if c.get('task_adapter') else None)
                 interrupt=(HFPolicy(c['interrupt_policy'],c['seed'],trainable=False,
                     adapter_dir=local_path(c['interrupt_adapter']) if c.get('interrupt_adapter') else None)
-                    if c.get('interrupts', {}).get('enabled') else task)
+                    if c.get('interrupt_policy') else task)
             else:
                 task=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True)
                 thinking=HFPolicy(c['thinking_policy'],c['seed'],trainable=False,enable_thinking=True,
@@ -366,6 +412,8 @@ def main():
                 if peer is not active and any(p.requires_grad for p in peer.model.parameters()):
                     raise ValueError('Peer role is not frozen')
             optimizer=torch.optim.AdamW(trainable_parameters(active),lr=c['optimizer']['learning_rate'])
+            if c.get('initial_checkpoint'):
+                m['initialization'] = initialize_stage(c['initial_checkpoint'],active,optimizer,c,contract)
             m.update(status='running',policies={mode.value:policy.metadata for mode,policy in policies.items()});save()
             asyncio.run(train_fragments(c,policies,optimizer,out,m,contract,deadline))
             m['status']='completed'

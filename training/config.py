@@ -89,7 +89,11 @@ def read_algorithm(value, group_size, split='train'):
 def read_policy(value):
     p = json.loads(local_path(value).read_text()) if isinstance(value, str) else dict(value)
     object_keys(p, 'model revision model_dir family max_context_tokens max_new_tokens history_turns quantization lora_r lora_alpha temperature top_p top_k', 'policy')
-    if (p['model'], p['family']) not in [('Qwen/Qwen3.5-0.8B', 'qwen35'), ('Qwen/Qwen3.5-2B', 'qwen35'), ('Qwen/Qwen3.5-4B', 'qwen35'), ('Qwen/Qwen3-4B-Instruct-2507', 'qwen3')]:
+    if (p['model'], p['family']) not in [('Qwen/Qwen3.5-0.8B', 'qwen35'),
+                                       ('Qwen/Qwen3.5-2B', 'qwen35'),
+                                       ('Qwen/Qwen3.5-4B', 'qwen35'),
+                                       ('Qwen/Qwen3.5-9B', 'qwen35'),
+                                       ('Qwen/Qwen3-4B-Instruct-2507', 'qwen3')]:
         raise ValueError('Unsupported model/family')
     import re
     if not isinstance(p['revision'], str) or not re.fullmatch('[0-9a-f]{40}', p['revision']): raise ValueError('Pin a full model revision')

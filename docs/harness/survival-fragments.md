@@ -34,14 +34,41 @@ Thinking 只在真实的下一次 Thinking 请求处闭合区间和 bootstrap。
 
 ## 角色配置与验证范围
 
-现有 `role=survival-thinking` 继续加载独立可训练 Thinking 和冻结 Task。`role=survival-task` 将 `policy` 解释为可训练 Task，要求显式的 `thinking_policy`、`interrupt_policy`；可选的 `thinking_adapter`、`interrupt_adapter` 仍走严格身份校验。后者从新 Task LoRA/critic 开始，不静默载入旧 actor checkpoint。该入口提供单角色阶段，不自动执行角色交替或外部 API credit。
+现有 `role=survival-thinking` 加载独立可训练 Thinking 和冻结 Task；`task_adapter=null` 显式使用冻结底座。`role=survival-task` 将 `policy` 解释为可训练 Task，要求显式的 `thinking_policy`、`interrupt_policy`；可选的 `thinking_adapter`、`interrupt_adapter` 仍走严格身份校验。两个角色首次从新 LoRA/critic 开始；`initial_checkpoint` 指定同一角色上一阶段的完整 checkpoint，接续 actor、critic、optimizer 和策略版本，重新采集本阶段轨迹。阶段初始化不恢复旧世界、pending request 或 RNG 流；采样使用本阶段 seed。
+
+阶段初始化要求相同角色、模型/训练接口、奖励和 optimizer/algorithm 配置，并校验状态文件哈希。完整接口仍包含冻结 peer 的身份；另存 `role_interface_sha256`，允许另一角色在阶段之间更新。旧 checkpoint 没有该角色接口记录时明确拒绝初始化，不把旧格式静默声明兼容。原 `restore_checkpoint()` 的完整配置、接口与 RNG 恢复检查保持原样。
 
 离线回归使用明确的游戏/策略替身，验证跨段持续、正常终止、累计预算、显式战斗恢复、真实决策计数、高低层 bootstrap、更新后的版本隔离、序列化恢复、恢复拒绝条件和奖励回收计时。它们不证明 Minecraft 执行正确、9B 容量足够或已经产生学习改善。
+
+## 自动交替训练配置
+
+`training.alternating` 读取固定 JSON 预设 `configs/rl/survival-alternating-9b.json`，支持重复的 `--set path.to.field=value` 覆盖。沿用现有 JSON 依赖，不额外引入 Hydra。覆盖值支持 JSON 数值、布尔、`null` 和对象；未加引号的普通字符串作为路径/文本。拼错的字段拒绝接受。
+
+预设将 Task 和 Thinking 接到固定 revision 的 9B BF16，分别维护 LoRA、critic 和 optimizer。Interrupt 默认是冻结的 0.8B BF16 底座。`roles.<role>.checkpoint=null` 表示首次从底座开始；填写的是完整 group checkpoint 目录，程序自动定位其中的 `adapter/`。初始 Task/Thinking checkpoint 必须满足上述角色接口要求；Interrupt 仍使用既有冻结 adapter 身份检查。
+
+以下是离线展开与校验，不加载模型、不连接游戏：
+
+```sh
+python -B -m training.alternating validate \
+  --config configs/rl/survival-alternating-9b.json \
+  --set rounds=3 \
+  --set stages.task.max_groups=4 \
+  --set stages.thinking.max_groups=2 \
+  --set max_run_seconds=14400
+```
+
+`rounds`、两个阶段各自的 `max_groups`/`max_worlds`/`max_run_seconds`、角色策略和 checkpoint、世界 seed、任务预算、optimizer 与算法设置都可在运行前指定。预设中的数值是可覆盖的示例配置，不构成实验启动授权或已调优参数。选择训练过的 Interrupt 时，同时指定匹配的 `roles.interrupt.policy` 和 `roles.interrupt.checkpoint`。
+
+显式 `train --output runs/<新的目录>` 才执行训练。调度顺序固定为每轮 Task → Thinking；每个阶段使用独立子进程，结束后释放该阶段模型，再启动下一阶段。下一阶段自动使用另一角色刚完成的 checkpoint；某角色再次训练时从它自身上次的 checkpoint 接续。阶段之间采集新的自然世界轨迹，同阶段内保留原有跨片段继续机制。各阶段按配置的 `max_worlds` 分配不重叠的世界 seed 区间；重复实验需指定新的 seed 区间，已有世界不会被替换。
+
+父目录保存源码快照、`resolved-config.json` 和总 manifest；每阶段保存最终配置、所用冻结 checkpoint、初始化来源、结果和新 checkpoint。子进程失败、没有完成配置数量的片段或没有完整 checkpoint 时停止调度，不自动重试或跳到下一角色。全局剩余时间限制下个阶段的可用时间；生成取消、保存和服务清理仍需正常收尾，不能保证不可打断计算立即退出。
+
+当前沿用三个角色分别加载模型的方式，双 9B 同时驻留的容量、真实训练及游戏接管仍未验收。本入口不包含自动冻结评估、外部 API credit 或通用跨进程世界恢复。
 
 ## 可选事件管理
 
 生存配置可增加 `interrupts`，字段与 `configs/harness/interrupt-events.json` 一致。启用时两个训练角色都要求显式 `interrupt_policy`，可选 `interrupt_adapter`，使用独立冻结的战斗策略；不再把冻结 Task 隐式当成战斗策略。接口升级为 `survival-role-fragments-interrupt-v4`，记录触发/时限配置和策略身份，不能将旧接口 checkpoint 静默标成兼容。
 
-HF 采样在受管理的线程中运行，取消信号在生成迭代边界检查，并等待实际工作线程退出。正在运行的 GPU 运算及 prefill 仍可能延迟取消；超出清理预算会拒绝继续运行，并等待旧生成收尾，外层超时或再次取消也不能跳过等待。未完成生成不进入 actor 数据；完成但未派发的正常候选会撤销，当前无效输出与事件同时到达时的异常分支仍待修复。已经执行的决策保留实际结果和回报。取消尝试仍消耗运行时间及采样种子，不虚增 Task 有效决策数。
+HF 采样在受管理的线程中运行，取消信号在生成迭代边界检查，并等待实际工作线程退出。正在运行的 GPU 运算及 prefill 仍可能延迟取消；超出清理预算会拒绝继续运行，并等待旧生成收尾，外层超时或再次取消也不能跳过等待。未完成生成不进入 actor 数据；目前实现会撤销完成但未派发的正常候选，该撤销规则不是用户额外提出的训练要求。用户已决定跳过无效输出与事件同时到达时的候选处理差异，不再作为前置阻塞。已经执行的决策保留实际结果和回报。取消尝试仍消耗运行时间及采样种子，不虚增 Task 有效决策数。
 
 世界冻结、监测停驻后才对接受的样本补齐 likelihood/value，并在行为版本未改变时完成评分；冻结角色的样本不进入当前 actor loss。被撤销的候选会恢复前一真实决策尚未闭合的回报区间，避免丢掉随后战斗的环境回报。管理器状态并入 harness continuation；失败状态只供诊断，不能直接续采。

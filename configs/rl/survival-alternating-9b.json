@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "seed": 20261112,
+  "world_seed_start": 2026111200,
+  "rounds": 2,
+  "max_run_seconds": 7200,
+  "roles": {
+    "task": {
+      "policy": "configs/policy/qwen35-9b-bf16.json",
+      "checkpoint": null
+    },
+    "thinking": {
+      "policy": "configs/policy/qwen35-9b-bf16.json",
+      "checkpoint": null
+    },
+    "interrupt": {
+      "policy": "configs/policy/qwen35-08b-bf16.json",
+      "checkpoint": null
+    }
+  },
+  "stages": {
+    "task": {
+      "max_groups": 2,
+      "max_worlds": 2,
+      "max_run_seconds": 1800
+    },
+    "thinking": {
+      "max_groups": 2,
+      "max_worlds": 2,
+      "max_run_seconds": 1800
+    }
+  },
+  "training": {
+    "split": "train",
+    "group_size": 1,
+    "environment": "configs/harness/survival-thinking-training.json",
+    "instance": 10,
+    "goal": "Survive in this natural Minecraft survival world and ultimately defeat the Ender Dragon. Start with your actual empty inventory. Choose short subgoals from observed evidence; return to planning after each subgoal. Never claim completion without the kill_dragon advancement.",
+    "episode_seconds": 1200,
+    "max_turns": 120,
+    "fragment_decisions": 8,
+    "task_max_decisions": 64,
+    "task_max_seconds": 600,
+    "reward_source": "harness/game_progress.py",
+    "optimizer": {
+      "learning_rate": 0.00001,
+      "clip_range": 0.2,
+      "kl_beta": 0.0,
+      "epochs_per_group": 1,
+      "max_grad_norm": 1.0
+    },
+    "algorithm": {
+      "name": "ppo",
+      "minibatch_episodes": 1,
+      "gamma": 1.0,
+      "gae_lambda": 0.95,
+      "value_coefficient": 0.5,
+      "value_clip_range": 0.2,
+      "normalize_advantages": false
+    },
+    "interrupts": {
+      "enabled": true,
+      "poll_ms": 200,
+      "drain_ms": 5000,
+      "quiet_ms": 2000,
+      "triggers": ["entity_damage", "hostile_hurt"]
+    }
+  }
+}
