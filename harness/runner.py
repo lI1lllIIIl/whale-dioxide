@@ -24,6 +24,12 @@ class TransportError(HarnessError):
     """The game connection or RPC channel cannot safely accept more actions."""
 
 
+class ControllerTransition(Exception):
+    """A controller handoff, without inventing a sampled model action."""
+    def __init__(self, target, payload, reason):
+        self.target, self.payload, self.reason = Mode(target), payload, reason
+
+
 class Model(Protocol):
     async def complete(self, messages: list[dict], tools: list[dict]) -> dict: ...
 
@@ -63,6 +69,7 @@ class HarnessOptions:
     max_context_chars: int = 100000
     run_timeout_seconds: float = 600
     log: Callable[[str, dict], None] = lambda *_: None
+    progress: Callable[[], Awaitable[Any]] | None = None
 
 
 SWITCH_TOOL = {
@@ -100,6 +107,42 @@ class Session:
     pending: list[dict] = field(default_factory=list)
     history: list[list[dict]] = field(default_factory=list)
     memory: ContextMemory = field(default_factory=ContextMemory)
+
+
+@dataclass
+class HarnessState:
+    """A continuing run. Collection may yield before a real model decision."""
+    mode: Mode | None = None
+    sessions: dict = field(default_factory=dict)
+    seen: set = field(default_factory=set)
+    turns: int = 0
+    switches: int = 0
+    global_progress: dict | None = None
+    pending_request: dict | None = None
+
+    def snapshot(self):
+        return copy.deepcopy(dict(schema_version=1, mode=self.mode.value if self.mode else None,
+            sessions={mode.value: dict(initial=session.initial, pending=session.pending,
+                history=session.history, memory=session.memory.snapshot()) for mode, session in self.sessions.items()},
+            seen=sorted(self.seen), turns=self.turns, switches=self.switches,
+            global_progress=self.global_progress, pending_request=self.pending_request))
+
+    @classmethod
+    def restore(cls, value):
+        if value.get('schema_version') != 1:
+            raise ValueError('Incompatible harness snapshot')
+        state = cls(mode=Mode(value['mode']) if value['mode'] else None,
+                    seen=set(value['seen']), turns=value['turns'], switches=value['switches'],
+                    global_progress=copy.deepcopy(value['global_progress']),
+                    pending_request=copy.deepcopy(value['pending_request']))
+        state.sessions = {Mode(mode): Session(copy.deepcopy(session['initial']),
+            copy.deepcopy(session['pending']), copy.deepcopy(session['history']), ContextMemory.restore(session['memory']))
+            for mode, session in value['sessions'].items()}
+        if state.mode is not None and state.mode not in state.sessions:
+            raise ValueError('Missing active mode session')
+        if state.pending_request and state.pending_request['mode'] != state.mode.value:
+            raise ValueError('Pending request mode differs from harness snapshot')
+        return state
 
 
 def entry_messages(options, entry):
@@ -142,8 +185,8 @@ async def checkpoint():
         raise asyncio.CancelledError
 
 
-async def run_harness(options: HarnessOptions, payload: str | None = None):
-    """A new machine and three private sessions are created for each invocation."""
+async def run_harness(options: HarnessOptions, payload: str | None = None, *, state: HarnessState | None = None):
+    """Start a private run, or continue one at a saved decision boundary."""
     if payload is not None and not isinstance(payload, str):
         raise ValueError('Initial payload must be a string or None')
     for name in ('max_turns', 'history_turns', 'max_context_chars'):
@@ -162,28 +205,36 @@ async def run_harness(options: HarnessOptions, payload: str | None = None):
         if len(set(names)) != len(names) or 'switch_mode' in names or (names and not config.execute):
             raise ValueError('Invalid mode tool registry or missing executor')
     try:
-        return await asyncio.wait_for(_run(options, payload), timeout=options.run_timeout_seconds)
+        return await asyncio.wait_for(_run(options, payload, state or HarnessState()), timeout=options.run_timeout_seconds)
     except asyncio.TimeoutError as error:
         raise HarnessError('run_budget', 'Harness wall-clock budget exhausted') from error
 
 
-async def _run(options, payload):
-    machine = StateMachine(options.initial_mode)
-    sessions = {machine.mode: Session(entry_messages(options.modes[machine.mode], Entry(None, machine.mode, payload)))}
-    seen = set()
-    switches = 0
-    for turn in range(options.max_turns):
+async def _run(options, payload, runtime):
+    machine = StateMachine(runtime.mode or options.initial_mode)
+    if runtime.mode is None:
+        runtime.mode = machine.mode
+        runtime.sessions[machine.mode] = Session(entry_messages(options.modes[machine.mode], Entry(None, machine.mode, payload)))
+    sessions, seen = runtime.sessions, runtime.seen
+    switches, global_progress = runtime.switches, runtime.global_progress
+    for turn in range(runtime.turns, options.max_turns):
         await checkpoint()
         mode = machine.mode
         config, session = options.modes[mode], sessions[mode]
         tools = [*config.tools, SWITCH_TOOL]
-        state = await config.observe() if config.observe else None
+        saved = runtime.pending_request
+        state = saved['observation'] if saved else await config.observe() if config.observe else None
+        if options.progress and not saved:
+            global_progress = await options.progress()
+            if global_progress.get('reward') or global_progress.get('events'):
+                options.log('global_reward', copy.deepcopy(global_progress))
         session.memory.observe(state)
         await checkpoint()
         retained = [compact_turn(batch, fresh_observation=bool(config.observe)) for batch in session.history[-options.history_turns:]]
         fitted = False
         for facts in session.memory.views():
             observation = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
+            if global_progress is not None: observation['global_progress'] = clean(global_progress)
             if facts: observation['memory'] = facts
             fresh = [] if not observation else [{'role': 'user', 'content': json.dumps(observation, ensure_ascii=False, separators=(',', ':'))}]
             while True:
@@ -197,18 +248,62 @@ async def _run(options, payload):
             if fitted: break
         if not fitted:
             raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
+        if saved:
+            messages, tools = copy.deepcopy(saved['messages']), copy.deepcopy(saved['tools'])
+        runtime.global_progress = copy.deepcopy(global_progress)
+        runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools, observation=state))
         options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools)})
-        reply = await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
+        try:
+            reply = await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
+        except ControllerTransition as handoff:
+            target = machine.check(handoff.target)
+            entry = Entry(mode, target, handoff.payload)
+            delivered = entry_messages(options.modes[target], entry)
+            if target in sessions:
+                sessions[target].memory.invalidate('mode_reentry')
+                sessions[target].pending.extend(delivered)
+            else:
+                sessions[target] = Session(delivered)
+            machine.switch(target)
+            switches += 1
+            runtime.mode, runtime.switches, runtime.turns = target, switches, turn + 1
+            runtime.pending_request = None
+            options.log('harness_transition', {'turn': turn, **entry.envelope(),
+                'origin': 'controller', 'reason': handoff.reason})
+            continue
+        except HarnessError as error:
+            if error.code != 'invalid_model_output':
+                raise
+            feedback = {'kind': 'model_output_error', 'code': error.code, 'message': str(error),
+                        'hint': 'Use one complete native function call matching the provided tool schema.'}
+            session.pending.append({'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)})
+            options.log('harness_model_output_error', {'mode': mode.value, 'turn': turn, 'error': feedback})
+            runtime.turns, runtime.pending_request = turn + 1, None
+            continue
         # Cancellation must be observed before a late provider can start an action.
         await checkpoint()
+        runtime.turns, runtime.pending_request = turn + 1, None
         options.log('harness_model_response', {'mode': mode.value, 'turn': turn, 'reply': copy.deepcopy(reply)})
         calls = validate_message(reply.get('message'))
         if not calls:
+            if mode != Mode.TASK:
+                feedback = {'kind': 'mode_output_error', 'code': 'mode_action_required',
+                            'message': f'{mode.value} mode cannot finish the harness with plain text.',
+                            'hint': 'Call switch_mode with one complete native function call and a self-contained payload.'}
+                content = reply['message'].get('content')
+                if isinstance(content, str) and content:
+                    session.pending.append({'role': 'assistant', 'content': content})
+                session.pending.append({'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)})
+                options.log('harness_model_output_error', {'mode': mode.value, 'turn': turn, 'error': feedback})
+                continue
             return {'reason': 'model_finished', 'mode': mode.value, 'turns': turn + 1,
-                    'switches': switches, 'text': reply['message'].get('content')}
+                    'switches': switches, 'text': reply['message'].get('content'),
+                    **({'global_progress': global_progress} if options.progress else {})}
         assistant = copy.deepcopy(reply['message']); assistant['content'] = None
         # Memory is re-rendered separately; never copy it back into history.
-        history_fresh = [] if not config.observe else [{'role':'user','content':json.dumps({'kind':'observation','state':clean(state)},ensure_ascii=False)}]
+        history_observation = {'kind': 'observation', 'state': clean(state)}
+        if global_progress is not None: history_observation['global_progress'] = clean(global_progress)
+        history_fresh = [] if not config.observe else [{'role':'user','content':json.dumps(history_observation,ensure_ascii=False)}]
         batch = [*session.pending, *history_fresh, assistant]
         entry = target_messages = None
         for call in calls:
@@ -260,5 +355,8 @@ async def _run(options, payload):
                 sessions[entry.target] = Session(target_messages)
             machine.switch(entry.target)
             switches += 1
+            runtime.mode, runtime.switches = machine.mode, switches
             options.log('harness_transition', {'turn': turn, **entry.envelope()})
-    return {'reason': 'turn_budget', 'mode': machine.mode.value, 'turns': options.max_turns, 'switches': switches, 'text': None}
+    return {'reason': 'turn_budget', 'mode': machine.mode.value, 'turns': options.max_turns,
+            'switches': switches, 'text': None,
+            **({'global_progress': global_progress} if options.progress else {})}

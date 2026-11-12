@@ -66,6 +66,17 @@ class ContextMemory:
         self.evicted_containers = 0
         self.dimension = None
 
+    def snapshot(self):
+        return copy.deepcopy(self.__dict__)
+
+    @classmethod
+    def restore(cls, value):
+        memory = cls()
+        if not isinstance(value, dict) or set(value) != set(memory.__dict__):
+            raise ValueError('Incompatible context memory snapshot')
+        memory.__dict__.update(copy.deepcopy(value))
+        return memory
+
     def observe(self, state):
         if not isinstance(state, dict): return
         dimension = state.get('dimension')

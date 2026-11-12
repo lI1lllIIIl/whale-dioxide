@@ -117,6 +117,7 @@ class CpuAlgorithmTests(unittest.TestCase):
         for reward, ids in [(1., [2, 3]), (0., [4, 4])]:
             with torch.no_grad(): logprobs, values = completion_statistics(self.model, [0, 1], ids, head)
             self.episodes.append({'task_id': 'x', 'fixture_sha256': 'hash', 'fixture_id': 'f', 'split': 'train', 'policy_version': 0,
+                'interface_sha256': 'test-only-interface',
                 'initial_observation': initial, 'terminated': True, 'truncated': False, 'terminal_for_learning': True,
                 'bootstrap_value': 0., 'reason': 'goal_satisfied' if reward else 'policy_finished', 'reward': reward,
                 'success': bool(reward),

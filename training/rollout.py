@@ -24,7 +24,7 @@ def collect_episode(env, policy, task_id, split, seed, deadline, reference=False
     initial = env.reset(task_id, split, **({'scenario_seed':scenario_seed} if scenario_seed is not None else {}))
     task = initial['task']; observation = initial['observation']
     tools = initial['tools']
-    episode = {**{key: initial[key] for key in ['episode_id', 'fixture_id', 'fixture_sha256', 'split']},
+    episode = {'role': 'task', **{key: initial[key] for key in ['episode_id', 'fixture_id', 'fixture_sha256', 'split']},
                'task_id': task_id, 'seed': seed, 'policy_version': policy.version,
                'initial_observation': copy.deepcopy(observation), 'steps': [], 'reward': 0.0,
                'interface_sha256': interface_manifest(policy.config, tools)['sha256']}
@@ -90,16 +90,49 @@ def collect_episode(env, policy, task_id, split, seed, deadline, reference=False
             return episode
 
 
-def validate_group(episodes, group_size):
-    if len(episodes) != group_size:
+def validate_group(episodes, group_size, *, algorithm='grpo'):
+    """Validate on-policy data; only paired collection requires identical resets.
+
+    GRPO retains its matched-scene contract. PPO can batch independently sampled
+    tasks and states. Dedicated Interrupt fixtures keep their live-reset checks
+    for either algorithm; this does not change that experiment's protocol.
+    """
+    if algorithm not in ('grpo', 'ppo'):
+        raise ValueError('Unknown rollout validation algorithm')
+    if not episodes or len(episodes) != group_size:
         raise ValueError('Incomplete group cannot train')
+    roles = {episode.get('role', 'task') for episode in episodes}
+    if len(roles) != 1:
+        raise ValueError('Group mixed policy roles')
+    if algorithm == 'ppo' and any(not isinstance(episode.get('interface_sha256'), str) or
+                                  not episode['interface_sha256'] for episode in episodes):
+        raise ValueError('PPO batch requires a policy interface identity')
     if any('interface_sha256' in episode for episode in episodes) and len({episode.get('interface_sha256') for episode in episodes}) != 1:
         raise ValueError('Group mixed policy interfaces')
-    for key in ['task_id', 'fixture_sha256', 'fixture_id', 'split', 'policy_version']:
+    paired = algorithm == 'grpo' or roles == {'interrupt'}
+    keys = ['split', 'policy_version']
+    if paired:
+        keys += ['task_id', 'fixture_sha256', 'fixture_id']
+    for key in keys:
         if len({episode[key] for episode in episodes}) != 1:
             raise ValueError('Group mixed ' + key)
-    if any('scenario_sha256' in episode for episode in episodes) and len({episode.get('scenario_sha256') for episode in episodes}) != 1:
+    for key in ['frozen_task_policy_version', 'frozen_thinking_policy_version', 'frozen_interrupt_policy_version']:
+        if any(key in episode for episode in episodes) and len({episode.get(key) for episode in episodes}) != 1:
+            raise ValueError('Group mixed ' + key)
+    if paired and any('scenario_sha256' in episode for episode in episodes) and len({episode.get('scenario_sha256') for episode in episodes}) != 1:
         raise ValueError('Group mixed scenario setup')
+    for episode in episodes:
+        if not isinstance(episode.get('initial_observation'), dict):
+            raise ValueError('Missing initial observation')
+        # These fields are shared by the legacy worker and Agent HTTP API.
+        # Do not manufacture legacy cache/version fields in HTTP observations.
+        if any(key not in episode['initial_observation'] for key in
+               ['dimension', 'position', 'health', 'food', 'inventory', 'time_of_day']):
+            raise ValueError('Incomplete initial observation')
+        if algorithm == 'ppo':
+            if any(not isinstance(episode.get(key), str) or not episode[key]
+                   for key in ['task_id', 'fixture_id', 'fixture_sha256']):
+                raise ValueError('PPO rollout requires task and fixture provenance')
     def initial(episode):
         if episode.get('role') == 'interrupt':
             # Observed before mobs are released; usernames and entity network
@@ -109,11 +142,17 @@ def validate_group(episodes, group_size):
                     ['dimension', 'position', 'yaw', 'pitch', 'health', 'food',
                      'saturation', 'xp_level', 'xp_progress', 'inventory',
                      'inventory_items', 'equipment', 'held', 'effects', 'time_of_day']}
-        return {**{key: episode['initial_observation'].get(key) for key in ['inventory_slots', 'hotbar_slots', 'held_slot', 'cursor_item']},
-                **{'nearby_entities': episode['initial_observation'].get('nearby_entities', [])}, **{key: episode['initial_observation'][key] for key in
-                ['version', 'dimension', 'position', 'health', 'food', 'inventory', 'time_of_day', 'known_blocks']}}
+        observation = episode['initial_observation']
+        # Compare the physical fields actually supplied by either backend,
+        # including HTTP equipment/durability, without requiring a legacy cache.
+        return {key: observation[key] for key in [
+            'version', 'dimension', 'position', 'health', 'food', 'inventory', 'time_of_day', 'known_blocks',
+            'inventory_slots', 'hotbar_slots', 'held_slot', 'cursor_item', 'nearby_entities',
+            'inventory_items', 'equipment', 'empty_slots', 'held_item', 'held', 'offhand',
+            'yaw', 'pitch', 'saturation', 'xp_level', 'xp_progress', 'effects',
+        ] if key in observation}
     # observed_at fields are timestamps, not a part of the physical initial state.
-    generated = episodes[0]['task_id'].startswith('stage1-')
+    generated = paired and episodes[0]['task_id'].startswith('stage1-')
     if any(episode.get('role') == 'interrupt' for episode in episodes):
         if any(episode.get('role') != 'interrupt' or not episode.get('scenario_sha256')
                or episode.get('initial_state_verified') is not True for episode in episodes):
@@ -122,7 +161,7 @@ def validate_group(episodes, group_size):
         if isinstance(value, dict): return {key: stable(item) for key, item in value.items() if key != 'observed_at' and not (key == 'id' and (value.get('username') or generated and value.get('category')))}
         if isinstance(value, list): return [stable(item) for item in value]
         return value
-    if any(stable(initial(episode)) != stable(initial(episodes[0])) for episode in episodes):
+    if paired and any(stable(initial(episode)) != stable(initial(episodes[0])) for episode in episodes):
         raise ValueError('Group live initial states differ')
     for episode in episodes:
         if not math.isfinite(episode['reward']): raise ValueError('Nonfinite episode reward')

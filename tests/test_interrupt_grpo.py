@@ -14,7 +14,7 @@ class InterruptGRPOContracts(unittest.TestCase):
     def group(self):
         observation=dict(username='AIMCI00',dimension='overworld',position=dict(x=.5,y=100,z=.5),yaw=3.141592653589793,pitch=0,health=12,food=14,saturation=0,xp_level=0,xp_progress=0,inventory=dict(iron_sword=1),inventory_items=[dict(name='iron_sword',count=1,slot=36,durability=[250,250])],equipment=dict(head=None,chest=None,legs=None,feet=None),held=dict(name='iron_sword',count=1,slot=36,durability=[250,250]),effects=[],time_of_day=18000)
         sample=dict(policy_version=0,prompt_ids=[1,2],completion_ids=[3],completion_mask=[1],old_logprobs=[-1.])
-        episode=dict(role='interrupt',initial_state_verified=True,scenario_sha256='scene',task_id='interrupt-scene',fixture_id='scene',fixture_sha256='scene',
+        episode=dict(role='interrupt',interface_sha256='test-only-interface',initial_state_verified=True,scenario_sha256='scene',task_id='interrupt-scene',fixture_id='scene',fixture_sha256='scene',
                      split='train',policy_version=0,initial_observation=observation,reward=0.,steps=[dict(sample=sample)],terminated=True,truncated=False)
         return [episode,copy.deepcopy(episode)]
 

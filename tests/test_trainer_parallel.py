@@ -43,7 +43,7 @@ class ParallelAdapterRouting(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary, \
                 mock.patch('training.parallel.collect_group', fake_collect), \
-                mock.patch('training.trainer.validate_group', lambda episodes, size: None):
+                mock.patch('training.trainer.validate_group', lambda episodes, size, **kwargs: None):
             trainer.run(config, SimpleNamespace(version=0), object(), Path(temporary), train=False,
                         adapter_dir=Path('runs/train/group-0005/adapter'))
 

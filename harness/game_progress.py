@@ -1,4 +1,5 @@
 """Rollout reward from standard advancement, inventory and event responses."""
+import copy
 import time
 from .game_tools import point
 
@@ -28,10 +29,30 @@ class GameProgress:
         self.pending = None
         self.last_inventory = {}
         self.dimension = None
+        self.paused_at = None
+
+    def pause(self):
+        if self.paused_at is None: self.paused_at = time.time()*1000
+
+    def resume(self):
+        if self.paused_at is not None:
+            if self.pending: self.pending['deadline'] += time.time()*1000-self.paused_at
+            self.paused_at = None
+
+    def snapshot(self):
+        return copy.deepcopy(self.__dict__)
+
+    @classmethod
+    def restore(cls, value):
+        tracker = cls()
+        if not isinstance(value, dict) or set(value) != set(tracker.__dict__):
+            raise ValueError('Incompatible game progress snapshot')
+        tracker.__dict__.update(copy.deepcopy(value))
+        return tracker
 
     def update(self, status, inventory, events, advancements, *, baseline=False, finalize=False):
         changes = []
-        now = time.time() * 1000
+        now = self.paused_at if self.paused_at is not None else time.time()*1000
 
         def credit(item, reward, source, **extra):
             if item in self.credited:

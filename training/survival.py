@@ -1,0 +1,360 @@
+"""PPO fragments in a continuing natural world, with an independently bounded Task."""
+import argparse
+import asyncio
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+from harness.cli import feedback
+from harness.game import GameClient
+from harness.game_tools import TOOLS
+from harness.runner import HarnessOptions, Mode, ModeOptions
+from training.algorithms import trainable_parameters, update_group
+from training.checkpoint import digest, save_checkpoint
+from training.config import ROOT, local_path, read_policy, read_algorithm
+from training.policy import HFPolicy
+from training.fragments import FragmentCollector, WorldBoundary
+
+
+def load_config(path):
+    c = json.loads(Path(path).read_text())
+    if c['role'] not in ('survival-thinking', 'survival-task') or c['algorithm']['name'] != 'ppo' or c['split'] != 'train':
+        raise ValueError('Only survival Task/Thinking PPO train is supported')
+    if c['group_size'] != 1 or c['algorithm']['normalize_advantages']:
+        raise ValueError('Single-trajectory PPO uses unnormalized critic advantages')
+    if not 1 <= c['max_groups'] <= 6 or not 1 <= c['max_run_seconds'] <= 10800:
+        raise ValueError('Configured profile exceeds six fragments / three hours')
+    if not 1 <= c['episode_seconds'] <= 1200 or not 1 <= c['max_turns'] <= 120:
+        raise ValueError('Invalid per-world budget')
+    if 'task_turn_budget' in c and 'fragment_decisions' in c:
+        raise ValueError('Use fragment_decisions instead of the legacy task_turn_budget')
+    c['fragment_decisions'] = c.pop('task_turn_budget', c.get('fragment_decisions', 8))
+    c.setdefault('task_max_decisions', 64); c.setdefault('task_max_seconds', 600)
+    c.setdefault('max_worlds', c['max_groups'])
+    for key, maximum in [('fragment_decisions', 24), ('task_max_decisions', 256),
+                         ('task_max_seconds', 1200), ('max_worlds', 6)]:
+        if type(c[key]) is not int or not 1 <= c[key] <= maximum:
+            raise ValueError('Invalid '+key)
+    if c['instance'] != 10 or c['reward_source'] != 'harness/game_progress.py':
+        raise ValueError('Use dedicated instance 10 and the Harness global reward')
+    c['policy'] = read_policy(c['policy'])
+    if c['role'] == 'survival-thinking':
+        c['task_policy'] = read_policy(c['task_policy'])
+        record=json.loads((local_path(c['task_adapter']).parent/'checkpoint.json').read_text())
+        if record['config']['policy'] != c['task_policy']:
+            raise ValueError('Frozen Task policy differs from checkpoint')
+        weights=local_path(c['task_adapter'])/'adapter_model.safetensors'
+        if digest(weights) != record['artifacts_sha256']['adapter/adapter_model.safetensors']:
+            raise ValueError('Frozen Task adapter checksum differs')
+    else:
+        c['thinking_policy'] = read_policy(c['thinking_policy'])
+        c['interrupt_policy'] = read_policy(c['interrupt_policy'])
+        if c.get('task_adapter'):
+            raise ValueError('Task training starts a fresh actor/critic; an existing Task adapter requires a full resume')
+    read_algorithm(c['algorithm'], 1)
+    e=json.loads(local_path(c['environment']).read_text())
+    if e['server']['host'] != '127.0.0.1' or e['server']['port'] != 25575 or e['server']['username'] != 'AIMCThinking':
+        raise ValueError('Only the dedicated loopback natural survival instance is owned')
+    if not e['runtime'].get('respawn_on_death') or e['runtime']['stop_on_damage']:
+        raise ValueError('Natural survival requires respawn and continued operation after damage')
+    return c
+
+
+def controller(command):
+    return subprocess.run([sys.executable, str(ROOT/'scripts/baseline_fixture.py'),command],
+        cwd=ROOT,env={**os.environ,'AIMC_INSTANCE':'10'},capture_output=True,text=True,check=True,timeout=150)
+
+
+def prepare_server(seed):
+    server=ROOT/'servers/aimc-1.20.4-10'
+    if not server.exists():
+        source=ROOT/'servers/aimc-1.20.4-9'
+        server.mkdir()
+        for name in ['server.jar','eula.txt','ops.json','whitelist.json','banned-ips.json','banned-players.json']:
+            shutil.copy2(source/name,server/name)
+        props=(source/'server.properties').read_text()
+        (server/'server.properties').write_text(props.replace('server-port=25574','server-port=25575'))
+    controller('stop')
+    # A fresh level name preserves every previous world without overwriting it.
+    level=f'thinking-seed-{seed}'
+    if (server/level).exists():
+        raise ValueError('Training seed world already exists; refusing to reuse or replace it')
+    props=(server/'server.properties').read_text().splitlines()
+    replacements={'level-name':level,'level-seed':str(seed),'gamemode':'survival','difficulty':'normal',
+                  'server-ip':'127.0.0.1','server-port':'25575','enable-rcon':'false'}
+    props=[f'{line.split("=",1)[0]}={replacements.pop(line.split("=",1)[0])}'
+           if '=' in line and line.split('=',1)[0] in replacements else line for line in props]
+    props.extend(f'{k}={v}' for k,v in replacements.items())
+    (server/'server.properties').write_text('\n'.join(props)+'\n')
+    controller('start')
+    return level
+
+
+def interface(c):
+    prompts={m.value:(ROOT/f'configs/harness/prompts/{m.value}.txt').read_text().strip() for m in Mode}
+    tools = TOOLS
+    prompts['thinking'] += ('\n\nAvailable Task action schemas (execute only through a Task contract):\n'
+                            +json.dumps(tools,ensure_ascii=False,separators=(',',':')))
+    contract={'version':'survival-role-fragments-v3','goal':c['goal'],'prompts':prompts,
+              'tools':tools,'thinking_enabled':True,'reward':'Harness global_progress deltas only',
+              'reward_source_sha256':digest(local_path(c['reward_source'])),
+              'role':c['role'],'policy':c['policy'],
+              'peers':{k:c[k] for k in ('task_policy','thinking_policy','interrupt_policy') if k in c},
+              'peer_adapters':{k:digest(local_path(c[k])/'adapter_model.safetensors')
+                  for k in ('task_adapter','thinking_adapter','interrupt_adapter') if c.get(k)},
+              'bootstrap':'same-role pending decision; Task return terminal, collection cutoff bootstraps',
+              'discount':'per model decision; elapsed game time recorded separately',
+              'update_scheduling':'owned world tick freeze, save, update, continue; pause time reported separately',
+              'fragment_decisions':c['fragment_decisions'],'task_max_decisions':c['task_max_decisions'],
+              'task_max_seconds':c['task_max_seconds']}
+    contract['sha256']=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).hexdigest()
+    return contract
+
+
+class SurvivalWorld:
+    """One owned server world and game connection across any number of fragments."""
+    def __init__(self, c, policies, directory, index, deadline, contract):
+        self.c, self.policies, self.directory = c, policies, directory
+        self.index, self.deadline, self.contract = index, deadline, contract
+        self.game, self.events, self.collector = None, None, None
+        self.frozen = False; self.pause_started = None; self.pause_seconds = 0.
+        self.level = None
+        self.server_owned = False
+
+    def log(self, kind, data):
+        self.events.write(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), type=kind, data=data),
+                                     ensure_ascii=False)+'\n'); self.events.flush()
+
+    async def command(self, command, expected):
+        """Accept only a fresh console acknowledgement from the dedicated server."""
+        latest = ROOT/'servers/aimc-1.20.4-10/logs/latest.log'
+        offset = latest.stat().st_size
+        def send():
+            subprocess.run(['tmux','send-keys','-t','aimc-server-10:0','-l',command], check=True, capture_output=True)
+            subprocess.run(['tmux','send-keys','-t','aimc-server-10:0','Enter'], check=True, capture_output=True)
+        await asyncio.to_thread(send)
+        until = min(self.deadline, time.monotonic()+30)
+        while time.monotonic() < until:
+            with latest.open('rb') as stream:
+                stream.seek(offset); response = stream.read().decode(errors='replace')
+            if any(text in response for text in expected): return
+            await asyncio.sleep(.05)
+        raise RuntimeError('No fresh server acknowledgement for '+command)
+
+    async def pause(self):
+        if self.frozen: return
+        # No old movement/tool may remain active when optimization begins.
+        await self.game._post('/stop')
+        await self.command('tick freeze', ['The game is frozen'])
+        self.frozen = True; self.pause_started = time.monotonic()
+        self.collector.clock.pause(); self.game.tracker.pause()
+        await self.command('save-all flush', ['Saved the game'])
+        self.log('training_world_paused', dict(level=self.level, reason='optimizer_update'))
+
+    async def resume(self):
+        if not self.frozen: return
+        # Tick freeze is not assumed to stop every player-side effect. Refuse
+        # continuation if the paused boundary's physical state drifted.
+        current = await self.game.observe()
+        saved = self.collector.runtime.pending_request['observation']
+        for key in ('dimension','position','inventory','health','food','time_of_day',
+                    'inventory_items','equipment','held_item','saturation','oxygen','effects','on_fire','xp_level','xp_progress'):
+            if current.get(key) != saved.get(key):
+                raise RuntimeError('World changed during optimizer pause: '+key)
+        events = await self.game._post('/events', since=self.game.tracker.cursor, limit=1)
+        if events['events']:
+            raise RuntimeError('World emitted events during optimizer pause')
+        await self.command('tick unfreeze', ['The game runs normally','The game is running'])
+        paused = time.monotonic()-self.pause_started
+        self.pause_seconds += paused; self.frozen = False
+        self.game.tracker.resume(); self.collector.clock.resume()
+        self.log('training_world_resumed', dict(level=self.level, optimizer_pause_seconds=paused))
+
+    async def open(self):
+        self.directory.mkdir(exist_ok=False)
+        self.events = (self.directory/'events.jsonl').open('x')
+        seed = self.c['world_seed_start']+self.index
+        self.server_owned = True
+        self.level = prepare_server(seed)
+        self.game = await GameClient.start(local_path(self.c['environment']), self.directory/'game-events.jsonl',
+                                           timeout=110, local_only=True)
+        initial = (await self.game.rpc('connect'))['observation']
+        if initial['inventory'] or initial['health'] != 20 or not initial['connected']:
+            raise ValueError('Natural world did not start with empty inventory and full health')
+        async def execute(call, args):
+            result = await self.game.execute(call, args); self.log('game_tool_result', result)
+            return feedback(result, True)
+        async def progress():
+            return await self.game.progress(finalize=bool(self.collector and self.collector.world_done))
+        modes = {m:ModeOptions(model=None, prompt=self.contract['prompts'][m.value],
+            tools=[] if m == Mode.THINKING else self.contract['tools'] if m == Mode.TASK else
+                [t for t in self.contract['tools'] if t['name'] in ('observe','navigate','equip','attack_entity','ranged_attack')],
+            execute=execute, observe=self.game.observe) for m in Mode}
+        options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
+            history_turns=2, max_context_chars=24000,
+            run_timeout_seconds=max(1,self.deadline-time.monotonic()-30), log=self.log, progress=progress)
+        mode = Mode.THINKING if self.c['role'] == 'survival-thinking' else Mode.TASK
+        def stop():
+            if time.monotonic() >= self.deadline-120: return 'run_budget'
+            if self.collector.clock.now() >= self.c['episode_seconds']: return 'world_time_budget'
+            if self.collector.runtime.turns >= self.c['max_turns']: return 'world_turn_budget'
+            return None
+        self.collector = FragmentCollector(options, self.policies, mode, self.c['goal'], self.contract['sha256'],
+            decisions=self.c['fragment_decisions'], world_id=self.level, seed=self.c['seed']+self.index*100000,
+            task_max_decisions=self.c['task_max_decisions'], task_max_seconds=self.c['task_max_seconds'],
+            pause=self.pause, stop=stop,
+            generation_budget=lambda:max(1,min(110,self.deadline-time.monotonic()-120)))
+        self.log('natural_world_started', dict(level=self.level, seed=seed, initial_observation=initial))
+
+    def snapshot(self):
+        value = self.collector.snapshot()
+        value.update(level_name=self.level, world_seed=self.c['world_seed_start']+self.index,
+                     game_progress=self.game.tracker.snapshot(),
+                     world_restore_requirement='same saved world and Agent API event stream; verify live observation before restore',
+                     optimizer_pause_seconds=self.pause_seconds)
+        return value
+
+    async def restore(self, value):
+        """Restore at the same quiescent world/HTTP event stream, never a fresh reset."""
+        if not self.frozen or value['level_name'] != self.level:
+            raise ValueError('Restore requires the same paused world')
+        if value['game_progress']['cursor'] != self.game.tracker.cursor:
+            raise ValueError('Agent API event stream changed; restore it before continuing')
+        observation = await self.game.observe()
+        self.collector.restore(value, live_observation=observation)
+        from harness.game_progress import GameProgress
+        self.game.tracker = GameProgress.restore(value['game_progress'])
+        self.pause_seconds = value['optimizer_pause_seconds']
+
+    async def close(self):
+        try:
+            if self.game:
+                final = await self.game.progress(finalize=True)
+                self.log('natural_world_finished', dict(level=self.level, progress=final,
+                    optimizer_pause_seconds=self.pause_seconds +
+                        (time.monotonic()-self.pause_started if self.frozen else 0.),
+                    game_seconds=self.collector.clock.now() if self.collector else None))
+        finally:
+            try:
+                if self.game: await self.game.close()
+            finally:
+                try:
+                    if self.server_owned: controller('stop')
+                finally:
+                    if self.events: self.events.close()
+
+
+async def train_fragments(c, policies, optimizer, out, manifest, contract, deadline):
+    active = Mode.THINKING if c['role'] == 'survival-thinking' else Mode.TASK
+    policy = policies[active]
+    def save(): (out/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
+    group = 0
+    for world_index in range(c['max_worlds']):
+        if group >= c['max_groups'] or time.monotonic()+300 >= deadline: break
+        world = SurvivalWorld(c, policies, out/f'world-{world_index:04d}', world_index, deadline, contract)
+        applied = 0
+        try:
+            await world.open()
+            while group < c['max_groups'] and time.monotonic()+120 < deadline:
+                await world.resume()
+                try:
+                    episode = await world.collector.collect()
+                except WorldBoundary as boundary:
+                    (world.directory/'partial-fragment.json').write_text(json.dumps(dict(
+                        eligible_for_update=False, reason=str(boundary), fragment=world.collector.fragment,
+                        harness=world.collector.runtime.snapshot(), task=world.collector.tasks.current), ensure_ascii=False)+'\n')
+                    break
+                directory = out/f'group-{group:04d}'; directory.mkdir()
+                (directory/'episode.json').write_text(json.dumps(episode, ensure_ascii=False)+'\n')
+                applied = 0
+                update = update_group(policy, optimizer, [episode], c['optimizer'], deadline, c['algorithm'], seed=c['seed']+group)
+                applied = update['optimizer_steps']
+                result = dict(group=group, world_index=world_index, level_name=world.level,
+                    task_id=episode.get('logical_task_id'), reward=episode['reward'],
+                    decisions=len(episode['steps']), reason=episode['reason'],
+                    terminal_for_learning=episode['terminal_for_learning'], bootstrap_value=episode['bootstrap_value'],
+                    policy_version_after=policy.version, checkpoint_status='saving', **update)
+                manifest['groups'].append(result); manifest['optimizer_steps'] += applied; save()
+                (directory/'result.json').write_text(json.dumps(result, indent=2)+'\n')
+                save_checkpoint(directory, policy, optimizer, c, contract['sha256'], group+1,
+                                continuation=world.snapshot())
+                result['checkpoint_status'] = 'complete'; save(); applied = 0
+                group += 1
+                print(json.dumps(result), flush=True)
+                if world.collector.world_done: break
+        except BaseException as error:
+            manifest['applied_optimizer_steps_before_error'] = getattr(error, 'applied_optimizer_steps', applied)
+            manifest['policy_version_after_error'] = policy.version
+            manifest['update_state_uncertain'] = getattr(error, 'update_state_uncertain', False)
+            if world.collector:
+                (world.directory/'interrupted-state.json').write_text(json.dumps(dict(
+                    eligible_for_update=False, resumable_checkpoint=False,
+                    fragment=world.collector.fragment, harness=world.collector.runtime.snapshot(),
+                    task=world.collector.tasks.current), ensure_ascii=False)+'\n')
+            raise
+        finally:
+            await world.close()
+    manifest['policy_version_final'] = policy.version
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('command',choices=['validate','train']);p.add_argument('--config',required=True)
+    p.add_argument('--output');args=p.parse_args()
+    c=load_config(args.config);contract=interface(c)
+    if args.command=='validate':
+        print(json.dumps(dict(valid=True,role=c['role'],algorithm=c['algorithm'],
+            fragment_decisions=c['fragment_decisions'],task_max_decisions=c['task_max_decisions'],
+            task_max_seconds=c['task_max_seconds'],max_fragments=c['max_groups'],max_worlds=c['max_worlds'],
+            max_seconds=c['max_run_seconds'])));return
+    if not args.output: raise ValueError('--output is required')
+    out=Path(args.output).resolve()
+    if out==ROOT/'runs' or not out.is_relative_to(ROOT/'runs'): raise ValueError('Use a fresh runs/ output')
+    out.mkdir(exist_ok=False)
+    from scripts.workspace import archive_sources,source_files
+    hashes=archive_sources(out/'workspace-source.zip',source_files())
+    m=dict(status='preparing',started_at_utc=datetime.now(timezone.utc).isoformat(),config=c,
+       interface=contract,source_sha256=hashes,optimizer_steps=0,groups=[],
+       gradient_boundary=c['role']+'_lora_and_value_head; all peers frozen',
+       initialization='fresh LoRA and critic for active role; pinned peers')
+    def save(): (out/'manifest.json').write_text(json.dumps(m,indent=2)+'\n')
+    save();started=time.monotonic();deadline=started+c['max_run_seconds']
+    try:
+        import torch
+        from scripts.server_control import server_lock
+        thinking_train=c['role']=='survival-thinking'
+        with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock'):
+            if thinking_train:
+                thinking=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True,enable_thinking=True)
+                task=HFPolicy(c['task_policy'],c['seed'],trainable=False,adapter_dir=local_path(c['task_adapter']))
+                interrupt=task
+            else:
+                task=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True)
+                thinking=HFPolicy(c['thinking_policy'],c['seed'],trainable=False,enable_thinking=True,
+                    adapter_dir=local_path(c['thinking_adapter']) if c.get('thinking_adapter') else None)
+                interrupt=HFPolicy(c['interrupt_policy'],c['seed'],trainable=False,
+                    adapter_dir=local_path(c['interrupt_adapter']) if c.get('interrupt_adapter') else None)
+            policies={Mode.THINKING:thinking,Mode.TASK:task,Mode.INTERRUPT:interrupt}
+            active=thinking if thinking_train else task
+            for peer in policies.values():
+                if peer is not active and any(p.requires_grad for p in peer.model.parameters()):
+                    raise ValueError('Peer role is not frozen')
+            optimizer=torch.optim.AdamW(trainable_parameters(active),lr=c['optimizer']['learning_rate'])
+            m.update(status='running',policies={mode.value:policy.metadata for mode,policy in policies.items()});save()
+            asyncio.run(train_fragments(c,policies,optimizer,out,m,contract,deadline))
+            m['status']='completed'
+    except BaseException as error:
+        import traceback
+        m.update(status='interrupted' if isinstance(error,(KeyboardInterrupt,asyncio.CancelledError)) else 'failed',error=repr(error))
+        (out/'error.txt').write_text(traceback.format_exc());raise
+    finally:
+        m.update(finished_at_utc=datetime.now(timezone.utc).isoformat(),wall_seconds=time.monotonic()-started);save()
+
+
+if __name__=='__main__': main()

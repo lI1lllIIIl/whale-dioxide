@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "seed": 20261108,
+  "max_groups": 6,
+  "max_run_seconds": 10800,
+  "split": "train",
+  "policy": "configs/policy/qwen35-thinking.json",
+  "optimizer": {
+    "learning_rate": 1e-05,
+    "clip_range": 0.2,
+    "kl_beta": 0.0,
+    "epochs_per_group": 1,
+    "max_grad_norm": 1.0
+  },
+  "algorithm": {
+    "name": "ppo",
+    "minibatch_episodes": 1,
+    "gamma": 1.0,
+    "gae_lambda": 0.95,
+    "value_coefficient": 0.5,
+    "value_clip_range": 0.2,
+    "normalize_advantages": false
+  },
+  "task_policy": "configs/policy/qwen35.json",
+  "task_adapter": "runs/stage1-harness-switch-grpo-20261108-v2/group-0005/adapter",
+  "role": "survival-thinking",
+  "goal": "Survive in this natural Minecraft survival world and ultimately defeat the Ender Dragon. Start with your actual empty inventory. Choose short subgoals from observed evidence; return to planning after each subgoal. Never claim completion without the kill_dragon advancement.",
+  "environment": "configs/harness/survival-thinking-training.json",
+  "instance": 10,
+  "world_seed_start": 20261108,
+  "group_size": 1,
+  "episode_seconds": 1200,
+  "max_turns": 120,
+  "fragment_decisions": 8,
+  "task_max_decisions": 64,
+  "task_max_seconds": 600,
+  "max_worlds": 6,
+  "reward_source": "harness/game_progress.py"
+}

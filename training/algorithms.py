@@ -47,11 +47,10 @@ def ppo_targets(episode, settings):
 
 
 def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm=None, seed=0):
-    import torch
     algorithm = read_algorithm(algorithm, len(episodes))
     if any(episode['split'] != 'train' for episode in episodes):
         raise ValueError('Evaluation fixtures cannot update the model')
-    validate_group(episodes, len(episodes))
+    validate_group(episodes, len(episodes), algorithm=algorithm['name'])
     if any(episode['policy_version'] != policy.version for episode in episodes):
         raise ValueError('Off-policy rollout group')
     if not policy.trainable: raise ValueError('Policy was loaded as frozen')
@@ -73,6 +72,7 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
             for target in targets:
                 target['advantages'] = [(a-mean)/(std+1e-8) for a in target['advantages']]
         advantages = [sum(target['advantages'])/len(target['advantages']) for target in targets]
+    import torch
     parameters = trainable_parameters(policy)
     if not parameters: raise ValueError('No trainable parameters')
     policy.model.train()

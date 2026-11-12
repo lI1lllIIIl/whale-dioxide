@@ -67,7 +67,7 @@ def run(config, policy, environment, directory, train=False, resume=None, adapte
                         **({'scenario_seed': config['seed']+index} if task_id.startswith('stage1-') else {}))
                     episodes.append(episode)
                     (group_dir / f'episode-{member:03d}.json').write_text(json.dumps(episode, ensure_ascii=False) + '\n')
-            validate_group(episodes, config['group_size'])
+            validate_group(episodes, config['group_size'], algorithm=config.get('algorithm', {}).get('name', 'grpo'))
             if time.monotonic() >= deadline: raise InfrastructureError('Run budget exhausted before optimizer update')
             update = update_group(policy, optimizer, episodes, config['optimizer'], deadline, config.get('algorithm'), seed=config['seed']+index) if train else {'optimizer_steps': 0, 'reason': 'collection_only'}
             result = {'task_id': task_id, 'policy_version_after': policy.version,

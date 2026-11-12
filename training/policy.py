@@ -15,7 +15,7 @@ class ContextBudgetError(RuntimeError):
 
 
 class HFPolicy:
-    def __init__(self, config, seed, trainable, adapter_dir=None, with_value_head=False):
+    def __init__(self, config, seed, trainable, adapter_dir=None, with_value_head=False, enable_thinking=False):
         import torch
         import transformers
         import peft
@@ -23,7 +23,7 @@ class HFPolicy:
         from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig, set_seed
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
         config = read_policy(config)
-        self.config = config; self.version = 0; self.trainable = trainable
+        self.config = config; self.version = 0; self.trainable = trainable; self.enable_thinking = enable_thinking
         if not torch.cuda.is_available():
             raise RuntimeError('Real policy collection/training requires an available CUDA GPU')
         set_seed(seed)
@@ -86,7 +86,7 @@ class HFPolicy:
                          'bitsandbytes': importlib.metadata.version('bitsandbytes') if config['quantization'] == 'nf4' else None, 'eos_token_ids': self.stop_ids,
                          'lora_targets': targets, 'lora_r': config['lora_r'], 'lora_alpha': config['lora_alpha'],
                          'trainable_parameters': sum(p.numel() for p in self.model.parameters() if p.requires_grad),
-                         'compute_dtype': 'bfloat16', 'thinking': False,
+                         'compute_dtype': 'bfloat16', 'thinking': enable_thinking,
                          'max_context_tokens': config['max_context_tokens'], 'max_new_tokens': config['max_new_tokens'],
                          'sampling': {key: config[key] for key in ['temperature', 'top_p', 'top_k']},
                          'kl_reference': 'frozen quantized base with adapters disabled', 'base_weights_verified': True}
@@ -150,7 +150,7 @@ class HFPolicy:
                 if isinstance(call['function']['arguments'], str):
                     call['function']['arguments'] = json.loads(call['function']['arguments'])
         tokens = self.tokenizer.apply_chat_template(messages, tools=tools, tokenize=True,
-                    add_generation_prompt=True, enable_thinking=False, return_dict=False)
+                    add_generation_prompt=True, enable_thinking=getattr(self, 'enable_thinking', False), return_dict=False)
         if isinstance(tokens, Mapping): tokens = tokens['input_ids']
         if not isinstance(tokens, list) or not tokens or any(type(token) is not int for token in tokens):
             raise ValueError('Expected one flat list of prompt token IDs')
@@ -218,6 +218,15 @@ class HFPolicy:
                       scoring_seconds=time.monotonic()-started)
         if values is not None:
             sample['old_value'] = values
+
+    def value(self, prompt_ids):
+        """Evaluate a boundary state without sampling a synthetic tool decision."""
+        import torch
+        if self.value_head is None: raise ValueError('Boundary bootstrap requires a critic')
+        self.model.eval(); self.value_head.eval()
+        with torch.no_grad():
+            _, value = completion_statistics(self.model, prompt_ids, [self.stop_ids[0]], self.value_head)
+        return float(value.detach().cpu())
 
     def save(self, directory):
         self.model.save_pretrained(directory)
