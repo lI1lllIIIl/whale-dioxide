@@ -70,6 +70,7 @@ class HarnessOptions:
     run_timeout_seconds: float = 600
     log: Callable[[str, dict], None] = lambda *_: None
     progress: Callable[[], Awaitable[Any]] | None = None
+    interrupts: Any = None
 
 
 SWITCH_TOOL = {
@@ -110,6 +111,7 @@ class Session:
     pending: list[dict] = field(default_factory=list)
     history: list[list[dict]] = field(default_factory=list)
     memory: ContextMemory = field(default_factory=ContextMemory)
+    entry_payload: str | None = None
 
 
 @dataclass
@@ -122,13 +124,16 @@ class HarnessState:
     switches: int = 0
     global_progress: dict | None = None
     pending_request: dict | None = None
+    interrupt_state: dict | None = None
 
     def snapshot(self):
         return copy.deepcopy(dict(schema_version=1, mode=self.mode.value if self.mode else None,
             sessions={mode.value: dict(initial=session.initial, pending=session.pending,
-                history=session.history, memory=session.memory.snapshot()) for mode, session in self.sessions.items()},
+                history=session.history, memory=session.memory.snapshot(), entry_payload=session.entry_payload)
+                for mode, session in self.sessions.items()},
             seen=sorted(self.seen), turns=self.turns, switches=self.switches,
-            global_progress=self.global_progress, pending_request=self.pending_request))
+            global_progress=self.global_progress, pending_request=self.pending_request,
+            interrupt_state=self.interrupt_state))
 
     @classmethod
     def restore(cls, value):
@@ -137,9 +142,11 @@ class HarnessState:
         state = cls(mode=Mode(value['mode']) if value['mode'] else None,
                     seen=set(value['seen']), turns=value['turns'], switches=value['switches'],
                     global_progress=copy.deepcopy(value['global_progress']),
-                    pending_request=copy.deepcopy(value['pending_request']))
+                    pending_request=copy.deepcopy(value['pending_request']),
+                    interrupt_state=copy.deepcopy(value.get('interrupt_state')))
         state.sessions = {Mode(mode): Session(copy.deepcopy(session['initial']),
-            copy.deepcopy(session['pending']), copy.deepcopy(session['history']), ContextMemory.restore(session['memory']))
+            copy.deepcopy(session['pending']), copy.deepcopy(session['history']), ContextMemory.restore(session['memory']),
+            session.get('entry_payload'))
             for mode, session in value['sessions'].items()}
         if state.mode is not None and state.mode not in state.sessions:
             raise ValueError('Missing active mode session')
@@ -207,17 +214,73 @@ async def run_harness(options: HarnessOptions, payload: str | None = None, *, st
             raise ValueError('Every mode requires its own prompt and model')
         if len(set(names)) != len(names) or 'switch_mode' in names or (names and not config.execute):
             raise ValueError('Invalid mode tool registry or missing executor')
+    runtime = state or HarnessState()
+    manager = options.interrupts
     try:
-        return await asyncio.wait_for(_run(options, payload, state or HarnessState()), timeout=options.run_timeout_seconds)
+        if manager and runtime.interrupt_state and bool(runtime.interrupt_state.get('frame')) != (
+                (runtime.mode or options.initial_mode) == Mode.INTERRUPT):
+            raise ValueError('Interrupt snapshot differs from the active harness mode')
+        if manager and (runtime.mode or options.initial_mode) == Mode.INTERRUPT and not (
+                runtime.interrupt_state and runtime.interrupt_state.get('frame')):
+            raise ValueError('Managed interrupt entry requires a saved suspended context')
+        if manager:
+            for profile in options.modes.values():
+                prepare = getattr(profile.model, 'prepare_cancellation', None)
+                if prepare: await prepare()
+        if manager: await manager.start(runtime.interrupt_state)
+        return await asyncio.wait_for(_run(options, payload, runtime), timeout=options.run_timeout_seconds)
     except asyncio.TimeoutError as error:
         raise HarnessError('run_budget', 'Harness wall-clock budget exhausted') from error
+    finally:
+        if manager:
+            await manager.close()
+            runtime.interrupt_state = manager.snapshot(diagnostic=True)
+
+
+def controller_switch(options, runtime, source, target, payload, reason, turn):
+    """Commit a controller transition without an invented assistant sample."""
+    entry = Entry(source, target, payload)
+    delivered = entry_messages(options.modes[target], entry)
+    if target in runtime.sessions and target != Mode.INTERRUPT:
+        runtime.sessions[target].memory.invalidate('mode_reentry')
+        runtime.sessions[target].pending.extend(delivered)
+        runtime.sessions[target].entry_payload = payload
+    else:
+        runtime.sessions[target] = Session(delivered, entry_payload=payload)
+    runtime.mode, runtime.switches, runtime.turns = target, runtime.switches+1, turn+1
+    runtime.pending_request = None
+    options.log('harness_transition', {'turn': turn, **entry.envelope(), 'origin': 'controller', 'reason': reason})
+
+
+def source_context(runtime, source):
+    payload = runtime.sessions[source].entry_payload
+    if payload is None: return None
+    try: value = json.loads(payload)
+    except (ValueError, TypeError): value = None
+    if isinstance(value, dict) and value.get('kind') == 'interrupt_return': return value.get('task')
+    return dict(contract=payload)
+
+
+async def enter_interrupt(options, runtime, source, interruption, turn):
+    manager = options.interrupts
+    observe = options.modes[Mode.INTERRUPT].observe
+    state = await observe() if observe else {}
+    payload = manager.enter(source, state, phase=interruption.phase, result=interruption.result,
+                            fallback_context=source_context(runtime, source))
+    try: controller_switch(options, runtime, source, Mode.INTERRUPT, payload, 'event_interrupt', turn)
+    except BaseException:
+        manager.abort_entry()
+        raise
 
 
 async def _run(options, payload, runtime):
+    from .interrupts import InterruptRequested
+    manager = options.interrupts
     machine = StateMachine(runtime.mode or options.initial_mode)
     if runtime.mode is None:
         runtime.mode = machine.mode
-        runtime.sessions[machine.mode] = Session(entry_messages(options.modes[machine.mode], Entry(None, machine.mode, payload)))
+        runtime.sessions[machine.mode] = Session(entry_messages(options.modes[machine.mode], Entry(None, machine.mode, payload)),
+                                               entry_payload=payload)
     sessions, seen = runtime.sessions, runtime.seen
     switches, global_progress = runtime.switches, runtime.global_progress
     for turn in range(runtime.turns, options.max_turns):
@@ -237,6 +300,7 @@ async def _run(options, payload, runtime):
         fitted = False
         for facts in session.memory.views():
             observation = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
+            if manager and manager.frame: observation['interrupt'] = clean(manager.active_context())
             if global_progress is not None: observation['global_progress'] = clean(global_progress)
             if facts: observation['memory'] = facts
             fresh = [] if not observation else [{'role': 'user', 'content': json.dumps(observation, ensure_ascii=False, separators=(',', ':'))}]
@@ -257,7 +321,15 @@ async def _run(options, payload, runtime):
         runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools, observation=state))
         options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools)})
         try:
-            reply = await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
+            generate = lambda: config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
+            reply = await manager.guard(generate, mode=mode, phase='generation') if manager else await generate()
+        except InterruptRequested as interruption:
+            discard = getattr(config.model, 'discard', None)
+            if discard: discard()
+            await enter_interrupt(options, runtime, mode, interruption, turn)
+            machine.mode = runtime.mode
+            switches = runtime.switches
+            continue
         except ControllerTransition as handoff:
             target = machine.check(handoff.target)
             entry = Entry(mode, target, handoff.payload)
@@ -265,8 +337,9 @@ async def _run(options, payload, runtime):
             if target in sessions:
                 sessions[target].memory.invalidate('mode_reentry')
                 sessions[target].pending.extend(delivered)
+                sessions[target].entry_payload = handoff.payload
             else:
-                sessions[target] = Session(delivered)
+                sessions[target] = Session(delivered, entry_payload=handoff.payload)
             machine.switch(target)
             switches += 1
             runtime.mode, runtime.switches, runtime.turns = target, switches, turn + 1
@@ -277,6 +350,8 @@ async def _run(options, payload, runtime):
         except HarnessError as error:
             if error.code != 'invalid_model_output':
                 raise
+            accept = getattr(config.model, 'accept', None)
+            if accept: accept()
             feedback = {'kind': 'model_output_error', 'code': error.code, 'message': str(error),
                         'hint': 'Use one complete native function call matching the provided tool schema.'}
             session.pending.append({'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)})
@@ -285,6 +360,13 @@ async def _run(options, payload, runtime):
             continue
         # Cancellation must be observed before a late provider can start an action.
         await checkpoint()
+        if manager and manager.check(mode):
+            discard = getattr(config.model, 'discard', None)
+            if discard: discard()
+            await manager._stop()
+            await enter_interrupt(options, runtime, mode, InterruptRequested('dispatch'), turn)
+            machine.mode, switches = runtime.mode, runtime.switches
+            continue
         runtime.turns, runtime.pending_request = turn + 1, None
         options.log('harness_model_response', {'mode': mode.value, 'turn': turn, 'reply': copy.deepcopy(reply)})
         calls = validate_message(reply.get('message'))
@@ -309,6 +391,7 @@ async def _run(options, payload, runtime):
         history_fresh = [] if not config.observe else [{'role':'user','content':json.dumps(history_observation,ensure_ascii=False)}]
         batch = [*session.pending, *history_fresh, assistant]
         entry = target_messages = None
+        interruption = None
         for call in calls:
             args = None
             try:
@@ -331,35 +414,71 @@ async def _run(options, payload, runtime):
                             args['payload'] is None or isinstance(args['payload'], str) and len(args['payload']) <= 8192):
                         raise HarnessError('invalid_arguments', 'Expected mode and a string/null payload')
                     target = machine.check(args['mode'])
-                    candidate = Entry(mode, target, args['payload'])
-                    rendered = entry_messages(options.modes[target], candidate)
+                    payload = args['payload']
+                    if manager and target == Mode.INTERRUPT:
+                        await manager._stop()
+                        fresh = await options.modes[Mode.INTERRUPT].observe() if options.modes[Mode.INTERRUPT].observe else {}
+                        payload = manager.enter(mode, fresh, phase='manual', payload=payload,
+                                                fallback_context=source_context(runtime, mode))
+                    elif manager and mode == Mode.INTERRUPT:
+                        await manager.poll()
+                        fresh = await config.observe() if config.observe else {}
+                        target, payload = manager.exit(target, payload, fresh)
+                    candidate = Entry(mode, target, payload)
+                    try: rendered = entry_messages(options.modes[target], candidate)
+                    except Exception:
+                        if manager and target == Mode.INTERRUPT: manager.abort_entry()
+                        raise
                     entry, target_messages = candidate, rendered
                     result = {'call_id': call['id'], 'tool': 'switch_mode', 'status': 'succeeded',
                               'data': {'from': mode.value, 'to': target.value, 'delivered': True}}
                 else:
-                    result = await config.execute(copy.deepcopy(call), args)
+                    execute = lambda: config.execute(copy.deepcopy(call), args)
+                    accept = getattr(config.model, 'accept', None)
+                    if manager:
+                        result = await manager.guard(execute, mode=mode, phase='tool', on_start=accept)
+                    else:
+                        if accept: accept()
+                        result = await execute()
+            except InterruptRequested as interrupted:
+                interruption = interrupted
+                if not interrupted.started:
+                    discard = getattr(config.model, 'discard', None)
+                    if discard: discard()
+                result = interrupted.result or dict(call_id=call['id'], tool=call['function']['name'],
+                    status='cancelled', error=dict(code='interrupted', message='Interrupted before dispatch'))
             except TransportError:
                 raise
             except Exception as error:
                 result = {'call_id': call['id'], 'tool': call['function']['name'], 'status': 'failed',
                           'error': {'code': getattr(error, 'code', 'invalid_arguments' if isinstance(error, json.JSONDecodeError) else 'execution_error'),
                                     'message': str(error)}}
-            await checkpoint()
+            # A managed switch is committed without yielding after its final
+            # event/quiet-window check; a new event cannot slip into this gap.
+            if not (manager and entry): await checkpoint()
             session.memory.record(result, args if 'args' in locals() else None)
             batch.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
             options.log('harness_tool_result', {'mode': mode.value, 'turn': turn, 'result': copy.deepcopy(result)})
         session.pending = []
         session.history = [*session.history, batch][-options.history_turns:]
+        accept = getattr(config.model, 'accept', None)
+        if accept: accept()
+        if interruption:
+            await enter_interrupt(options, runtime, mode, interruption, turn)
+            machine.mode, switches = runtime.mode, runtime.switches
+            continue
         if entry:
-            if entry.target in sessions:
+            if entry.target in sessions and entry.target != Mode.INTERRUPT:
                 sessions[entry.target].memory.invalidate('mode_reentry')
                 sessions[entry.target].pending.extend(target_messages)
+                sessions[entry.target].entry_payload = entry.payload
             else:
-                sessions[entry.target] = Session(target_messages)
+                sessions[entry.target] = Session(target_messages, entry_payload=entry.payload)
             machine.switch(entry.target)
             switches += 1
             runtime.mode, runtime.switches = machine.mode, switches
             options.log('harness_transition', {'turn': turn, **entry.envelope()})
+            if manager and mode == Mode.INTERRUPT: manager.finish(entry.target)
     return {'reason': 'turn_budget', 'mode': machine.mode.value, 'turns': options.max_turns,
             'switches': switches, 'text': None,
             **({'global_progress': global_progress} if options.progress else {})}

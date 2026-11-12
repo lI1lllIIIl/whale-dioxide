@@ -135,7 +135,9 @@ C 有收益后再考虑：仅整段评分、不做逐决策归因；打乱评分
 - 阻塞点 1：已兼容 HTTP 实际观察，按算法区分异构 PPO 批次与配对 GRPO，保留角色、接口、行为版本与原 Interrupt 重置证据检查。见 `training/rollout.py`、`tests/test_rollout_validation.py`。
 - 阻塞点 2：已拆分逻辑任务、真实决策片段与世界生命周期；同一世界/会话可在片段更新后继续。Task 正常交回与采集截断使用不同终止/bootstrap 语义，累计任务预算不因片段更新重置；状态序列化保存 Task、历史/事实缓存、下一请求和角色版本。见 `training/fragments.py`、`training/survival.py`、`tests/test_survival_fragments.py` 及 `docs/harness/survival-fragments.md`。
 - 恢复能力的范围：当前可恢复匹配的暂停世界和同一 HTTP 事件流中的序列化状态，checkpoint 校验 continuation 的哈希与策略身份；尚无自动跨进程重建 HTTP 事件流的通用 `--resume`，也未把独立世界快照复制进每个 checkpoint。不要据此宣称通用实服恢复已验收。
-- 下一项仍是自动战斗抢占和对应的实际延迟、取消/接管验证。上述代码和离线替身测试不代表真实 Minecraft 正确执行、9B 生存能力或学习改善。
+- 阻塞点 3 的中断管理器：用户授权实现后已接入可注册事件触发、优先级/去重、独立事件游标、生成和工具链取消、私有上下文交接与 Task 恢复，以及 PPO 候选撤销/冻结后评分。第一版原生触发器为可归因实体伤害和确认的怪物受击；复用原有游戏 `/stop`，未修改游戏 API 或 Minecraft 服务端，也不另设死亡或重生规则。近距离主动威胁预警尚未实现，不另增为必做需求；实际 GPU/游戏接管延迟仍未验收，不能称阻塞点 3 全部完成。见 `harness/interrupts.py`、`tests/test_interrupt_manager.py`。
+- 取消生成修复：自有 HTTP 推理服务支持生成句柄、取消确认和串行模型执行；HF 与 HTTP 的取消收尾可抵抗再次取消和外层超时。连续中断导致上下文堆积、无效输出与事件同时到达时的候选撤销仍待处理；真实 GPU/游戏验收未完成。
+- 上述代码和离线替身测试不代表真实 Minecraft 正确执行、9B 生存能力或学习改善。GPU/游戏实验仍需明确预算，独立 Interrupt 训练继续暂停。
 
 ## 研究依据与适用范围
 

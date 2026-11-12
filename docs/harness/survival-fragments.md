@@ -16,7 +16,7 @@ Task 跨片段继续时，当前片段标记 `truncated=true`、`terminal_for_le
 
 Thinking 只在真实的下一次 Thinking 请求处闭合区间和 bootstrap。世界截止恰好落在 Task/Interrupt 中间、没有合法高层下一状态时，保存 `partial-fragment.json` 并标记不可用于更新，不伪造一次返回 Thinking。环境确认整体目标完成才作为全局真正终止。
 
-普通战斗交接保留 Task ID；Interrupt 期间的实际环境回报与活跃时长计入跨越它的原决策区间。此处只处理显式交接的数据语义，自动战斗监测和抢占属于后续工作。
+普通战斗交接保留 Task ID；Interrupt 期间的实际环境回报与活跃时长计入跨越它的原决策区间。显式启用事件管理器后，自动交接采用相同语义，参见 `docs/harness/design.md`。
 
 每段只含同一行为版本的数据；更新后的新片段不带入旧片段的样本。固定角色的版本也随数据记录。控制器预算交回通过独立控制路径执行，不生成假的 assistant 采样，不进入 actor loss。
 
@@ -37,3 +37,11 @@ Thinking 只在真实的下一次 Thinking 请求处闭合区间和 bootstrap。
 现有 `role=survival-thinking` 继续加载独立可训练 Thinking 和冻结 Task。`role=survival-task` 将 `policy` 解释为可训练 Task，要求显式的 `thinking_policy`、`interrupt_policy`；可选的 `thinking_adapter`、`interrupt_adapter` 仍走严格身份校验。后者从新 Task LoRA/critic 开始，不静默载入旧 actor checkpoint。该入口提供单角色阶段，不自动执行角色交替或外部 API credit。
 
 离线回归使用明确的游戏/策略替身，验证跨段持续、正常终止、累计预算、显式战斗恢复、真实决策计数、高低层 bootstrap、更新后的版本隔离、序列化恢复、恢复拒绝条件和奖励回收计时。它们不证明 Minecraft 执行正确、9B 容量足够或已经产生学习改善。
+
+## 可选事件管理
+
+生存配置可增加 `interrupts`，字段与 `configs/harness/interrupt-events.json` 一致。启用时两个训练角色都要求显式 `interrupt_policy`，可选 `interrupt_adapter`，使用独立冻结的战斗策略；不再把冻结 Task 隐式当成战斗策略。接口升级为 `survival-role-fragments-interrupt-v4`，记录触发/时限配置和策略身份，不能将旧接口 checkpoint 静默标成兼容。
+
+HF 采样在受管理的线程中运行，取消信号在生成迭代边界检查，并等待实际工作线程退出。正在运行的 GPU 运算及 prefill 仍可能延迟取消；超出清理预算会拒绝继续运行，并等待旧生成收尾，外层超时或再次取消也不能跳过等待。未完成生成不进入 actor 数据；完成但未派发的正常候选会撤销，当前无效输出与事件同时到达时的异常分支仍待修复。已经执行的决策保留实际结果和回报。取消尝试仍消耗运行时间及采样种子，不虚增 Task 有效决策数。
+
+世界冻结、监测停驻后才对接受的样本补齐 likelihood/value，并在行为版本未改变时完成评分；冻结角色的样本不进入当前 actor loss。被撤销的候选会恢复前一真实决策尚未闭合的回报区间，避免丢掉随后战斗的环境回报。管理器状态并入 harness continuation；失败状态只供诊断，不能直接续采。

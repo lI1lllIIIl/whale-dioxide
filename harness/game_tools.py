@@ -197,10 +197,15 @@ async def smelt(game, args):
         {'op': 'put', 'item': args['fuel'], 'count': 1, 'to': 'fuel'},
     ])
     deadline = time.monotonic() + 10 * count + 15
-    while time.monotonic() < deadline:
-        window = await post('/window/view', target=target)
-        if sum(stack['count'] for stack in window['sections']['output'] if stack['name'] == output) >= count:
-            await post('/window/act', target=target, ops=[{'op': 'take', 'from': 'output', 'item': output, 'count': count}])
-            return {'item': output, 'produced': count, 'furnace_position': args['furnace_position']}
-        await asyncio.sleep(2)
+    try:
+        while time.monotonic() < deadline:
+            window = await post('/window/view', target=target)
+            if sum(stack['count'] for stack in window['sections']['output'] if stack['name'] == output) >= count:
+                await post('/window/act', target=target, ops=[{'op': 'take', 'from': 'output', 'item': output, 'count': count}])
+                return {'item': output, 'produced': count, 'furnace_position': args['furnace_position']}
+            await game.wait_action(2)
+    except HarnessError as error:
+        error.details = {**getattr(error, 'details', {}), 'furnace_position': args['furnace_position'],
+                         'confirmed_input_placed': {args['item']: count}, 'confirmed_fuel_placed': {args['fuel']: 1}}
+        raise
     raise HarnessError('timeout', 'Furnace did not produce the requested output before the deadline')

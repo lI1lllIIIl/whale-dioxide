@@ -97,6 +97,7 @@ class FragmentCollector:
         self.reward, self.observation, self.progress = 0., None, None
         self.fragment, self.index, self.sample_index = None, 0, 0
         self.world_done, self.stop_reason = False, None
+        self.candidate = None
         self.base_log, self.base_progress = options.log, options.progress
         options.log, options.progress = self.log, self.read_progress
         owner = self
@@ -105,9 +106,27 @@ class FragmentCollector:
             def __init__(self, mode): self.mode = mode
             async def complete(self, messages, tools):
                 return await owner.complete(self.mode, messages, tools)
+            def accept(self): owner.candidate = None
+            def discard(self): owner.discard_candidate()
 
         for name, config in options.modes.items():
             config.model = Model(name)
+        if options.interrupts and any(not callable(getattr(policy, 'sample_async', None)) for policy in policies.values()):
+            raise ValueError('Interrupt-enabled collection requires cancellable async policies')
+
+    def discard_candidate(self):
+        if self.candidate is None: return
+        previous, reward_before, transition, sample, task = self.candidate
+        if self.fragment['steps'] and self.fragment['steps'][-1]['sample'] is sample:
+            self.fragment['steps'].pop()
+            if previous is not None:
+                previous.pop('transition', None)
+                if transition is not None: previous['transition'] = transition
+                if reward_before is not None: previous['_reward_before'] = reward_before
+        if task is not None: task['decisions'] -= 1
+        self.base_log('generation_discarded', dict(policy_version=sample['policy_version'],
+            sampling_seed=sample.get('sampling_seed'), reason='event_before_dispatch', eligible_for_update=False))
+        self.candidate = None
 
     def log(self, kind, data):
         if kind == 'harness_transition': self.tasks.transition(data)
@@ -119,18 +138,19 @@ class FragmentCollector:
         self.reward += self.progress['reward']
         return self.progress
 
-    def _finish_previous(self, *, terminal=False, reason='next_decision'):
+    def _finish_previous(self, *, terminal=False, reason='next_decision', game_seconds=None):
         if not self.fragment['steps'] or 'transition' in self.fragment['steps'][-1]: return
         previous = self.fragment['steps'][-1]
         reward = self.reward - previous.pop('_reward_before')
         previous['transition'] = dict(reward=reward, observation=copy.deepcopy(self.observation),
             components=dict(global_progress_delta=reward), terminated=terminal, truncated=False,
             reason=reason, success=reason == 'kill_dragon',
-            game_seconds=self.clock.now()-previous['game_seconds_before'])
+            game_seconds=(self.clock.now() if game_seconds is None else game_seconds)-previous['game_seconds_before'])
 
     async def _boundary(self, messages, tools, *, terminal, reason):
         # Freeze before the final reward poll and bootstrap. Re-render the fresh
         # observation in the exact request retained for continuation.
+        if self.options.interrupts: await self.options.interrupts.suspend()
         if self.pause: await self.pause()
         self.clock.pause()
         observer = self.options.modes[Mode(self.runtime.pending_request['mode'])].observe
@@ -156,6 +176,11 @@ class FragmentCollector:
                                             bootstrap_ready=True)
         self.runtime.global_progress = copy.deepcopy({k: v for k, v in self.progress.items() if k not in ('reward', 'events')})
         self._finish_previous(terminal=terminal, reason=reason)
+        # Score complete accepted samples while the world is frozen, before
+        # changing the behavior policy version. Interrupt/frozen peers stay out.
+        for step in self.fragment['steps']:
+            if step['sample'].get('scoring_pending'):
+                self.policies[self.mode].score_sample(step['sample'])
         if self.fragment['steps']:
             self.fragment['steps'][-1]['transition']['truncated'] = not terminal
         bootstrap = 0.
@@ -213,7 +238,6 @@ class FragmentCollector:
             if mode == self.mode:
                 if stop or len(self.fragment['steps']) >= self.limit:
                     await self._boundary(messages, tools, terminal=False, reason=stop or 'collection_cutoff')
-                self._finish_previous()
             elif stop:
                 # An in-flight high-level option has no next Thinking request.
                 # Preserve it, rather than fabricating a terminal or bootstrap.
@@ -226,13 +250,22 @@ class FragmentCollector:
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
         ids = policy.encode(messages, model_tools(tools))
         before = self.clock.now()
-        sample = policy.sample(ids, model_tools(tools), self.seed+self.sample_index,
-                               reference=False, max_time=self.generation_budget())
+        sample_seed = self.seed+self.sample_index
         self.sample_index += 1
+        if self.options.interrupts:
+            sample = await policy.sample_async(ids, model_tools(tools), sample_seed,
+                reference=False, max_time=self.generation_budget(), defer_scoring=True)
+        else:
+            sample = policy.sample(ids, model_tools(tools), sample_seed,
+                reference=False, max_time=self.generation_budget())
         if mode == Mode.TASK and task:
             task['decisions'] += 1
             task['progress'] = {k: copy.deepcopy(self.observation[k]) for k in ('inventory', 'position', 'health') if k in self.observation}
         if mode == self.mode:
+            previous = self.fragment['steps'][-1] if self.fragment['steps'] else None
+            reward_before = previous.get('_reward_before') if previous is not None else None
+            transition = copy.deepcopy(previous.get('transition')) if previous is not None else None
+            self._finish_previous(game_seconds=before)
             if not self.fragment['steps']:
                 self.fragment['initial_observation'] = copy.deepcopy(self.observation)
                 if mode == Mode.TASK:
@@ -242,6 +275,11 @@ class FragmentCollector:
             self.fragment['steps'].append(dict(messages=copy.deepcopy(messages), sample=sample,
                 _reward_before=self.reward, game_seconds_before=before,
                 logical_task_id=task['task_id'] if task else None))
+            self.candidate = (previous, reward_before, transition, sample, task if mode == Mode.TASK else None)
+        elif mode == Mode.TASK and task:
+            # Frozen Task decisions still consume the same logical-task budget;
+            # a reply revoked before dispatch must undo that count as well.
+            self.candidate = (None, None, None, sample, task)
         self.base_log('generation', dict(mode=mode.value, sample=sample, task_id=task['task_id'] if task else None))
         if sample['parse_error'] or not sample['message'].get('tool_calls'):
             raise HarnessError('invalid_model_output', 'Emit one complete function call. No action was executed; '+

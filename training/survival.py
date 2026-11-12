@@ -20,10 +20,14 @@ from training.checkpoint import digest, save_checkpoint
 from training.config import ROOT, local_path, read_policy, read_algorithm
 from training.policy import HFPolicy
 from training.fragments import FragmentCollector, WorldBoundary
+from harness.interrupts import configured_manager, settings as interrupt_settings
 
 
 def load_config(path):
     c = json.loads(Path(path).read_text())
+    if 'interrupts' in c:
+        if c['interrupts'] is None: raise ValueError('interrupts must be an object')
+        c['interrupts'] = interrupt_settings(c['interrupts'])
     if c['role'] not in ('survival-thinking', 'survival-task') or c['algorithm']['name'] != 'ppo' or c['split'] != 'train':
         raise ValueError('Only survival Task/Thinking PPO train is supported')
     if c['group_size'] != 1 or c['algorithm']['normalize_advantages']:
@@ -57,6 +61,9 @@ def load_config(path):
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
         if c.get('task_adapter'):
             raise ValueError('Task training starts a fresh actor/critic; an existing Task adapter requires a full resume')
+    if c.get('interrupts', {}).get('enabled'):
+        if not c.get('interrupt_policy'): raise ValueError('Event interrupts require an explicit frozen interrupt_policy')
+        c['interrupt_policy'] = read_policy(c['interrupt_policy'])
     read_algorithm(c['algorithm'], 1)
     e=json.loads(local_path(c['environment']).read_text())
     if e['server']['host'] != '127.0.0.1' or e['server']['port'] != 25575 or e['server']['username'] != 'AIMCThinking':
@@ -113,6 +120,9 @@ def interface(c):
               'update_scheduling':'owned world tick freeze, save, update, continue; pause time reported separately',
               'fragment_decisions':c['fragment_decisions'],'task_max_decisions':c['task_max_decisions'],
               'task_max_seconds':c['task_max_seconds']}
+    if c.get('interrupts', {}).get('enabled'):
+        contract.update(version='survival-role-fragments-interrupt-v4', interrupts=c['interrupts'],
+                        interrupt_semantics='attributed-events; drained tool chains; private suspended context; deferred scoring')
     contract['sha256']=hashlib.sha256(json.dumps(contract,sort_keys=True).encode()).hexdigest()
     return contract
 
@@ -199,6 +209,14 @@ class SurvivalWorld:
         options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
             history_turns=2, max_context_chars=24000,
             run_timeout_seconds=max(1,self.deadline-time.monotonic()-30), log=self.log, progress=progress)
+        def task_context():
+            task = self.collector.tasks.current if self.collector else None
+            if task is None: return None
+            value = dict(task)
+            value['budget_expired'] = (task['decisions'] >= task['max_decisions'] or
+                self.collector.clock.now()-task['started_game_seconds'] >= task['max_seconds'])
+            return value
+        options.interrupts = configured_manager(self.game, self.c.get('interrupts'), context=task_context, log=self.log)
         mode = Mode.THINKING if self.c['role'] == 'survival-thinking' else Mode.TASK
         def stop():
             if time.monotonic() >= self.deadline-120: return 'run_budget'
@@ -333,7 +351,9 @@ def main():
             if thinking_train:
                 thinking=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True,enable_thinking=True)
                 task=HFPolicy(c['task_policy'],c['seed'],trainable=False,adapter_dir=local_path(c['task_adapter']))
-                interrupt=task
+                interrupt=(HFPolicy(c['interrupt_policy'],c['seed'],trainable=False,
+                    adapter_dir=local_path(c['interrupt_adapter']) if c.get('interrupt_adapter') else None)
+                    if c.get('interrupts', {}).get('enabled') else task)
             else:
                 task=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True)
                 thinking=HFPolicy(c['thinking_policy'],c['seed'],trainable=False,enable_thinking=True,

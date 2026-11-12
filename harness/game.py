@@ -1,5 +1,6 @@
 """Async client for local and remote standard Agent API sessions."""
 import asyncio
+import contextvars
 from pathlib import Path
 import os
 import re
@@ -10,6 +11,7 @@ from .game_tools import TOOLS, execute, inventory_counts, point, stamped
 from .runner import HarnessError, TransportError
 
 ROOT = Path(__file__).resolve().parents[1]
+ACTION_SCOPE = contextvars.ContextVar('game_action_scope', default=None)
 
 
 class GameClient:
@@ -20,6 +22,7 @@ class GameClient:
         self.closed = False
         self.connected = False
         self.tracker = GameProgress()
+        self.active_scope = None
 
     @classmethod
     async def start(cls, config_path, events_path, timeout=310, *, local_only=False):
@@ -62,6 +65,11 @@ class GameClient:
             raise TransportError('game_transport', 'Could not start the game HTTP service; inspect game-events.jsonl') from error
 
     async def _request(self, method, path, body=None):
+        scope = ACTION_SCOPE.get()
+        if scope is not None and scope['cancelled'].is_set():
+            error = HarnessError('interrupted', 'Tool chain stopped by interrupt manager')
+            error.details = dict(interrupted_by='interrupt_manager')
+            raise error
         response = await asyncio.wait_for(self.client.request(method, self.base_url + path,
             json=body, timeout=self.timeout), self.timeout)
         payload = response.json()
@@ -134,16 +142,51 @@ class GameClient:
     async def _step(self, call_id, tool, args):
         start = time.monotonic()
         result = dict(call_id=call_id, tool=tool, started_at=stamped())
+        scope = dict(cancelled=asyncio.Event(), done=asyncio.Event())
+        self.active_scope = scope
+        token = ACTION_SCOPE.set(scope)
         try:
-            value = await execute(self, tool, args)
-        except TransportError:
-            raise
-        except HarnessError as error:
-            result.update(status='failed', error={'code': error.code, 'message': str(error),
-                                                 'details': getattr(error, 'details', {})})
-        else:
-            result.update(status='succeeded', data={'result': value})
+            try:
+                value = await execute(self, tool, args)
+            except TransportError:
+                raise
+            except HarnessError as error:
+                result.update(status='cancelled' if scope['cancelled'].is_set() else 'failed',
+                    error={'code': error.code, 'message': str(error), 'details': getattr(error, 'details', {})})
+            else:
+                result.update(status='cancelled' if scope['cancelled'].is_set() else 'succeeded', data={'result': value})
+        finally:
+            ACTION_SCOPE.reset(token)
+            self.active_scope = None
+            scope['done'].set()
         return {**result, 'elapsed_ms': round((time.monotonic() - start) * 1000)}
+
+    async def interrupt_events(self, cursor):
+        """Independent reader; never advances the reward tracker's cursor."""
+        if self.closed: raise TransportError('game_transport', 'Game HTTP service is closed')
+        since = self.tracker.cursor if cursor is None else cursor
+        batch = await self._post('/events', since=since, limit=500)
+        if batch['events'] and batch['events'][0]['seq'] != since+1:
+            raise TransportError('interrupt_event_gap', 'Event history was lost')
+        return batch
+
+    async def stop_action(self):
+        """Stop the current tool chain and wait for its outstanding call to exit."""
+        scope = self.active_scope
+        if scope is not None: scope['cancelled'].set()
+        await self._post('/stop')
+        if scope is not None: await scope['done'].wait()
+
+    async def wait_action(self, seconds):
+        scope = ACTION_SCOPE.get()
+        if scope is None:
+            await asyncio.sleep(seconds)
+        else:
+            try: await asyncio.wait_for(scope['cancelled'].wait(), seconds)
+            except asyncio.TimeoutError: return
+            error = HarnessError('interrupted', 'Tool wait stopped by interrupt manager')
+            error.details = dict(interrupted_by='interrupt_manager')
+            raise error
 
     async def rpc(self, method, **arguments):
         async with self.lock:

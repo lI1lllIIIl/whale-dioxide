@@ -5,6 +5,7 @@ import subprocess
 from .game import ROOT
 from .game_tools import TOOLS
 from .runner import Mode
+from .interrupts import settings
 
 
 def exact(value, keys, name):
@@ -25,7 +26,11 @@ def text(value, name):
 def read_config(path):
     path = Path(path).resolve()
     config = json.loads(path.read_text())
-    exact(config, 'schema_version environment initial_mode max_turns history_turns max_context_chars modes', 'harness')
+    exact(config, 'schema_version environment initial_mode max_turns history_turns max_context_chars modes'
+          + (' interrupts' if 'interrupts' in config else ''), 'harness')
+    if 'interrupts' in config:
+        if config['interrupts'] is None: raise ValueError('interrupts must be an object')
+        config['interrupts'] = settings(config['interrupts'])
     if type(config['schema_version']) is not int or config['schema_version'] != 1:
         raise ValueError('Expected harness schema v1')
     Mode(config['initial_mode'])
@@ -58,4 +63,6 @@ def read_config(path):
         prompts[mode] = (path.parent/entry['prompt_file']).read_text().strip()
         if not prompts[mode]:
             raise ValueError('Empty mode prompt')
+    if config.get('interrupts', {}).get('enabled') and not config['modes']['interrupt']['observe']:
+        raise ValueError('Event interrupts require automatic interrupt observations')
     return config, environment_path, environment, prompts, tools

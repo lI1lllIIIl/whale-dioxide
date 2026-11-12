@@ -14,6 +14,10 @@ class ContextBudgetError(RuntimeError):
     pass
 
 
+class GenerationCancelled(Exception):
+    """An incomplete generation is diagnostic data, never an RL decision."""
+
+
 class HFPolicy:
     def __init__(self, config, seed, trainable, adapter_dir=None, with_value_head=False, enable_thinking=False):
         import torch
@@ -158,7 +162,31 @@ class HFPolicy:
             raise ContextBudgetError('Prompt plus reserved completion exceeds token budget')
         return tokens
 
-    def sample(self, prompt_ids, tools, seed, reference=False, max_time=110, *, defer_scoring=False):
+    async def sample_async(self, *args, **kwargs):
+        import asyncio
+        import threading
+        cancel = threading.Event()
+        def generate():
+            try: return self.sample(*args, **kwargs, cancel=cancel), None
+            except Exception as error: return None, error
+        worker = asyncio.create_task(asyncio.to_thread(generate))
+        try:
+            value, error = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancel.set()
+            # Cancelling an asyncio waiter does not stop its GPU worker. Join
+            # before a peer role or optimizer can use the generation channel.
+            while not worker.done():
+                try: await asyncio.shield(worker)
+                except asyncio.CancelledError: pass
+            _, error = worker.result()
+            if error is not None and not isinstance(error, GenerationCancelled): raise error
+            raise
+        if error is not None: raise error
+        return value
+
+    def sample(self, prompt_ids, tools, seed, reference=False, max_time=110, *, defer_scoring=False, cancel=None):
+        if cancel is not None and cancel.is_set(): raise GenerationCancelled()
         import torch
         from transformers import GenerationConfig, set_seed
         self.model.eval(); set_seed(seed)
@@ -170,8 +198,19 @@ class HFPolicy:
             repetition_penalty=1.0, eos_token_id=self.stop_ids, pad_token_id=self.tokenizer.eos_token_id,
             max_new_tokens=self.config['max_new_tokens'], use_cache=True, max_time=max_time)
         started = time.monotonic()
-        with torch.no_grad():
-            result = self.model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs), generation_config=generation)
+        extra = {}
+        if cancel is not None:
+            from transformers import StoppingCriteria, StoppingCriteriaList
+            class Cancelled(StoppingCriteria):
+                def __call__(self, input_ids, scores, **kwargs): return cancel.is_set()
+            extra['stopping_criteria'] = StoppingCriteriaList([Cancelled()])
+        try:
+            with torch.no_grad():
+                result = self.model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs), generation_config=generation, **extra)
+            if cancel is not None and cancel.is_set(): raise GenerationCancelled()
+        finally:
+            if cancel is not None and cancel.is_set() and inputs.is_cuda:
+                torch.cuda.synchronize(inputs.device)
         ids = result[0, len(prompt_ids):].tolist()
         generation_seconds = time.monotonic()-started
         raw = self.tokenizer.decode(ids, skip_special_tokens=False)

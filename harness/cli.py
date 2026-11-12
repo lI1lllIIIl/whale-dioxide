@@ -10,6 +10,7 @@ from .config import read_config
 from .game import GameClient, ROOT
 from .model import ChatModel
 from .runner import HarnessOptions, Mode, ModeOptions, run_harness
+from .interrupts import configured_manager
 
 
 def feedback(result, automatic_observation):
@@ -64,6 +65,7 @@ async def run(config_path, payload, output):
                     max_turns=config['max_turns'], history_turns=config['history_turns'],
                     max_context_chars=config['max_context_chars'],
                     run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress)
+                options.interrupts = configured_manager(game, config.get('interrupts'), log=log)
                 ending = await run_harness(options, payload)
                 final_progress = await game.progress(finalize=True)
                 if final_progress.get('reward') or final_progress.get('events'):
