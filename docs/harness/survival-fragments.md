@@ -59,11 +59,31 @@ python -B -m training.alternating validate \
 
 `rounds`、两个阶段各自的 `max_groups`/`max_worlds`/`max_run_seconds`、角色策略和 checkpoint、世界 seed、任务预算、optimizer 与算法设置都可在运行前指定。预设中的数值是可覆盖的示例配置，不构成实验启动授权或已调优参数。选择训练过的 Interrupt 时，同时指定匹配的 `roles.interrupt.policy` 和 `roles.interrupt.checkpoint`。
 
-显式 `train --output runs/<新的目录>` 才执行训练。调度顺序固定为每轮 Task → Thinking；每个阶段使用独立子进程，结束后释放该阶段模型，再启动下一阶段。下一阶段自动使用另一角色刚完成的 checkpoint；某角色再次训练时从它自身上次的 checkpoint 接续。阶段之间采集新的自然世界轨迹，同阶段内保留原有跨片段继续机制。各阶段按配置的 `max_worlds` 分配不重叠的世界 seed 区间；重复实验需指定新的 seed 区间，已有世界不会被替换。
+显式 `train --output runs/<新的目录>` 才执行训练。调度顺序固定为每轮 Task → Thinking → 冻结评估；每个阶段使用独立子进程，结束后释放该阶段模型，再启动下一阶段。下一阶段自动使用另一角色刚完成的 checkpoint；某角色再次训练时从它自身上次的 checkpoint 接续。阶段之间采集新的自然世界轨迹，同阶段内保留原有跨片段继续机制。各训练阶段按配置的 `max_worlds` 分配不重叠的世界 seed 区间；重复实验需指定新的训练 seed 区间，已有世界不会被替换。
 
 父目录保存源码快照、`resolved-config.json` 和总 manifest；每阶段保存最终配置、所用冻结 checkpoint、初始化来源、结果和新 checkpoint。子进程失败、没有完成配置数量的片段或没有完整 checkpoint 时停止调度，不自动重试或跳到下一角色。全局剩余时间限制下个阶段的可用时间；生成取消、保存和服务清理仍需正常收尾，不能保证不可打断计算立即退出。
 
-当前沿用三个角色分别加载模型的方式，双 9B 同时驻留的容量、真实训练及游戏接管仍未验收。本入口不包含自动冻结评估、外部 API credit 或通用跨进程世界恢复。
+当前沿用三个角色分别加载模型的方式，双 9B 同时驻留的容量、真实训练及游戏接管仍未验收。本入口不包含外部 API credit 或通用跨进程世界恢复。
+
+## 冻结组合评估
+
+`training.survival_eval` 与训练复用 `SurvivalWorld` 的环境、三模式提示/工具、中断管理器、Task 生命周期和预算上下文。三个策略均以 `trainable=False` 加载，不创建 optimizer、critic 或训练片段，也不计算 likelihood/value；生成与结果日志明确标记 `eligible_for_update=false`。评估使用本轮更新后的 Task/Thinking 和固定 Interrupt；它不修改后续阶段的 checkpoint 选择，也不增加根据分数自动停止训练的规则。
+
+共享配置中的 `evaluation` 提供采样 `seed`、`world_seeds` 列表、单局 `episode_seconds`/`max_turns` 和每轮评估的 `max_run_seconds`。列表长度就是评估局数。默认评估 seed 与训练 seed 分开，并在各轮保持相同；每次用新的 level 目录生成相同 seed 的自然世界，保留以前的世界。全局剩余时间仍限制评估阶段的可用时间。
+
+以下命令仅展开并校验冻结评估配置；显式 `evaluate --output runs/<新的目录>` 才启动评估。独立评估时，`roles.<role>.checkpoint` 选择待评估组合，`null` 使用底座。冻结评估只加载 actor，因此不要求训练初始化所用的 critic/optimizer 状态；模型配置、角色和 adapter 哈希检查仍然有效。
+
+```sh
+python -B -m training.survival_eval validate \
+  --config configs/rl/survival-alternating-9b.json \
+  --set evaluation.world_seeds='[2026112200,2026112201]' \
+  --set evaluation.episode_seconds=600 \
+  --set evaluation.max_turns=60
+```
+
+每局保存实际结束原因、角色生成次数、工具结果/失败、Task 交回和 Interrupt 进入/退出记录、最后观察，以及最终环境 reward、死亡与里程碑。Task 返回次数不代表环境验证的子目标成功；`success` 仅表示环境报告 `kill_dragon`。总 manifest 保存角色版本、checkpoint/接口身份、各局结果和汇总。评估预算未覆盖全部指定世界时记录 `incomplete`，保留本轮训练 checkpoint 并停止调度；真实基础设施异常记录失败，不自动重试。
+
+离线检查使用显式 CPU 策略/游戏替身验证冻结执行、Task 预算与生成期自动抢占，以及每轮组合的文件交接。它们不代表真实 9B/GPU/Minecraft 执行或学习效果验收。
 
 ## 可选事件管理
 

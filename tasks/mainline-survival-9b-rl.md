@@ -121,10 +121,10 @@ C 有收益后再考虑：仅整段评分、不做逐决策归因；打乱评分
 
 ## 代码与历史证据入口
 
-- `training/survival.py`、`training/thinking.py`、`training/thinking_interface.py`：冻结 Task 的 Thinking 训练基础；不能视为已完成交替训练。
+- `training/alternating.py`、`training/survival.py`、`training/fragments.py`、`training/survival_eval.py`：自动交替训练、持续世界中的角色片段与冻结组合评估；当前只有实现和离线证据，真实交替训练尚未验收。`training/thinking.py`、`training/thinking_interface.py` 是较早的冻结 Task / Thinking 训练入口。
 - `training/algorithms.py`、`training/objective.py`、`training/policy.py`、`training/checkpoint.py`：PPO/GAE、角色参数、训练身份与恢复。
 - `harness/runner.py`、`harness/context.py`、`harness/game_tools.py`、`harness/game_progress.py`：模式、上下文、工具与环境奖励。
-- `configs/harness/prompts/{task,thinking,interrupt}.txt`、`configs/policy/qwen35-9b-bf16.json`、`configs/rl/train-survival-thinking-ppo-qwen35.json`：现有协议与配置；不要默认所有角色已经切到 9B。
+- `configs/harness/prompts/{task,thinking,interrupt}.txt`、`configs/policy/qwen35-9b-bf16.json`、`configs/rl/survival-alternating-9b.json`：当前协议与自动交替训练/评估预设；Task/Thinking 默认 9B BF16，Interrupt 默认冻结 0.8B BF16。旧 `train-survival-thinking-ppo-qwen35.json` 仍保留原 4B 配置，不代表新的主线预设。
 - `docs/harness/design.md`、`docs/harness/trained-task.md`：现有设计与执行说明。
 - `tasks/interrupt-training-reliability.md`、`tasks/reports/interrupt-combat-20261112/README.md`：独立战斗任务的暂停边界和已完成证据。
 
@@ -138,6 +138,7 @@ C 有收益后再考虑：仅整段评分、不做逐决策归因；打乱评分
 - 阻塞点 3 的中断管理器：用户授权实现后已接入可注册事件触发、优先级/去重、独立事件游标、生成和工具链取消、私有上下文交接与 Task 恢复，以及 PPO 候选撤销/冻结后评分。第一版原生触发器为可归因实体伤害和确认的怪物受击；复用原有游戏 `/stop`，未修改游戏 API 或 Minecraft 服务端，也不另设死亡或重生规则。近距离主动威胁预警尚未实现，不另增为必做需求；实际 GPU/游戏接管延迟仍未验收，不能称阻塞点 3 全部完成。见 `harness/interrupts.py`、`tests/test_interrupt_manager.py`。
 - 取消生成修复：自有 HTTP 推理服务支持生成句柄、取消确认和串行模型执行；HF 与 HTTP 的取消收尾可抵抗再次取消和外层超时。用户已决定跳过连续中断上下文堆积与候选撤销分支两项，不再作为前置阻塞；候选撤销不是用户另行规定的训练规则。真实 GPU/游戏验收未完成。
 - 自动交替训练与 9B 接线：用户授权实现自动阶段调度，实验取值允许运行前指定。新增 `training/alternating.py` 和 `configs/rl/survival-alternating-9b.json`：每轮按 Task → Thinking 启动独立阶段，自动传递最新冻结策略与本角色训练状态，使用新轨迹；支持 JSON 点路径覆盖并保存最终展开配置。Task/Thinking 默认固定 9B BF16，冻结 Interrupt 默认 0.8B BF16 底座，各角色 checkpoint、轮数和预算均可覆盖。未启动模型、游戏或训练，真实验收仍未完成。
+- 冻结评估：用户随后授权补齐 `training/survival_eval.py` 并接入调度，每轮顺序为 Task → Thinking → 冻结评估。复用当前环境、提示、工具、中断和 Task 预算，三个角色均冻结，不创建 optimizer 或训练片段。评估世界/采样 seed、局数与预算可运行前配置，各轮使用同一评估 seed 列表并创建新世界目录；保存角色 checkpoint/版本、实际轨迹、环境进度与交接指标。只做离线验证，未执行真实评估；不增加分数门槛或恢复已跳过的两项问题。
 - 上述代码和离线替身测试不代表真实 Minecraft 正确执行、9B 生存能力或学习改善。GPU/游戏实验仍需明确预算，独立 Interrupt 训练继续暂停。
 
 ## 研究依据与适用范围

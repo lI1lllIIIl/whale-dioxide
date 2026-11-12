@@ -73,6 +73,23 @@ class TaskLifecycle:
             (task['decisions'] >= task['max_decisions'] or
              self.clock.now() - task['started_game_seconds'] >= task['max_seconds']))
 
+    def context(self, messages):
+        messages = copy.deepcopy(messages)
+        task = self.current
+        if not task: return messages
+        for message in reversed(messages):
+            if message['role'] != 'user': continue
+            try: value = json.loads(message['content'])
+            except (TypeError, ValueError): continue
+            if isinstance(value, dict) and value.get('kind') == 'observation':
+                value['logical_task'] = {k: copy.deepcopy(task[k]) for k in ('task_id', 'contract', 'status', 'progress')}
+                value['logical_task'].update(decisions=task['decisions'],
+                    decisions_remaining=max(0, task['max_decisions']-task['decisions']),
+                    seconds_remaining=max(0., task['max_seconds']-(self.clock.now()-task['started_game_seconds'])))
+                message['content'] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+                break
+        return messages
+
     def record(self, result):
         if self.current and self.current['status'] in ('active', 'suspended'):
             self.current['last_results'] = [*self.current['last_results'], copy.deepcopy(result)][-8:]
@@ -203,21 +220,7 @@ class FragmentCollector:
         raise FragmentBoundary()
 
     def _task_context(self, messages):
-        messages = copy.deepcopy(messages)
-        task = self.tasks.current
-        if not task: return messages
-        for message in reversed(messages):
-            if message['role'] != 'user': continue
-            try: value = json.loads(message['content'])
-            except (TypeError, ValueError): continue
-            if isinstance(value, dict) and value.get('kind') == 'observation':
-                value['logical_task'] = {k: copy.deepcopy(task[k]) for k in ('task_id', 'contract', 'status', 'progress')}
-                value['logical_task'].update(decisions=task['decisions'],
-                    decisions_remaining=max(0, task['max_decisions']-task['decisions']),
-                    seconds_remaining=max(0., task['max_seconds']-(self.clock.now()-task['started_game_seconds'])))
-                message['content'] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-                break
-        return messages
+        return self.tasks.context(messages)
 
     async def complete(self, mode, messages, tools):
         self.observation = copy.deepcopy(self.runtime.pending_request['observation'])

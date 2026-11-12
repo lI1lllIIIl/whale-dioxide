@@ -12,9 +12,10 @@ import time
 from training.config import ROOT, local_path, read_policy
 from training.checkpoint import digest
 from training.survival import validate_config, interface, stage_checkpoint
+from training.survival_eval import evaluation_config, validate_evaluation
 
 
-def load_config(path, overrides=()):
+def load_config(path, overrides=(), *, for_evaluation=False):
     c = json.loads(Path(path).read_text())
     for override in overrides:
         key, separator, raw = override.partition('=')
@@ -36,6 +37,7 @@ def load_config(path, overrides=()):
             raise ValueError(key+' must be a positive integer')
     for key in ('seed', 'world_seed_start'):
         if type(c[key]) is not int: raise ValueError(key+' must be an integer')
+    validate_evaluation(c['evaluation'])
     for role in ('task', 'thinking', 'interrupt'):
         c['roles'][role]['policy'] = read_policy(c['roles'][role]['policy'])
     # Check both stage configurations without inventing future checkpoint paths.
@@ -52,7 +54,7 @@ def load_config(path, overrides=()):
             raise ValueError(role+' checkpoint adapter checksum differs')
         if role != 'interrupt' and record['config']['role'] != 'survival-'+role:
             raise ValueError(role+' checkpoint belongs to a different role')
-        if role != 'interrupt':
+        if role != 'interrupt' and not for_evaluation:
             stage = validate_config(stage_config(c,role,{r:None for r in c['roles']},0,c['world_seed_start']))
             stage_checkpoint(directory,stage,interface(stage))
     return c
@@ -82,6 +84,8 @@ def stage_plan(c):
                 max_groups=limits['max_groups'], max_run_seconds=limits['max_run_seconds'],
                 world_seed_start=world_seed, max_worlds=limits['max_worlds']))
             world_seed += limits['max_worlds']
+        result.append(dict(index=len(result),round=cycle+1,role='evaluation',
+            max_run_seconds=c['evaluation']['max_run_seconds'],world_seeds=c['evaluation']['world_seeds']))
     return result
 
 
@@ -122,23 +126,44 @@ def run(c, out, *, launch=launch_stage):
                 manifest['status'] = 'budget_exhausted'
                 break
             role, index = item['role'], item['index']
-            stage = stage_config(c,role,manifest['checkpoints'],index,item['world_seed_start'])
+            evaluating = role == 'evaluation'
+            stage = (evaluation_config(c,manifest['checkpoints']) if evaluating else
+                     stage_config(c,role,manifest['checkpoints'],index,item['world_seed_start']))
             stage['max_run_seconds'] = min(stage['max_run_seconds'], remaining)
-            stage = validate_config(stage)
+            if not evaluating: stage = validate_config(stage)
             name = f'stage-{index:04d}-{role}'
             config_path = out/(name+'.json')
-            config_path.write_text(json.dumps(stage,indent=2)+'\n')
+            saved_config = stage
+            if evaluating:
+                # The evaluation entry reads the shared configuration, with
+                # the completed round's exact checkpoint selection.
+                saved_config = copy.deepcopy(c)
+                for r, checkpoint in manifest['checkpoints'].items():
+                    saved_config['roles'][r]['checkpoint'] = checkpoint
+                saved_config['evaluation']['max_run_seconds'] = stage['max_run_seconds']
+            config_path.write_text(json.dumps(saved_config,indent=2)+'\n')
             directory = out/name
             entry = dict(item, status='running', max_run_seconds=stage['max_run_seconds'],
                          config=str(config_path.relative_to(ROOT)),
                          output=str(directory.relative_to(ROOT)),
-                         initial_checkpoint=stage['initial_checkpoint'],
+                         initial_checkpoint=stage.get('initial_checkpoint'),
                          frozen_checkpoints={r:p for r,p in manifest['checkpoints'].items() if r != role})
             manifest['stages'].append(entry); save()
-            launch([sys.executable,'-B','-m','training.survival','train','--config',str(config_path),
+            launch([sys.executable,'-B','-m',
+                    'training.survival_eval' if evaluating else 'training.survival',
+                    'evaluate' if evaluating else 'train','--config',str(config_path),
                     '--output',str(directory)],cwd=ROOT,check=True)
             result = json.loads((directory/'manifest.json').read_text())
+            if evaluating and result['status']=='incomplete':
+                entry.update(status='incomplete',summary=result['summary'])
+                manifest['status']='incomplete'
+                break
             if result['status'] != 'completed': raise RuntimeError(name+' did not complete')
+            if evaluating:
+                entry.update(status='completed',summary=result['summary'],
+                             policy_versions=result['policy_versions'])
+                save()
+                continue
             groups = result['groups']
             if not groups or len(groups) != stage['max_groups']:
                 entry.update(status='incomplete', completed_groups=len(groups))

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from training.alternating import load_config, run, stage_config, stage_plan
+from training.survival_eval import evaluation_config
 from training.checkpoint import digest, save_checkpoint
 from training.config import ROOT
 from training.survival import interface, initialize_stage, stage_checkpoint, validate_config
@@ -19,7 +20,7 @@ class AlternatingTests(unittest.TestCase):
     def test_preset_overrides_expand_both_9b_roles_and_stage_budgets_offline(self):
         c = load_config(PRESET,['rounds=3','stages.task.max_groups=12',
                                'stages.task.max_worlds=12','max_run_seconds=36000'])
-        self.assertEqual(len(stage_plan(c)),6)
+        self.assertEqual(len(stage_plan(c)),9)
         self.assertEqual(stage_plan(c)[0]['max_groups'],12)
         checkpoints = {r:None for r in c['roles']}
         for role in ('task','thinking'):
@@ -33,15 +34,25 @@ class AlternatingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Unknown configuration field'):
             load_config(PRESET,['stages.task.max_group=12'])
 
-    def schedule(self, *, incomplete=False):
+    def schedule(self, *, incomplete=False, incomplete_evaluation=False):
         c = load_config(PRESET)
         requests = []
         # Only the child training process is replaced. The scheduler, JSON
         # configs, checkpoint hashes, stage handoff, and manifest are real.
         def child(command, **kwargs):
             stage = json.loads(Path(command[command.index('--config')+1]).read_text())
+            evaluating = 'training.survival_eval' in command
+            if evaluating:
+                stage = evaluation_config(stage,{r:e['checkpoint'] for r,e in stage['roles'].items()})
             requests.append(stage)
             directory = Path(command[command.index('--output')+1]); directory.mkdir()
+            if evaluating:
+                versions = {r:json.loads((ROOT/p/'checkpoint.json').read_text())['policy_version']
+                            if p else 0 for r,p in stage['checkpoints'].items()}
+                (directory/'manifest.json').write_text(json.dumps(dict(
+                    status='incomplete' if incomplete_evaluation else 'completed',
+                    summary=dict(worlds=len(stage['world_seeds'])),policy_versions=versions)))
+                return
             version = 1 if not stage['initial_checkpoint'] else 2
             count = 0 if incomplete else stage['max_groups']
             if count:
@@ -68,27 +79,40 @@ class AlternatingTests(unittest.TestCase):
         stages,result,contracts = self.schedule()
         self.assertEqual(result['status'],'completed')
         self.assertEqual([s['role'] for s in stages],
-                         ['survival-task','survival-thinking','survival-task','survival-thinking'])
+                         ['survival-task','survival-thinking','survival-evaluation',
+                          'survival-task','survival-thinking','survival-evaluation'])
         first_task = result['stages'][0]['checkpoint']
         first_thinking = result['stages'][1]['checkpoint']
-        second_task = result['stages'][2]['checkpoint']
+        second_task = result['stages'][3]['checkpoint']
         self.assertEqual(stages[1]['task_adapter'],first_task+'/adapter')
-        self.assertEqual(stages[2]['initial_checkpoint'],first_task)
-        self.assertEqual(stages[2]['thinking_adapter'],first_thinking+'/adapter')
-        self.assertEqual(stages[3]['initial_checkpoint'],first_thinking)
-        self.assertEqual(stages[3]['task_adapter'],second_task+'/adapter')
-        self.assertEqual([s['world_seed_start'] for s in stages],
+        self.assertEqual(stages[3]['initial_checkpoint'],first_task)
+        self.assertEqual(stages[3]['thinking_adapter'],first_thinking+'/adapter')
+        self.assertEqual(stages[4]['initial_checkpoint'],first_thinking)
+        self.assertEqual(stages[4]['task_adapter'],second_task+'/adapter')
+        self.assertEqual([s['world_seed_start'] for s in stages if s['split']=='train'],
                          [2026111200,2026111202,2026111204,2026111206])
         self.assertTrue(all(s['interrupt_adapter'] is None for s in stages))
         self.assertTrue(all(s['interrupt_policy']==stages[0]['interrupt_policy'] for s in stages))
-        self.assertEqual(contracts[0]['role_sha256'],contracts[2]['role_sha256'])
-        self.assertNotEqual(contracts[0]['sha256'],contracts[2]['sha256'])
+        self.assertEqual(contracts[0]['role_sha256'],contracts[3]['role_sha256'])
+        self.assertNotEqual(contracts[0]['sha256'],contracts[3]['sha256'])
+        self.assertEqual(stages[2]['checkpoints']['task'],first_task)
+        self.assertEqual(stages[2]['checkpoints']['thinking'],first_thinking)
+        self.assertEqual(stages[2]['world_seeds'],stages[5]['world_seeds'])
+        self.assertEqual(result['stages'][2]['policy_versions'],dict(task=1,thinking=1,interrupt=0))
+        self.assertEqual(result['stages'][5]['policy_versions'],dict(task=2,thinking=2,interrupt=0))
 
     def test_world_budget_without_a_complete_stage_stops_before_next_role(self):
         stages,result,_ = self.schedule(incomplete=True)
         self.assertEqual(len(stages),1)
         self.assertEqual(result['status'],'incomplete')
         self.assertIsNone(result['checkpoints']['task'])
+
+    def test_evaluation_budget_stops_the_schedule_and_retains_trained_checkpoints(self):
+        stages,result,_ = self.schedule(incomplete_evaluation=True)
+        self.assertEqual([s['split'] for s in stages],['train','train','eval'])
+        self.assertEqual(result['status'],'incomplete')
+        self.assertIsNotNone(result['checkpoints']['task'])
+        self.assertIsNotNone(result['checkpoints']['thinking'])
 
 
 @unittest.skipUnless(importlib.util.find_spec('torch'),'PyTorch required for real CPU training-state restore')

@@ -84,7 +84,7 @@ def controller(command):
         cwd=ROOT,env={**os.environ,'AIMC_INSTANCE':'10'},capture_output=True,text=True,check=True,timeout=150)
 
 
-def prepare_server(seed):
+def prepare_server(seed, *, level_name=None):
     server=ROOT/'servers/aimc-1.20.4-10'
     if not server.exists():
         source=ROOT/'servers/aimc-1.20.4-9'
@@ -95,7 +95,7 @@ def prepare_server(seed):
         (server/'server.properties').write_text(props.replace('server-port=25574','server-port=25575'))
     controller('stop')
     # A fresh level name preserves every previous world without overwriting it.
-    level=f'thinking-seed-{seed}'
+    level=level_name or f'thinking-seed-{seed}'
     if (server/level).exists():
         raise ValueError('Training seed world already exists; refusing to reuse or replace it')
     props=(server/'server.properties').read_text().splitlines()
@@ -179,6 +179,13 @@ class SurvivalWorld:
         self.frozen = False; self.pause_started = None; self.pause_seconds = 0.
         self.level = None
         self.server_owned = False
+        self.final_progress = None
+
+    def world_seed(self):
+        return self.c['world_seed_start']+self.index
+
+    def prepare_world(self, seed):
+        return prepare_server(seed)
 
     def log(self, kind, data):
         self.events.write(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), type=kind, data=data),
@@ -232,9 +239,9 @@ class SurvivalWorld:
     async def open(self):
         self.directory.mkdir(exist_ok=False)
         self.events = (self.directory/'events.jsonl').open('x')
-        seed = self.c['world_seed_start']+self.index
+        seed = self.world_seed()
         self.server_owned = True
-        self.level = prepare_server(seed)
+        self.level = self.prepare_world(seed)
         self.game = await GameClient.start(local_path(self.c['environment']), self.directory/'game-events.jsonl',
                                            timeout=110, local_only=True)
         initial = (await self.game.rpc('connect'))['observation']
@@ -260,22 +267,25 @@ class SurvivalWorld:
                 self.collector.clock.now()-task['started_game_seconds'] >= task['max_seconds'])
             return value
         options.interrupts = configured_manager(self.game, self.c.get('interrupts'), context=task_context, log=self.log)
+        self.collector = self.make_collector(options)
+        self.log('natural_world_started', dict(level=self.level, seed=seed, initial_observation=initial))
+
+    def make_collector(self, options):
         mode = Mode.THINKING if self.c['role'] == 'survival-thinking' else Mode.TASK
         def stop():
             if time.monotonic() >= self.deadline-120: return 'run_budget'
             if self.collector.clock.now() >= self.c['episode_seconds']: return 'world_time_budget'
             if self.collector.runtime.turns >= self.c['max_turns']: return 'world_turn_budget'
             return None
-        self.collector = FragmentCollector(options, self.policies, mode, self.c['goal'], self.contract['sha256'],
+        return FragmentCollector(options, self.policies, mode, self.c['goal'], self.contract['sha256'],
             decisions=self.c['fragment_decisions'], world_id=self.level, seed=self.c['seed']+self.index*100000,
             task_max_decisions=self.c['task_max_decisions'], task_max_seconds=self.c['task_max_seconds'],
             pause=self.pause, stop=stop,
             generation_budget=lambda:max(1,min(110,self.deadline-time.monotonic()-120)))
-        self.log('natural_world_started', dict(level=self.level, seed=seed, initial_observation=initial))
 
     def snapshot(self):
         value = self.collector.snapshot()
-        value.update(level_name=self.level, world_seed=self.c['world_seed_start']+self.index,
+        value.update(level_name=self.level, world_seed=self.world_seed(),
                      game_progress=self.game.tracker.snapshot(),
                      world_restore_requirement='same saved world and Agent API event stream; verify live observation before restore',
                      optimizer_pause_seconds=self.pause_seconds)
@@ -296,8 +306,8 @@ class SurvivalWorld:
     async def close(self):
         try:
             if self.game:
-                final = await self.game.progress(finalize=True)
-                self.log('natural_world_finished', dict(level=self.level, progress=final,
+                self.final_progress = await self.game.progress(finalize=True)
+                self.log('natural_world_finished', dict(level=self.level, progress=self.final_progress,
                     optimizer_pause_seconds=self.pause_seconds +
                         (time.monotonic()-self.pause_started if self.frozen else 0.),
                     game_seconds=self.collector.clock.now() if self.collector else None))
