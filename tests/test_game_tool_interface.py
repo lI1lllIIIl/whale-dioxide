@@ -3,6 +3,8 @@ import copy
 import importlib.util
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from harness.game_tools import BY_NAME, TOOLS, execute, validate
 from harness.model import ChatModel
@@ -58,6 +60,57 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
             source='off-hand',ms=800,stop_on=['death'],timeout=3000)))
         await execute(game,'use_item',dict(item='spyglass',entity_id=7,ms=800))
         self.assertEqual(game.requests[-1],('/use_item',dict(item='spyglass',target=dict(entity_id=7),ms=800)))
+
+    async def test_native_coordinate_dig_forwards_collect_and_action_controls(self):
+        response=dict(dug='stone',dig_ms=1150,tool='stone_pickaxe',gained={},sneaked=False)
+        game=SimpleNamespace(_post=AsyncMock(return_value=response))
+        native=[dict(type='function',function=tool) for tool in TOOLS]
+        message=parse_tools('<tool_call><function=dig_block><parameter=position>{"x":1,"y":64,"z":-2}</parameter><parameter=collect>false</parameter><parameter=stop_on>["hurt", "death"]</parameter><parameter=timeout>5000</parameter></function></tool_call>','qwen35',native)
+        function=message['tool_calls'][0]['function']
+        result=await execute(game,function['name'],json.loads(function['arguments']))
+        game._post.assert_awaited_once_with('/dig',pos=[1,64,-2],collect=False,stop_on=['hurt','death'],timeout=5000)
+        self.assertEqual(result,response)
+        await execute(game,'dig_block',dict(position=dict(x=1,y=64,z=-2)))
+        game._post.assert_awaited_with('/dig',pos=[1,64,-2])
+
+    async def test_nonempty_furnace_inspection_and_section_transfers(self):
+        position=dict(x=1,y=64,z=2); target=dict(pos=[1,64,2])
+        window=dict(window='furnace',sections=dict(input=[dict(name='raw_iron',count=3)],
+            fuel=[],output=[dict(name='iron_ingot',count=1)]),info=dict(burning=False,progress=0,fuel_left=0))
+        game=SimpleNamespace(_post=AsyncMock(return_value=window))
+        self.assertEqual(await execute(game,'inspect_container',dict(position=position)),{**window,'position':position})
+        game._post.assert_awaited_once_with('/window/view',target=target)
+        native=[dict(type='function',function=tool) for tool in TOOLS]
+        message=parse_tools('<tool_call><function=transfer_container_item><parameter=position>{"x":1,"y":64,"z":2}</parameter><parameter=direction>deposit</parameter><parameter=item>oak_planks</parameter><parameter=count>2</parameter><parameter=section>fuel</parameter></function></tool_call>','qwen35',native)
+        function=message['tool_calls'][0]['function']
+        game._post.return_value=dict(window='furnace',done=[dict(op='put',item='oak_planks',count=2)])
+        result=await execute(game,function['name'],json.loads(function['arguments']))
+        self.assertEqual(result['done'],[dict(op='put',item='oak_planks',count=2)])
+        game._post.assert_awaited_with('/window/act',target=target,ops=[dict(op='put',to='fuel',item='oak_planks',count=2)])
+        game._post.return_value=dict(window='furnace',done=[dict(op='put',item='raw_iron',count=1)])
+        await execute(game,'transfer_container_item',dict(position=position,direction='deposit',item='raw_iron',count=1,section='input'))
+        game._post.assert_awaited_with('/window/act',target=target,ops=[dict(op='put',to='input',item='raw_iron',count=1)])
+        game._post.return_value=dict(window='furnace',done=[dict(op='take',item='iron_ingot',count=1)])
+        await execute(game,'transfer_container_item',dict(position=position,direction='withdraw',item='iron_ingot',count=1,section='output'))
+        game._post.assert_awaited_with('/window/act',target=target,ops=[dict(op='take',**{'from':'output'},item='iron_ingot',count=1)])
+
+    async def test_smelt_uses_observed_food_charcoal_and_ore_output_and_selected_fuel_count(self):
+        position=dict(x=1,y=64,z=2); target=dict(pos=[1,64,2])
+        for material,output,fuel,fuel_count in [('beef','cooked_beef','oak_planks',2),
+                                             ('oak_log','charcoal','stick',4),('raw_iron','iron_ingot','coal',None)]:
+            with self.subTest(material=material):
+                empty=dict(window='furnace',sections=dict(input=[],fuel=[],output=[]))
+                ready=dict(window='furnace',sections=dict(input=[],fuel=[],output=[dict(name=output,count=2)]))
+                game=SimpleNamespace(_post=AsyncMock(side_effect=[empty,dict(done=[
+                    dict(op='put',item=material,count=2),dict(op='put',item=fuel,count=fuel_count or 1)]),
+                    ready,dict(done=[dict(op='take',item=output,count=2)])]))
+                args=dict(item=material,fuel=fuel,count=2,furnace_position=position)
+                if fuel_count is not None: args['fuel_count']=fuel_count
+                self.assertEqual(await execute(game,'smelt',args),dict(item=output,produced=2,furnace_position=position))
+                self.assertEqual(game._post.await_args_list[1].kwargs,dict(target=target,ops=[
+                    dict(op='put',item=material,count=2,to='input'),dict(op='put',item=fuel,count=fuel_count or 1,to='fuel')]))
+                self.assertEqual(game._post.await_args_list[-1].kwargs,dict(target=target,ops=[
+                    dict(op='take',**{'from':'output'},item=output,count=2)]))
 
     async def test_bad_types_unknown_parameters_and_block_coordinates_still_reject(self):
         game=RecordingAPI()

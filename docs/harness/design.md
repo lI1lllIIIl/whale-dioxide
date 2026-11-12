@@ -116,6 +116,12 @@ uv pip sync --python .venv-harness/bin/python environments/harness-requirements.
 
 `use_item` 接入原有 `POST /use_item`。仅 `item` 必填；可用 `entity_id` 或 `position: {x,y,z}` 指定瞄准目标，两者互斥，封装映射为 API 的 `target.entity_id` 或 `target.pos`。`source`（主手/副手）、`ms`、`stop_on`、`timeout` 均可省略，保留 API 默认值。API 自动装备并执行吃喝、举盾、投掷、钓鱼等已有行为；实际效果和失败原样返回，投掷成功不代表命中或传送成功。该工具进入主线训练/冻结评估及 `example.json`、`interrupt-events.json` 的 Task 和 Interrupt 清单；Thinking 仍不执行游戏动作。复用现有动作取消与上下文记录，不增加自动进食策略或服务端功能。历史实验配置保留原工具清单。
 
+`dig_block` 接入原有 `POST /dig`，按 `position: {x,y,z}` 挖一个指定方块，坐标为整数；`collect`、`stop_on`、`timeout` 可省略。接近目标、选择工具和挖掘由 API 执行，`dug`、`gained`、工具信息和警告原样返回，不以挖掘成功推断已获得掉落物。该工具进入主线训练/冻结评估及两个通用配置的 Task 清单。
+
+熔炉复用容器工具：`inspect_container` 返回 `input`、`fuel`、`output` 和 `info` 中的燃烧/进度信息；`transfer_container_item` 新增可选 `section`，省略仍为箱子/木桶的 `storage`，操作熔炉时指定 `input`、`fuel` 或 `output`。模型可检查已有炉料、投料、补燃料、取出产物，也能从输入或燃料区取回物品；输出区只允许取出，由原 API 校验。执行后返回原 API 的窗口快照和 `done`，错误保留已完成操作与失败细节。
+
+`smelt` 仍是空熔炉的小批量快捷操作，`item`、`fuel` 改为物品名，不再只允许三种矿和煤/木炭；可指定 `fuel_count`，省略保持原来的 1 个燃料。轮询读取实际产物名称再取出，支持现有游戏配方中的烹饪、烧木炭与冶炼，不在 Python 中推测产物或自动选择燃料。非空熔炉通过上述分区工具接续。等待中断或超时保留已确认投料/燃料数量；熔炼或挖掉容器后，缓存的旧内容失效，需要重新检查。接口指纹随工具 schema 更新；这些离线接线检查不代表实服效果已验收。
+
 ## 结束、取消和当前边界
 
 - 任务模式无工具调用的最终回复会结束整个 harness。思考和中断模式的普通文本会作为 `mode_action_required` 反馈回原模式，要求用 `switch_mode` 修正；步数耗尽仍会结束运行，不自动判定任务成功。

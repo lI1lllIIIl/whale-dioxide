@@ -21,6 +21,7 @@
         "find_blocks",
         "navigate",
         "collect_blocks",
+        "dig_block",
         "craft",
         "place_block",
         "equip",

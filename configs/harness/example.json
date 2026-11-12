@@ -10,7 +10,7 @@
       "model": { "endpoint_env": "AIMC_TASK_ENDPOINT", "model_env": "AIMC_TASK_MODEL", "api_key_env": "AIMC_TASK_API_KEY", "timeout_ms": 120000, "max_completion_tokens": 512 },
       "prompt_file": "prompts/task.txt",
       "observe": true,
-      "tools": ["observe", "find_blocks", "navigate", "collect_blocks", "craft", "place_block", "equip", "use_item", "interact", "place_nearby", "smelt", "attack_entity", "ranged_attack", "ranged_attack_at", "inspect_inventory", "inspect_container", "transfer_container_item"]
+      "tools": ["observe", "find_blocks", "navigate", "collect_blocks", "dig_block", "craft", "place_block", "equip", "use_item", "interact", "place_nearby", "smelt", "attack_entity", "ranged_attack", "ranged_attack_at", "inspect_inventory", "inspect_container", "transfer_container_item"]
     },
     "thinking": {
       "model": { "endpoint_env": "AIMC_THINKING_ENDPOINT", "model_env": "AIMC_THINKING_MODEL", "api_key_env": "AIMC_THINKING_API_KEY", "timeout_ms": 120000, "max_completion_tokens": 512 },

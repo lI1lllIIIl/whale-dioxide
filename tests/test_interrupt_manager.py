@@ -185,12 +185,13 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             if path == 'stop': return dict(stopped=True)
             self.fail(path)
         game = self.client(handler)
-        args = dict(item='raw_iron',fuel='coal',count=1,furnace_position=dict(x=0,y=64,z=0))
+        args = dict(item='beef',fuel='oak_planks',count=2,fuel_count=2,furnace_position=dict(x=0,y=64,z=0))
         operation = asyncio.create_task(game.execute(call('smelt','smelt',{}),args))
         await waiting.wait(); await asyncio.wait_for(game.stop_action(),1)
         result = await operation
         self.assertEqual(result['status'],'cancelled')
-        self.assertEqual(result['error']['details']['confirmed_input_placed'],dict(raw_iron=1))
+        self.assertEqual(result['error']['details']['confirmed_input_placed'],dict(beef=2))
+        self.assertEqual(result['error']['details']['confirmed_fuel_placed'],dict(oak_planks=2))
         self.assertEqual(sum(path=='act' for path,body in calls),1)
 
 

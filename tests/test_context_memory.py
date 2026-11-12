@@ -31,15 +31,25 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(len(memory.containers),1)
 
     def test_unknown_mutation_stale_keys_mode_return_and_dimension_invalidate_facts(self):
-        for invalidate in ['failure','return','dimension']:
-            memory=ContextMemory();memory.observe({'dimension':'overworld'});memory.record(container())
+        for invalidate in ['failure','return','dimension','dig_block','smelt']:
+            memory=ContextMemory();memory.observe({'dimension':'overworld'})
+            fact=container()
+            if invalidate=='smelt':
+                fact['data']['result']={'position':POSITION,'window':'furnace','sections':dict(input=[],fuel=[],output=[])}
+            memory.record(fact)
             if invalidate=='failure':
                 memory.record({'tool':'transfer_container_item','status':'failed','error':{'code':'partial_transfer'}},{'position':POSITION})
             elif invalidate=='return':memory.invalidate('mode_reentry')
+            elif invalidate in ('dig_block','smelt'):
+                memory.record({'tool':invalidate,'status':'succeeded','data':{'result':{}}},
+                              {'furnace_position' if invalidate=='smelt' else 'position':POSITION})
             else:memory.observe({'dimension':'nether'})
             text=json.dumps(list(memory.views())[0])
             self.assertNotIn(KEY,text)
-            if memory.containers:self.assertIn('requires_inspection',text)
+            if memory.containers:
+                latest=next(iter(memory.containers.values()))
+                self.assertTrue(latest['requires_inspection'])
+                self.assertNotIn('sections',latest)
         memory.record(container());self.assertIn(KEY,json.dumps(list(memory.views())[0]))
 
     def test_facts_have_priority_over_old_messages_and_omissions_are_explicit(self):

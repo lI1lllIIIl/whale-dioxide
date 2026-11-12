@@ -112,7 +112,7 @@ class ContextMemory:
         data = result.get('data') or {}
         value = data.get('result') if isinstance(data, dict) else None
         position = (value or {}).get('position') if isinstance(value, dict) else None
-        position = position or args.get('position')
+        position = position or args.get('position') or args.get('furnace_position')
         key = self._position(position)
         succeeded = result.get('status') == 'succeeded'
         if tool in ('inspect_container', 'transfer_container_item') and key is not None:
@@ -134,7 +134,7 @@ class ContextMemory:
             elif not succeeded and (tool == 'transfer_container_item' or (result.get('error') or {}).get('code') in (
                     'stale_slot', 'partial_transfer', 'effect_unconfirmed', 'timeout', 'disconnected')):
                 self.invalidate('unconfirmed_container_state', position)
-        elif tool in ('collect_blocks', 'place_block', 'interact') and key in self.containers:
+        elif tool in ('collect_blocks', 'dig_block', 'place_block', 'interact', 'smelt') and key in self.containers:
             self.invalidate('possible_container_mutation', position)
         if not succeeded:
             error = clean(result.get('error') or {})

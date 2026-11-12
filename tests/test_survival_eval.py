@@ -86,6 +86,8 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
             modes=rollouts.call_args.args[0].modes
             for mode in (Mode.TASK,Mode.INTERRUPT):
                 self.assertIn('use_item',{tool['name'] for tool in modes[mode].tools})
+            self.assertTrue({'dig_block','smelt','inspect_container','transfer_container_item'} <=
+                            {tool['name'] for tool in modes[Mode.TASK].tools})
             self.assertEqual(modes[Mode.THINKING].tools,[])
             self.assertEqual(manifest['status'],'completed')
             self.assertEqual(manifest['summary']['worlds'],2)

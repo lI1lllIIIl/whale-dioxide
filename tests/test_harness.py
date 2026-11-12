@@ -436,6 +436,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config['modes']['thinking']['tools'], [])
         for mode in ('task', 'interrupt'):
             self.assertIn('use_item', config['modes'][mode]['tools'])
+        self.assertIn('dig_block', config['modes']['task']['tools'])
 
 
 if __name__ == '__main__':

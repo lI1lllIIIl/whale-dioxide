@@ -45,6 +45,8 @@ TOOLS = [
     tool('navigate', 'Move within range of a coordinate. Fractional observed coordinates are accepted; y is optional for horizontal movement. Range defaults to 1.',
          required=['position'], position=NAV_POSITION, range=dict(type='number', minimum=0, maximum=128, default=1), **ACTION_OPTIONS),
     tool('collect_blocks', 'Search exposed blocks of one type and dig until count matching drop items have been gained or the candidate budget is exhausted.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
+    tool('dig_block', 'Dig one block at an exact coordinate. Collect drops by default; gained reports the actual items received and warning may report an unsuitable tool.',
+         required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
     tool('craft', 'Craft at least count new items. The game service locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
     tool('place_block', 'Place at the cell adjacent to the given reference position and face. The game service chooses a valid support.', item=ITEM, reference_position=POSITION, face=choices(*FACES)),
     tool('place_nearby', 'Automatically place an owned crafting table or furnace nearby.', item=choices('crafting_table', 'furnace')),
@@ -55,9 +57,13 @@ TOOLS = [
          ms={**integer(1, 10_000), 'description': 'Hold duration in milliseconds for shield, spyglass or goat horn.'},
          **ACTION_OPTIONS),
     tool('interact', 'Interact with a block at a coordinate. Use container tools for storage windows.', position=POSITION),
-    tool('inspect_container', 'Read a chest or barrel contents.', position=POSITION),
-    tool('transfer_container_item', 'Deposit or withdraw items by name from a chest or barrel.', position=POSITION, direction=choices('deposit', 'withdraw'), item=ITEM, count=integer(1, 64)),
-    tool('smelt', 'Put ore and fuel in an empty furnace, then wait for and take the output.', item=choices('raw_iron', 'raw_gold', 'raw_copper'), fuel=choices('coal', 'charcoal'), count=integer(1, 8), furnace_position=POSITION),
+    tool('inspect_container', 'Read chest/barrel storage or furnace input, fuel, output and cooking progress. Reinspect a working furnace for current contents.', position=POSITION),
+    tool('transfer_container_item', 'Deposit or withdraw items by name. Section defaults to storage for chests/barrels; use input, fuel or output for a furnace. Inspect first to continue a nonempty furnace, add fuel or take existing output. Output only permits withdrawal.',
+         required=['position', 'direction', 'item', 'count'], position=POSITION, direction=choices('deposit', 'withdraw'),
+         item=ITEM, count=integer(1, 64), section=choices('storage', 'input', 'fuel', 'output')),
+    tool('smelt', 'Put a small batch of raw material and fuel in an empty furnace, wait for and take its actual output. Supports ores, food, logs and other furnace recipes. fuel_count defaults to 1; supply enough fuel for the batch. Use inspect_container and transfer_container_item for a nonempty furnace.',
+         required=['item', 'fuel', 'count', 'furnace_position'], item=ITEM, fuel=ITEM, count=integer(1, 8),
+         furnace_position=POSITION, fuel_count=integer(1, 64)),
     tool('attack_entity', 'Use standard melee attack, following the target until killed or timed out and collecting drops. Default timeout is 20000 ms and only death interrupts. Set stop_on to ["hurt", "death"] to regain control when damaged and decide whether to retreat.',
          required=['entity_id'], entity_id=ENTITY, **ACTION_OPTIONS),
     tool('ranged_attack', 'Fire one shot at an entity. A fired projectile does not confirm a hit. By default only death interrupts; stop_on and timeout are optional.',
@@ -73,6 +79,7 @@ def validate(schema, value):
     valid = {
         'object': lambda: isinstance(value, dict) and set(schema.get('required', [])) <= set(value) <= set(schema['properties']),
         'array': lambda: isinstance(value, list),
+        'boolean': lambda: type(value) is bool,
         'string': lambda: isinstance(value, str) and schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', float('inf')),
         'integer': lambda: type(value) is int and schema['minimum'] <= value <= schema['maximum'],
         'number': lambda: type(value) in (int, float) and schema['minimum'] <= value <= schema['maximum'] and isfinite(value),
@@ -125,6 +132,9 @@ async def execute(game, name, args):
         return {**result, 'position': point(result['pos'])}
     if name == 'collect_blocks':
         return await collect(post, args)
+    if name == 'dig_block':
+        options = {key: value for key, value in args.items() if key != 'position'}
+        return await post('/dig', pos=coords(args['position']), **options)
     if name == 'craft':
         result = await post('/craft', **args)
         return {**result, 'item': result.get('crafted', args['item']), 'produced': result['gained']}
@@ -160,7 +170,8 @@ async def execute(game, name, args):
     if name == 'inspect_container':
         result = await post('/window/view', target=target)
     else:
-        operation = {'op': 'put', 'to': 'storage'} if args['direction'] == 'deposit' else {'op': 'take', 'from': 'storage'}
+        section = args.get('section', 'storage')
+        operation = {'op': 'put', 'to': section} if args['direction'] == 'deposit' else {'op': 'take', 'from': section}
         result = await post('/window/act', target=target, ops=[{**operation, 'item': args['item'], 'count': args['count']}])
     return {**result, 'position': args['position']}
 
@@ -200,26 +211,28 @@ async def collect(post, args):
 
 async def smelt(game, args):
     target = {'pos': coords(args['furnace_position'])}
-    output = {'raw_iron': 'iron_ingot', 'raw_gold': 'gold_ingot', 'raw_copper': 'copper_ingot'}[args['item']]
     count = args['count']
+    fuel_count = args.get('fuel_count', 1)
     post = game._post
     window = await post('/window/view', target=target)
     if window['window'] != 'furnace' or any(window['sections'].get(section) for section in ('input', 'fuel', 'output')):
         raise HarnessError('furnace_unavailable', 'Smelting requires an empty furnace')
     await post('/window/act', target=target, ops=[
         {'op': 'put', 'item': args['item'], 'count': count, 'to': 'input'},
-        {'op': 'put', 'item': args['fuel'], 'count': 1, 'to': 'fuel'},
+        {'op': 'put', 'item': args['fuel'], 'count': fuel_count, 'to': 'fuel'},
     ])
     deadline = time.monotonic() + 10 * count + 15
     try:
         while time.monotonic() < deadline:
             window = await post('/window/view', target=target)
-            if sum(stack['count'] for stack in window['sections']['output'] if stack['name'] == output) >= count:
-                await post('/window/act', target=target, ops=[{'op': 'take', 'from': 'output', 'item': output, 'count': count}])
-                return {'item': output, 'produced': count, 'furnace_position': args['furnace_position']}
+            output = window['sections']['output']
+            if output and output[0]['count'] >= count:
+                item = output[0]['name']
+                await post('/window/act', target=target, ops=[{'op': 'take', 'from': 'output', 'item': item, 'count': count}])
+                return {'item': item, 'produced': count, 'furnace_position': args['furnace_position']}
             await game.wait_action(2)
+        raise HarnessError('timeout', 'Furnace did not produce the requested output before the deadline')
     except HarnessError as error:
         error.details = {**getattr(error, 'details', {}), 'furnace_position': args['furnace_position'],
-                         'confirmed_input_placed': {args['item']: count}, 'confirmed_fuel_placed': {args['fuel']: 1}}
+                         'confirmed_input_placed': {args['item']: count}, 'confirmed_fuel_placed': {args['fuel']: fuel_count}}
         raise
-    raise HarnessError('timeout', 'Furnace did not produce the requested output before the deadline')
