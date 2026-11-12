@@ -80,8 +80,13 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
             out=Path(directory); manifest=dict(episodes=[])
             with patch('training.survival.GameClient.start',new=AsyncMock(side_effect=connect)), \
                  patch('training.survival_eval.prepare_server',side_effect=prepare), \
-                 patch('training.survival.controller'):
+                 patch('training.survival.controller'), \
+                 patch('training.survival_eval.FrozenRollout',wraps=FrozenRollout) as rollouts:
                 await evaluate_worlds(c,policies,out,manifest,contract,time.monotonic()+5)
+            modes=rollouts.call_args.args[0].modes
+            for mode in (Mode.TASK,Mode.INTERRUPT):
+                self.assertIn('use_item',{tool['name'] for tool in modes[mode].tools})
+            self.assertEqual(modes[Mode.THINKING].tools,[])
             self.assertEqual(manifest['status'],'completed')
             self.assertEqual(manifest['summary']['worlds'],2)
             self.assertTrue(all(e['global_progress']['total_reward']==0 for e in manifest['episodes']))

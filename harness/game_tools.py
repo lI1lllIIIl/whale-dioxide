@@ -49,6 +49,11 @@ TOOLS = [
     tool('place_block', 'Place at the cell adjacent to the given reference position and face. The game service chooses a valid support.', item=ITEM, reference_position=POSITION, face=choices(*FACES)),
     tool('place_nearby', 'Automatically place an owned crafting table or furnace nearby.', item=choices('crafting_table', 'furnace')),
     tool('equip', 'Equip an item by name in the given equipment position.', item=ITEM, slot=choices('hand', 'off-hand', 'head', 'torso', 'legs', 'feet')),
+    tool('use_item', 'Use an owned item: eat or drink, hold a shield, throw, fish or place a vehicle. Equips it automatically. Optionally aim using entity_id or position, never both; spyglass, splash/lingering potions, ender eye and fishing require a target. Items requiring a block target belong to interact. A thrown projectile does not confirm a hit or teleportation.',
+         required=['item'], item=ITEM, entity_id=ENTITY, position=AIM_POSITION,
+         source=choices('hand', 'off-hand'),
+         ms={**integer(1, 10_000), 'description': 'Hold duration in milliseconds for shield, spyglass or goat horn.'},
+         **ACTION_OPTIONS),
     tool('interact', 'Interact with a block at a coordinate. Use container tools for storage windows.', position=POSITION),
     tool('inspect_container', 'Read a chest or barrel contents.', position=POSITION),
     tool('transfer_container_item', 'Deposit or withdraw items by name from a chest or barrel.', position=POSITION, direction=choices('deposit', 'withdraw'), item=ITEM, count=integer(1, 64)),
@@ -131,6 +136,15 @@ async def execute(game, name, args):
         return {**result, 'position': point(result['pos'])}
     if name == 'equip':
         return await post('/equip', **args)
+    if name == 'use_item':
+        if 'entity_id' in args and 'position' in args:
+            raise HarnessError('invalid_arguments', 'Choose either entity_id or position')
+        body = {key: value for key, value in args.items() if key not in ('entity_id', 'position')}
+        if 'entity_id' in args:
+            body['target'] = {'entity_id': args['entity_id']}
+        elif 'position' in args:
+            body['target'] = {'pos': coords(args['position'])}
+        return await post('/use_item', **body)
     if name == 'interact':
         return await post('/interact', pos=coords(args['position']))
     if name == 'attack_entity':

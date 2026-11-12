@@ -254,7 +254,7 @@ class SurvivalWorld:
             return await self.game.progress(finalize=bool(self.collector and self.collector.world_done))
         modes = {m:ModeOptions(model=None, prompt=self.contract['prompts'][m.value],
             tools=[] if m == Mode.THINKING else self.contract['tools'] if m == Mode.TASK else
-                [t for t in self.contract['tools'] if t['name'] in ('observe','navigate','equip','attack_entity','ranged_attack')],
+                [t for t in self.contract['tools'] if t['name'] in ('observe','navigate','equip','use_item','attack_entity','ranged_attack')],
             execute=execute, observe=self.game.observe) for m in Mode}
         options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
             history_turns=2, max_context_chars=24000,

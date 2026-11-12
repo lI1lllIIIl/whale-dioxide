@@ -259,6 +259,8 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
             '/dig': [{'dug': 'oak_log', 'gained': {'oak_log': 1}}],
             '/attack': [{'killed': True}],
             '/shoot': [{'fired': True}, {'fired': True}],
+            '/use_item': [{'used': 'bread', 'food_before': 10, 'food': 15, 'health_before': 16, 'health': 16, 'effects': []},
+                          {'used': 'ender_pearl', 'thrown': True, 'teleported': False, 'pos': [1, 64, 2]}],
             '/window/act': [{'window': 'chest', 'sections': {'storage': [{'name': 'oak_log', 'count': 1}]}}],
         }
 
@@ -293,6 +295,12 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transferred['data']['result']['sections']['storage'][0]['count'], 1)
         target = {'x': 1.5, 'y': 65, 'z': 3.5}
         self.assertEqual((await step('ranged_attack_at', {'position': target, 'weapon': 'crossbow'}))['status'], 'succeeded')
+        eaten = await step('use_item', {'item': 'bread'})
+        self.assertEqual(eaten['data']['result'], {'used': 'bread', 'food_before': 10, 'food': 15,
+                                                  'health_before': 16, 'health': 16, 'effects': []})
+        thrown = await step('use_item', {'item': 'ender_pearl', 'position': target})
+        self.assertEqual(thrown['data']['result'], {'used': 'ender_pearl', 'thrown': True,
+                                                   'teleported': False, 'pos': [1, 64, 2]})
         progress = await game.progress(finalize=True)
         self.assertEqual(progress['deaths'], 1)
         self.assertAlmostEqual(progress['reward'], -.03)
@@ -305,6 +313,8 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('/attack', {'entity_id': 7}), requests)
         self.assertIn(('/shoot', {'entity_id': 8, 'weapon': 'bow'}), requests)
         self.assertIn(('/shoot', {'pos': [1.5, 65, 3.5], 'weapon': 'crossbow'}), requests)
+        self.assertIn(('/use_item', {'item': 'bread'}), requests)
+        self.assertIn(('/use_item', {'item': 'ender_pearl', 'target': {'pos': [1.5, 65, 3.5]}}), requests)
         self.assertIn(('/window/act', {'target': {'pos': [2, 64, 2]},
                                       'ops': [{'op': 'put', 'to': 'storage', 'item': 'oak_log', 'count': 1}]}), requests)
         self.assertIn(('/events', {'since': 2, 'limit': 500}), requests)
@@ -424,6 +434,8 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(set(config['modes']['task']['tools']) <= {tool['name'] for tool in specs})
         self.assertEqual(environment, ROOT/'configs/text-smoke.json')
         self.assertEqual(config['modes']['thinking']['tools'], [])
+        for mode in ('task', 'interrupt'):
+            self.assertIn('use_item', config['modes'][mode]['tools'])
 
 
 if __name__ == '__main__':

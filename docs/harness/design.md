@@ -77,7 +77,7 @@ Python 钩子收到不可变的 `Entry(source, target, payload)`，序列化进�
 
 各组 `ENDPOINT` 是完整的 Chat Completions URL。HTTP 请求异步执行，明确禁止自动重试及重定向，每个模式可独立设置请求超时和输出 token 预算。本地服务不需要密钥时可不设置对应 `API_KEY`；配置和事件中不保存密钥值。三个模式可以选不同服务、不同模型，也可以指向同一服务。配置本身不负责下载、加载或同时驻留这些模型。
 
-示例中任务模式可用标准 HTTP 支持的游戏技能，思考模式只有切换工具，中断模式可观察、导航、装备、近战与远程攻击。这些是可修改的工具清单，不是最终模式策略。每个模式都会额外获得 `switch_mode`。旧的终止型 `handoff` 没有自动映射成模式切换，示例配置拒绝加入它；具体的 planner/actor 交接桥接以后设计。
+示例中任务模式可用标准 HTTP 支持的游戏技能，思考模式只有切换工具，中断模式可观察、导航、装备、使用物品、近战与远程攻击。这些是可修改的工具清单，不是最终模式策略。每个模式都会额外获得 `switch_mode`。旧的终止型 `handoff` 没有自动映射成模式切换，示例配置拒绝加入它；具体的 planner/actor 交接桥接以后设计。
 
 ## 使用
 
@@ -113,6 +113,8 @@ uv pip sync --python .venv-harness/bin/python environments/harness-requirements.
 `navigate`、`attack_entity`、`ranged_attack` 和 `ranged_attack_at` 均暴露可选的 `stop_on` 与 `timeout`（毫秒）。省略时保留 Agent API 默认行为：移动因受伤或死亡中断，攻击默认仅因死亡中断；近战默认上限 20 秒。模型可显式指定 `stop_on: ["hurt", "death"]`，使攻击在受伤时返回，再决定继续战斗或撤退，无须改变底层规范或自动替模型作决策。
 
 工具参数校验按 JSON Schema 的 `required` 检查必填字段，允许省略已声明的可选字段，仍拒绝未知字段、非法事件、非有限数和越界值。带可选参数的 HTTP 模型请求不声明严格结构化输出，执行前仍经过上述校验。工具 schema 已变化，新旧训练记录的接口指纹不同，旧记录保留原协议，不能直接混作同协议评测结果。
+
+`use_item` 接入原有 `POST /use_item`。仅 `item` 必填；可用 `entity_id` 或 `position: {x,y,z}` 指定瞄准目标，两者互斥，封装映射为 API 的 `target.entity_id` 或 `target.pos`。`source`（主手/副手）、`ms`、`stop_on`、`timeout` 均可省略，保留 API 默认值。API 自动装备并执行吃喝、举盾、投掷、钓鱼等已有行为；实际效果和失败原样返回，投掷成功不代表命中或传送成功。该工具进入主线训练/冻结评估及 `example.json`、`interrupt-events.json` 的 Task 和 Interrupt 清单；Thinking 仍不执行游戏动作。复用现有动作取消与上下文记录，不增加自动进食策略或服务端功能。历史实验配置保留原工具清单。
 
 ## 结束、取消和当前边界
 
