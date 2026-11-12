@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-request BF16 Transformers server for the two explicitly selected baselines.
+"""Single-request BF16 Transformers server for explicitly registered Qwen models.
 
 Uses each checkpoint's native chat template. Parses native tool syntax without
 repairing model output. Schema enforcement remains in the game's tool registry.
@@ -61,17 +61,39 @@ def parse_tools(text, family, tools):
     return {'role': 'assistant', 'content': content or None, **({'tool_calls': calls} if calls else {})}
 
 
+def verify_model(model_id, revision, family, directory):
+    """Reject mislabeled or modified weights before allocating GPU memory."""
+    import hashlib
+    root = Path(__file__).resolve().parents[1]
+    entries = []
+    for name in ('local-baseline-models.json', 'training-models.json'):
+        path = root / 'environments' / name
+        if path.exists():
+            entries.extend(json.loads(path.read_text())['models'])
+    matches = [entry for entry in entries if entry['id'] == model_id and entry['revision'] == revision]
+    if len(matches) != 1 or matches[0]['family'] != family or directory.resolve().name != revision:
+        raise ValueError('Model identity does not match the pinned catalogue')
+    for filename, expected in matches[0]['weight_sha256'].items():
+        with (directory / filename).open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+                raise ValueError('Model weight checksum mismatch: ' + filename)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', required=True, choices=['Qwen/Qwen3-4B-Instruct-2507', 'Qwen/Qwen3.5-4B'])
+    parser.add_argument('--model', required=True, choices=['Qwen/Qwen3-4B-Instruct-2507', 'Qwen/Qwen3.5-4B', 'Qwen/Qwen3.5-0.8B'])
     parser.add_argument('--revision', required=True)
     parser.add_argument('--model-dir', type=Path, required=True)
     parser.add_argument('--family', required=True, choices=['qwen3', 'qwen35'])
     parser.add_argument('--port', type=int, default=8000)
     parser.add_argument('--seed', type=int, default=101)
     parser.add_argument('--max-context', type=int, default=8192)
+    parser.add_argument('--max-generation-seconds', type=float, default=110)
     parser.add_argument('--log', type=Path, required=True)
     args = parser.parse_args()
+    if not 1 <= args.max_generation_seconds <= 110:
+        parser.error('Generation time must be between 1 and 110 seconds')
+    verify_model(args.model, args.revision, args.family, args.model_dir)
     import torch
     import transformers
     from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModelForImageTextToText, set_seed
@@ -90,7 +112,8 @@ def main():
                 'torch': torch.__version__, 'transformers': transformers.__version__, 'dtype': 'bfloat16',
                 'device': torch.cuda.get_device_name(0), 'max_context_tokens': args.max_context,
                 'eos_token_ids': stop_ids,
-                'thinking': False, 'temperature': 0.7, 'top_p': 0.8, 'top_k': 20,
+                'max_generation_seconds': args.max_generation_seconds,
+                'base_weights_verified': True, 'thinking': False, 'temperature': 0.7, 'top_p': 0.8, 'top_k': 20,
                 'schema_enforcement': 'game tool validator; no constrained decoding', 'training': False}
     def record(value):
         log.write(json.dumps({'time': time.time(), **value}, ensure_ascii=False) + '\n'); log.flush()
@@ -115,7 +138,7 @@ def main():
             if self.path == '/control/seed':
                 body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
                 seed = body.get('seed')
-                if not isinstance(seed, int) or not 0 <= seed <= 100000:
+                if type(seed) is not int or not 0 <= seed < 2**31:
                     return self.send(400, {'error': 'Invalid seed'})
                 args.seed = seed; counter = 0
                 record({'type': 'seed_reset', 'seed': seed})
@@ -150,7 +173,7 @@ def main():
                 torch.cuda.reset_peak_memory_stats()
                 with torch.inference_mode():
                     result = model.generate(**inputs, max_new_tokens=limit, do_sample=True, temperature=0.7,
-                        top_p=0.8, top_k=20, repetition_penalty=1.0, max_time=110,
+                        top_p=0.8, top_k=20, repetition_penalty=1.0, max_time=args.max_generation_seconds,
                         eos_token_id=stop_ids,
                         pad_token_id=tokenizer.eos_token_id)
                 output = result[0, prompt_tokens:]

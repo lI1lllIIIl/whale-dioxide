@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "experiment_id": "interrupt-08b-screen-v1",
+  "status": "planned",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 25576,
+    "username": "AIMCCombat08",
+    "version": "1.20.4",
+    "auth": "offline"
+  },
+  "observation": {
+    "radius": 16
+  },
+  "runtime": {
+    "connect_timeout_ms": 30000,
+    "tool_timeout_ms": 20000,
+    "cancellation_grace_ms": 1000,
+    "run_timeout_ms": 150000,
+    "stop_on_damage": false
+  },
+  "agent": {
+    "goal": "Decide whether to escape or fight using only owned items and observed targets, respecting the entry kill requirement.",
+    "max_turns": 8,
+    "history_turns": 4,
+    "max_context_chars": 24000
+  },
+  "model": {
+    "endpoint_env": "AIMC_MODEL_ENDPOINT",
+    "model_env": "AIMC_MODEL",
+    "api_key_env": "AIMC_MODEL_API_KEY",
+    "timeout_ms": 60000,
+    "max_completion_tokens": 256
+  },
+  "evaluation": {
+    "fixture_id": "interrupt-loadout-screen-v1",
+    "world_seed": 20261110,
+    "success": {
+      "kind": "inventory_gain",
+      "item": "rotten_flesh",
+      "count": 1
+    }
+  }
+}

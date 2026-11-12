@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "role": "interrupt",
+  "policy": "configs/policy/qwen35-2b-interrupt-bf16.json",
+  "scenarios": "configs/interrupt/scenarios-v2.json",
+  "reward_source": "training/interrupt_eval.py",
+  "seed": 20261110,
+  "workers": 2,
+  "group_size": 4,
+  "episode_seconds": 120,
+  "max_turns": 16,
+  "game_port": 25640,
+  "algorithm": {
+    "name": "ppo",
+    "minibatch_episodes": 2,
+    "gamma": 1.0,
+    "gae_lambda": 0.95,
+    "value_coefficient": 0.5,
+    "value_clip_range": 0.2,
+    "normalize_advantages": false
+  },
+  "optimizer": {
+    "learning_rate": 1e-05,
+    "clip_range": 0.2,
+    "kl_beta": 0.01,
+    "epochs_per_group": 1,
+    "max_grad_norm": 1.0
+  }
+}

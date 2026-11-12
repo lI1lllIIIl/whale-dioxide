@@ -101,11 +101,23 @@ def validate_group(episodes, group_size):
     if any('scenario_sha256' in episode for episode in episodes) and len({episode.get('scenario_sha256') for episode in episodes}) != 1:
         raise ValueError('Group mixed scenario setup')
     def initial(episode):
+        if episode.get('role') == 'interrupt':
+            # Observed before mobs are released; usernames and entity network
+            # IDs vary across isolated servers. The full private scene hash is
+            # separately required to match, including all spawn positions.
+            return {key: episode['initial_observation'][key] for key in
+                    ['dimension', 'position', 'yaw', 'pitch', 'health', 'food',
+                     'saturation', 'xp_level', 'xp_progress', 'inventory',
+                     'inventory_items', 'equipment', 'held', 'effects', 'time_of_day']}
         return {**{key: episode['initial_observation'].get(key) for key in ['inventory_slots', 'hotbar_slots', 'held_slot', 'cursor_item']},
                 **{'nearby_entities': episode['initial_observation'].get('nearby_entities', [])}, **{key: episode['initial_observation'][key] for key in
                 ['version', 'dimension', 'position', 'health', 'food', 'inventory', 'time_of_day', 'known_blocks']}}
     # observed_at fields are timestamps, not a part of the physical initial state.
     generated = episodes[0]['task_id'].startswith('stage1-')
+    if any(episode.get('role') == 'interrupt' for episode in episodes):
+        if any(episode.get('role') != 'interrupt' or not episode.get('scenario_sha256')
+               or episode.get('initial_state_verified') is not True for episode in episodes):
+            raise ValueError('Interrupt group requires verified live resets and identical private scenes')
     def stable(value):
         if isinstance(value, dict): return {key: stable(item) for key, item in value.items() if key != 'observed_at' and not (key == 'id' and (value.get('username') or generated and value.get('category')))}
         if isinstance(value, list): return [stable(item) for item in value]
@@ -118,6 +130,8 @@ def validate_group(episodes, group_size):
             raise ValueError('Unfinished rollout')
         for step in episode['steps']:
             sample = step['sample']; n = len(sample['completion_ids'])
+            if sample.get('scoring_pending') or sample.get('old_logprobs') is None:
+                raise ValueError('Unscored completion cannot enter training')
             if sample['policy_version'] != episode['policy_version'] or not n or len(sample['old_logprobs']) != n or sample['completion_mask'] != [1]*n:
                 raise ValueError('Invalid completion likelihoods or policy version')
             if not sample['prompt_ids'] or any(type(token) is not int or token < 0 for token in sample['prompt_ids'] + sample['completion_ids']):

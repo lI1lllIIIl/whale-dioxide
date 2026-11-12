@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "mobs": ["zombie", "husk", "skeleton", "stray", "spider", "cave_spider", "creeper", "pillager", "vindicator", "witch"],
+  "environments": ["open", "pillars", "woodland", "corridor", "ruins", "water_edge"],
+  "mob_count": {"mode": "uniform", "min": 1, "max": 8},
+  "mixed_species": true,
+  "spawn_distance": {"min": 6, "max": 22},
+  "loadouts": ["empty", "wooden_sword", "stone_sword", "iron_sword", "diamond_sword", "bow"],
+  "arrow_counts": [0, 4, 16, 32],
+  "health": [4, 8, 12, 20],
+  "food": [8, 14, 20],
+  "saturation": 0,
+  "required_probability": 0.5
+}

@@ -1,0 +1,1877 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-11-12T10:31:55.146376+00:00",
+  "status": "verified",
+  "archives": [
+    {
+      "run": "interrupt-simple-learning-20261111-v1",
+      "local_directory": "/workspace/aimc/runs/interrupt-simple-learning-20261111-v1",
+      "remote_directory": "/workspace/aimc/runs/interrupt-simple-learning-20261111-v1",
+      "archive": "dist/interrupt-combat-20261112-v1/interrupt-simple-learning-20261111-v1.tar.gz",
+      "archive_bytes": 69941566,
+      "archive_sha256": "3f2f770c06ee1d39063f83a5fae3e38d49eda0164cff28efd6f4e13a0ba99ac2",
+      "file_count": 765,
+      "every_member_verified": true,
+      "checkpoints": [
+        {
+          "directory": "checkpoint-0001",
+          "policy_version": 0,
+          "next_group": 1,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        },
+        {
+          "directory": "checkpoint-0002",
+          "policy_version": 2,
+          "next_group": 2,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        },
+        {
+          "directory": "checkpoint-0003",
+          "policy_version": 2,
+          "next_group": 3,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        },
+        {
+          "directory": "checkpoint-0004",
+          "policy_version": 4,
+          "next_group": 4,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        },
+        {
+          "directory": "checkpoint-0005",
+          "policy_version": 6,
+          "next_group": 5,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        },
+        {
+          "directory": "checkpoint-0006",
+          "policy_version": 8,
+          "next_group": 6,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        },
+        {
+          "directory": "checkpoint-0007",
+          "policy_version": 10,
+          "next_group": 7,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        },
+        {
+          "directory": "checkpoint-0008",
+          "policy_version": 12,
+          "next_group": 8,
+          "complete_local": true,
+          "missing_artifacts": []
+        },
+        {
+          "directory": "checkpoint-initial",
+          "policy_version": 0,
+          "next_group": 0,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json"
+          ]
+        }
+      ]
+    },
+    {
+      "run": "interrupt-simple-ppo-20261111-v1",
+      "local_directory": "/workspace/aimc/runs/interrupt-simple-ppo-20261111-v1",
+      "remote_directory": "/workspace/aimc/runs/interrupt-simple-ppo-20261111-v1",
+      "archive": "dist/interrupt-combat-20261112-v1/interrupt-simple-ppo-20261111-v1.tar.gz",
+      "archive_bytes": 81018669,
+      "archive_sha256": "d4dd9e5d37cd16dc2ffdc6f1041655b3a9c40576a133428079e1f67d8c8388d0",
+      "file_count": 2583,
+      "every_member_verified": true,
+      "checkpoints": [
+        {
+          "directory": "checkpoint-0001",
+          "policy_version": 2,
+          "next_group": 1,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0002",
+          "policy_version": 4,
+          "next_group": 2,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0003",
+          "policy_version": 6,
+          "next_group": 3,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0004",
+          "policy_version": 8,
+          "next_group": 4,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0005",
+          "policy_version": 10,
+          "next_group": 5,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0006",
+          "policy_version": 12,
+          "next_group": 6,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0007",
+          "policy_version": 14,
+          "next_group": 7,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0008",
+          "policy_version": 16,
+          "next_group": 8,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0009",
+          "policy_version": 18,
+          "next_group": 9,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0010",
+          "policy_version": 20,
+          "next_group": 10,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0011",
+          "policy_version": 22,
+          "next_group": 11,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0012",
+          "policy_version": 24,
+          "next_group": 12,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0013",
+          "policy_version": 26,
+          "next_group": 13,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0014",
+          "policy_version": 28,
+          "next_group": 14,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0015",
+          "policy_version": 30,
+          "next_group": 15,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0016",
+          "policy_version": 32,
+          "next_group": 16,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0017",
+          "policy_version": 34,
+          "next_group": 17,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0018",
+          "policy_version": 36,
+          "next_group": 18,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0019",
+          "policy_version": 38,
+          "next_group": 19,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0020",
+          "policy_version": 40,
+          "next_group": 20,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0021",
+          "policy_version": 42,
+          "next_group": 21,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0022",
+          "policy_version": 44,
+          "next_group": 22,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0023",
+          "policy_version": 46,
+          "next_group": 23,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0024",
+          "policy_version": 48,
+          "next_group": 24,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0025",
+          "policy_version": 50,
+          "next_group": 25,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0026",
+          "policy_version": 52,
+          "next_group": 26,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0027",
+          "policy_version": 54,
+          "next_group": 27,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0028",
+          "policy_version": 56,
+          "next_group": 28,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0029",
+          "policy_version": 58,
+          "next_group": 29,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0030",
+          "policy_version": 60,
+          "next_group": 30,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0031",
+          "policy_version": 62,
+          "next_group": 31,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0032",
+          "policy_version": 64,
+          "next_group": 32,
+          "complete_local": true,
+          "missing_artifacts": []
+        },
+        {
+          "directory": "checkpoint-initial",
+          "policy_version": 0,
+          "next_group": 0,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        }
+      ]
+    },
+    {
+      "run": "interrupt-simple-ppo-2b-20261112-v1",
+      "local_directory": "/workspace/aimc/runs/interrupt-simple-ppo-2b-20261112-v1",
+      "remote_directory": "/workspace/aimc/runs/interrupt-simple-ppo-2b-20261112-v1",
+      "archive": "dist/interrupt-combat-20261112-v1/interrupt-simple-ppo-2b-20261112-v1.tar.gz",
+      "archive_bytes": 109356931,
+      "archive_sha256": "4e4927f54f35eb5ea48f887a8e880e9114dd5faaf6ae6bac995a1c17cfad0d6c",
+      "file_count": 2586,
+      "every_member_verified": true,
+      "checkpoints": [
+        {
+          "directory": "checkpoint-0001",
+          "policy_version": 2,
+          "next_group": 1,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0002",
+          "policy_version": 4,
+          "next_group": 2,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0003",
+          "policy_version": 6,
+          "next_group": 3,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0004",
+          "policy_version": 8,
+          "next_group": 4,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0005",
+          "policy_version": 10,
+          "next_group": 5,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0006",
+          "policy_version": 12,
+          "next_group": 6,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0007",
+          "policy_version": 14,
+          "next_group": 7,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0008",
+          "policy_version": 16,
+          "next_group": 8,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0009",
+          "policy_version": 18,
+          "next_group": 9,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0010",
+          "policy_version": 20,
+          "next_group": 10,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0011",
+          "policy_version": 22,
+          "next_group": 11,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0012",
+          "policy_version": 24,
+          "next_group": 12,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0013",
+          "policy_version": 26,
+          "next_group": 13,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0014",
+          "policy_version": 28,
+          "next_group": 14,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0015",
+          "policy_version": 30,
+          "next_group": 15,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0016",
+          "policy_version": 32,
+          "next_group": 16,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0017",
+          "policy_version": 34,
+          "next_group": 17,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0018",
+          "policy_version": 36,
+          "next_group": 18,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0019",
+          "policy_version": 38,
+          "next_group": 19,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0020",
+          "policy_version": 40,
+          "next_group": 20,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0021",
+          "policy_version": 42,
+          "next_group": 21,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0022",
+          "policy_version": 44,
+          "next_group": 22,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0023",
+          "policy_version": 46,
+          "next_group": 23,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0024",
+          "policy_version": 48,
+          "next_group": 24,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0025",
+          "policy_version": 50,
+          "next_group": 25,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0026",
+          "policy_version": 52,
+          "next_group": 26,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0027",
+          "policy_version": 54,
+          "next_group": 27,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0028",
+          "policy_version": 56,
+          "next_group": 28,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0029",
+          "policy_version": 58,
+          "next_group": 29,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0030",
+          "policy_version": 60,
+          "next_group": 30,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0031",
+          "policy_version": 62,
+          "next_group": 31,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0032",
+          "policy_version": 64,
+          "next_group": 32,
+          "complete_local": true,
+          "missing_artifacts": []
+        },
+        {
+          "directory": "checkpoint-initial",
+          "policy_version": 0,
+          "next_group": 0,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        }
+      ]
+    },
+    {
+      "run": "interrupt-simple-ppo-4b-20261111-v1",
+      "local_directory": "/workspace/aimc/runs/interrupt-simple-ppo-4b-20261111-v1",
+      "remote_directory": "/workspace/aimc/runs/interrupt-simple-ppo-4b-20261111-v1",
+      "archive": "dist/interrupt-combat-20261112-v1/interrupt-simple-ppo-4b-20261111-v1.tar.gz",
+      "archive_bytes": 196196668,
+      "archive_sha256": "a3523ccee665d7a49dc25fbd853674e2a64c7d9ce34054cee90399f003c2d210",
+      "file_count": 2367,
+      "every_member_verified": true,
+      "checkpoints": [
+        {
+          "directory": "checkpoint-0001",
+          "policy_version": 2,
+          "next_group": 1,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0002",
+          "policy_version": 4,
+          "next_group": 2,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0003",
+          "policy_version": 6,
+          "next_group": 3,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0004",
+          "policy_version": 8,
+          "next_group": 4,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0005",
+          "policy_version": 10,
+          "next_group": 5,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0006",
+          "policy_version": 12,
+          "next_group": 6,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0007",
+          "policy_version": 14,
+          "next_group": 7,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0008",
+          "policy_version": 16,
+          "next_group": 8,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0009",
+          "policy_version": 18,
+          "next_group": 9,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0010",
+          "policy_version": 20,
+          "next_group": 10,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0011",
+          "policy_version": 22,
+          "next_group": 11,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0012",
+          "policy_version": 24,
+          "next_group": 12,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0013",
+          "policy_version": 26,
+          "next_group": 13,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0014",
+          "policy_version": 28,
+          "next_group": 14,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0015",
+          "policy_version": 30,
+          "next_group": 15,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0016",
+          "policy_version": 32,
+          "next_group": 16,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0017",
+          "policy_version": 34,
+          "next_group": 17,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0018",
+          "policy_version": 36,
+          "next_group": 18,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0019",
+          "policy_version": 38,
+          "next_group": 19,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0020",
+          "policy_version": 40,
+          "next_group": 20,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0021",
+          "policy_version": 42,
+          "next_group": 21,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0022",
+          "policy_version": 44,
+          "next_group": 22,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0023",
+          "policy_version": 46,
+          "next_group": 23,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0024",
+          "policy_version": 48,
+          "next_group": 24,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0025",
+          "policy_version": 50,
+          "next_group": 25,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0026",
+          "policy_version": 52,
+          "next_group": 26,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0027",
+          "policy_version": 54,
+          "next_group": 27,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0028",
+          "policy_version": 56,
+          "next_group": 28,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0029",
+          "policy_version": 58,
+          "next_group": 29,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0030",
+          "policy_version": 60,
+          "next_group": 30,
+          "complete_local": true,
+          "missing_artifacts": []
+        },
+        {
+          "directory": "checkpoint-initial",
+          "policy_version": 0,
+          "next_group": 0,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        }
+      ]
+    },
+    {
+      "run": "interrupt-simple-ppo-4b-20261112-finish-v1",
+      "local_directory": "/workspace/aimc/runs/interrupt-simple-ppo-4b-20261112-finish-v1",
+      "remote_directory": "/workspace/aimc/runs/interrupt-simple-ppo-4b-20261112-finish-v1",
+      "archive": "dist/interrupt-combat-20261112-v1/interrupt-simple-ppo-4b-20261112-finish-v1.tar.gz",
+      "archive_bytes": 187444694,
+      "archive_sha256": "f74613afada7efbd0b26c581f3e7918e139487c21bd3e4516902e9bc16870f7d",
+      "file_count": 446,
+      "every_member_verified": true,
+      "checkpoints": [
+        {
+          "directory": "checkpoint-0031",
+          "policy_version": 62,
+          "next_group": 31,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        },
+        {
+          "directory": "checkpoint-0032",
+          "policy_version": 64,
+          "next_group": 32,
+          "complete_local": true,
+          "missing_artifacts": []
+        },
+        {
+          "directory": "checkpoint-resume",
+          "policy_version": 60,
+          "next_group": 30,
+          "complete_local": false,
+          "missing_artifacts": [
+            "optimizer.pt",
+            "rng.pt",
+            "adapter/README.md",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter/chat_template.jinja",
+            "adapter/tokenizer_config.json",
+            "adapter/tokenizer.json",
+            "adapter/value_head.pt"
+          ]
+        }
+      ]
+    },
+    {
+      "run": "interrupt-model-speed-20261111-v1",
+      "local_directory": "/workspace/aimc/runs/interrupt-model-speed-20261111-v1",
+      "remote_directory": "/workspace/aimc/runs/interrupt-model-speed-20261111-v1",
+      "archive": "dist/interrupt-combat-20261112-v1/interrupt-model-speed-20261111-v1.tar.gz",
+      "archive_bytes": 8557,
+      "archive_sha256": "935931e14f42c488df4aba4f71ea58b8d74d668984f0db5eed95e93ba2ec233e",
+      "file_count": 2,
+      "every_member_verified": true,
+      "checkpoints": []
+    }
+  ],
+  "scope": "All files presently retained in the local run directories, including raw trajectories, frozen evaluations, logs, source snapshots, plots, final full checkpoints and intermediate checkpoint metadata. Full intermediate checkpoints and game worlds remain in the corresponding remote run directories. Base model weights are excluded.",
+  "remote_endpoint_at_pause": "root@127.0.0.1:34335 (existing SSH agent; tunnel may change)",
+  "remote_workspace": "/workspace/aimc",
+  "restart_authorized": false
+}

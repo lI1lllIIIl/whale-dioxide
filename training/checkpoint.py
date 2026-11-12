@@ -50,7 +50,9 @@ def save_checkpoint(directory, policy, optimizer, config, interface_sha256, next
               'credit_assignment': PPO_CREDIT_VERSION if config['algorithm']['name'] == 'ppo' else 'episode-grpo-v1',
               'base': policy.metadata, 'policy_version': policy.version,
               'config': config, 'interface_sha256': interface_sha256, 'next_group': next_group,
-              'tasks_sha256': digest(local_path(config['tasks'])),
+              **({'reward_source_sha256': digest(local_path(config['reward_source']))}
+                 if config.get('role') == 'interrupt' else
+                 {'tasks_sha256': digest(local_path(config['tasks']))}),
               'artifacts_sha256': {p.relative_to(directory).as_posix(): digest(p) for p in artifacts}}
     temporary = directory/'checkpoint.tmp'
     temporary.write_text(json.dumps(record, indent=2)+'\n')
@@ -69,7 +71,11 @@ def restore_checkpoint(directory, policy, optimizer, config, interface_sha256):
     saved = {k: v for k, v in record['config'].items() if k not in ['max_groups', 'max_run_seconds']}
     if expected != saved: raise ValueError('Resume configuration differs beyond run/group budgets')
     if record['interface_sha256'] != interface_sha256: raise ValueError('Resume policy interface differs')
-    if record['tasks_sha256'] != digest(local_path(config['tasks'])): raise ValueError('Task catalogue changed since checkpoint')
+    if config.get('role') == 'interrupt':
+        if record.get('reward_source_sha256') != digest(local_path(config['reward_source'])):
+            raise ValueError('Reward source changed since checkpoint')
+    elif record.get('tasks_sha256') != digest(local_path(config['tasks'])):
+        raise ValueError('Task catalogue changed since checkpoint')
     artifacts = record.get('artifacts_sha256')
     if not isinstance(artifacts, dict) or not {'optimizer.pt', 'rng.pt'}.issubset(artifacts) or not any(name.startswith('adapter/') for name in artifacts):
         raise ValueError('Incomplete checkpoint artifact manifest')

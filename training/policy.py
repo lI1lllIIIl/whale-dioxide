@@ -29,6 +29,9 @@ class HFPolicy:
         set_seed(seed)
         directory = local_path(config['model_dir'])
         catalogue = json.loads((ROOT / 'environments/local-baseline-models.json').read_text())
+        additional = ROOT / 'environments/training-models.json'
+        if additional.is_file():
+            catalogue['models'] += json.loads(additional.read_text())['models']
         expected = next((model for model in catalogue['models'] if model['id'] == config['model'] and model['revision'] == config['revision']), None)
         if expected is None or directory.name != config['revision']:
             raise ValueError('Model path does not match the pinned official catalogue')
@@ -104,7 +107,7 @@ class HFPolicy:
         from safetensors.torch import load_file
         directory = local_path(str(directory))
         checkpoint = json.loads((directory.parent / 'checkpoint.json').read_text())
-        if not evaluation and self.value_head is not None and checkpoint.get('credit_assignment') != PPO_CREDIT_VERSION:
+        if self.value_head is not None and checkpoint.get('credit_assignment') != PPO_CREDIT_VERSION:
             raise ValueError('PPO checkpoint uses incompatible token-level credit assignment')
         if checkpoint['config']['policy'] != self.config:
             raise ValueError('Evaluation policy configuration differs from checkpoint')
@@ -123,11 +126,18 @@ class HFPolicy:
         if result.unexpected_keys: raise ValueError('Unexpected checkpoint keys')
         if evaluation: self.model.requires_grad_(False)
         self.model.eval()
-        if not evaluation and self.value_head is not None:
+        if self.value_head is not None:
             import torch
-            state = torch.load(directory / 'value_head.pt', map_location='cpu', weights_only=True)
+            critic = directory/'value_head.pt'
+            critic_hash = hashlib.sha256(critic.read_bytes()).hexdigest()
+            if checkpoint.get('schema_version') == 2 and checkpoint.get('artifacts_sha256', {}).get('adapter/value_head.pt') != critic_hash:
+                raise ValueError('Checkpoint critic checksum mismatch')
+            state = torch.load(critic, map_location='cpu', weights_only=True)
             if any(not torch.isfinite(value).all() for value in state.values()): raise ValueError('Nonfinite saved critic')
             self.value_head.load_state_dict(state, strict=True)
+            self.value_head.requires_grad_(self.trainable and not evaluation)
+            self.value_head.eval()
+            self.metadata['checkpoint_critic_sha256'] = critic_hash
         self.version = checkpoint['policy_version']
         self.metadata['evaluated_adapter' if evaluation else 'resumed_adapter'] = {'path': str(directory.relative_to(ROOT)),
             'sha256': hashlib.sha256(weights.read_bytes()).hexdigest(), 'policy_version': self.version}
@@ -148,7 +158,7 @@ class HFPolicy:
             raise ContextBudgetError('Prompt plus reserved completion exceeds token budget')
         return tokens
 
-    def sample(self, prompt_ids, tools, seed, reference=False, max_time=110):
+    def sample(self, prompt_ids, tools, seed, reference=False, max_time=110, *, defer_scoring=False):
         import torch
         from transformers import GenerationConfig, set_seed
         self.model.eval(); set_seed(seed)
@@ -163,6 +173,7 @@ class HFPolicy:
         with torch.no_grad():
             result = self.model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs), generation_config=generation)
         ids = result[0, len(prompt_ids):].tolist()
+        generation_seconds = time.monotonic()-started
         raw = self.tokenizer.decode(ids, skip_special_tokens=False)
         text = self.tokenizer.decode(ids, skip_special_tokens=True)
         error = None
@@ -173,19 +184,40 @@ class HFPolicy:
             message = parse_tools(text, self.config['family'], tools)
         except (ValueError, KeyError, TypeError) as caught:
             error = str(caught); message = {'role': 'assistant', 'content': text}
+        sample = {'policy_version': self.version, 'prompt_ids': prompt_ids, 'completion_ids': ids,
+                'completion_mask': [1] * len(ids), 'old_logprobs': None, 'reference_logprobs': None,
+                'scoring_pending': True, 'reference_requested': reference, 'scoring_seconds': None,
+                'raw': raw, 'message': message, 'parse_error': error, 'sampling_seed': seed,
+                'eos_reached': bool(ids and ids[-1] in self.stop_ids), 'generation_seconds': generation_seconds}
+        if not defer_scoring:
+            self.score_sample(sample)
+        # Deferred samples report action-ready latency, excluding later scoring.
+        # The default synchronous path retains its previous end-to-end meaning.
+        sample['inference_seconds'] = time.monotonic()-started
+        return sample
+
+    def score_sample(self, sample):
+        """Score saved tokens against the unchanged sampling policy, outside play."""
+        import torch
+        if sample['policy_version'] != self.version:
+            raise ValueError('Cannot score tokens with a different policy version')
+        if sample.get('scoring_pending') is not True:
+            raise ValueError('Sample likelihoods are already scored')
+        started = time.monotonic()
+        self.model.eval()
         with torch.no_grad():
-            old, values = completion_statistics(self.model, prompt_ids, ids, self.value_head)
+            old, values = completion_statistics(self.model, sample['prompt_ids'], sample['completion_ids'], self.value_head)
             old = old.cpu().tolist()
             values = None if values is None else float(values.detach().cpu())
             ref = None
-            if reference:
+            if sample['reference_requested']:
                 with self.model.disable_adapter():
-                    ref = completion_logprobs(self.model, prompt_ids, ids).cpu().tolist()
-        return {'policy_version': self.version, 'prompt_ids': prompt_ids, 'completion_ids': ids,
-                'completion_mask': [1] * len(ids), 'old_logprobs': old, 'reference_logprobs': ref,
-                **({'old_value': values} if values is not None else {}),
-                'raw': raw, 'message': message, 'parse_error': error, 'sampling_seed': seed,
-                'eos_reached': bool(ids and ids[-1] in self.stop_ids), 'inference_seconds': time.monotonic()-started}
+                    ref = completion_logprobs(self.model, sample['prompt_ids'], sample['completion_ids']).cpu().tolist()
+        # Publish only a complete score; a failed reference pass remains pending.
+        sample.update(old_logprobs=old, reference_logprobs=ref, scoring_pending=False,
+                      scoring_seconds=time.monotonic()-started)
+        if values is not None:
+            sample['old_value'] = values
 
     def save(self, directory):
         self.model.save_pretrained(directory)
