@@ -38,6 +38,9 @@ export type WorldState = {
 export type Log = (type: string, data: unknown) => void
 export type GamePort = {
   signal: AbortSignal
+  actionSignal?(): AbortSignal
+  waitUntilReady?(signal: AbortSignal): Promise<void>
+  globalProgress?(finalize?: boolean): unknown
   observe(): WorldState
   navigationProbe?(): unknown
   recoverNavigation?(mode: 'shore' | 'backtrack', target: Position | null, signal: AbortSignal): Promise<unknown>

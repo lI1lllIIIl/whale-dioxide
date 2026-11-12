@@ -130,7 +130,7 @@ export async function callTool(game: GamePort, scheduler: Scheduler, id: string,
       }
       taskSignal.throwIfAborted()
       return { result, before, after: game.observe() }
-    }, !['observe', 'inspect_inventory', 'handoff', 'find_blocks', 'navigate'].includes(name))
+    })
   } catch (error) {
     return { call_id: id, tool: name, status: signal.aborted ? 'cancelled' : 'failed',
       started_at: new Date().toISOString(), elapsed_ms: 0, error: failure(error) }

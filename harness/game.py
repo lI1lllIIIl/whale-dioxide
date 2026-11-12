@@ -1,81 +1,238 @@
-"""Async JSONL client for the existing TypeScript game executor. No world reset."""
+"""Async client for local and remote standard Agent API sessions."""
 import asyncio
-import json
 from pathlib import Path
-import uuid
-from .runner import TransportError
+import os
+import re
+import time
+from urllib.parse import urlsplit
+from .game_progress import GameProgress
+from .game_tools import TOOLS, execute, inventory_counts, point, stamped
+from .runner import HarnessError, TransportError
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class GameClient:
-    def __init__(self, process, stderr, timeout=310):
-        self.process, self.stderr, self.timeout = process, stderr, timeout
+    def __init__(self, process, stderr, client, base_url, timeout=310):
+        self.process, self.stderr, self.client = process, stderr, client
+        self.base_url, self.timeout = base_url, timeout
         self.lock = asyncio.Lock()
         self.closed = False
+        self.connected = False
+        self.tracker = GameProgress()
 
     @classmethod
-    async def start(cls, config_path, events_path, timeout=310):
-        stderr = Path(events_path).open('x')
+    async def start(cls, config_path, events_path, timeout=310, *, local_only=False):
         try:
-            process = await asyncio.create_subprocess_exec('node', str(ROOT/'src/environment/worker.ts'), str(config_path),
-                cwd=ROOT, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=1000000)
-        except BaseException:
-            stderr.close()
+            from httpx import AsyncClient
+        except ModuleNotFoundError as error:
+            if error.name != 'httpx':
+                raise
+            # The pinned survival-training environment uses the httpx2 fork.
+            from httpx2 import AsyncClient
+        if not local_only and (base_url := os.environ.get('AIMC_GAME_API_URL')):
+            url = urlsplit(base_url)
+            if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
+                    or url.query or url.fragment or not url.path.rstrip('/').endswith('/api/v1')):
+                raise TransportError('invalid_endpoint', 'Set AIMC_GAME_API_URL to a full HTTP(S) /api/v1 base URL')
+            token = os.environ.get('AIMC_GAME_API_TOKEN')
+            headers = {'Authorization': f'Bearer {token}'} if token else {}
+            return cls(None, None, AsyncClient(headers=headers, follow_redirects=False, trust_env=False),
+                       base_url.rstrip('/'), timeout)
+        stderr = Path(events_path).open('x')
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec('node', str(ROOT/'src/environment/http.ts'),
+                str(Path(config_path).resolve()), '0', cwd=ROOT,
+                stdout=asyncio.subprocess.PIPE, stderr=stderr)
+            address = (await asyncio.wait_for(process.stdout.readline(), 15)).decode().strip()
+            match = re.fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})/api/v1', address)
+            if not match or int(match[1]) > 65535:
+                raise TransportError('game_transport', 'Game HTTP service did not start; inspect game-events.jsonl')
+            client = AsyncClient(follow_redirects=False, trust_env=False)
+            return cls(process, stderr, client, address, timeout)
+        except BaseException as error:
+            try:
+                if process is not None:
+                    await cls._reap(process)
+            finally:
+                stderr.close()
+            if isinstance(error, (asyncio.CancelledError, TransportError)):
+                raise
+            raise TransportError('game_transport', 'Could not start the game HTTP service; inspect game-events.jsonl') from error
+
+    async def _request(self, method, path, body=None):
+        response = await asyncio.wait_for(self.client.request(method, self.base_url + path,
+            json=body, timeout=self.timeout), self.timeout)
+        payload = response.json()
+        if response.status_code == 200 and isinstance(payload, dict) and payload.get('ok') is True and 'result' in payload:
+            return payload['result']
+        error = payload.get('error') if isinstance(payload, dict) else None
+        if isinstance(error, dict) and isinstance(error.get('code'), str):
+            fatal = response.status_code in (401, 403, 404) or error['code'] in (
+                'not_connected', 'session_invalid', 'unknown_api', 'unauthorized', 'forbidden',
+            )
+            error_type = TransportError if fatal else HarnessError
+            issue = error_type(error['code'], str(error.get('message', 'Game HTTP request failed')))
+            issue.details = {key: value for key, value in error.items() if key not in ('code', 'message')}
+            raise issue
+        raise TransportError('game_transport', f'Invalid game HTTP response (HTTP {response.status_code})')
+
+    async def _post(self, path, **body):
+        return await self._request('POST', path, body)
+
+    async def _ready(self):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            status = await self._request('GET', '/status')
+            if status.get('ready'):
+                return status
+            if time.monotonic() >= deadline:
+                raise TransportError('not_ready', 'Game did not become ready before the deadline')
+            await asyncio.sleep(.5)
+
+    async def _observe(self):
+        status = await self._request('GET', '/status')
+        inventory = await self._request('GET', '/inventory')
+        entities = (await self._post('/get_entities', radius=24))['entities']
+        return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
+                'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
+                'inventory_items': inventory['items'], 'empty_slots': inventory['empty_slots'],
+                'held_item': (inventory['held'] or {}).get('name'),
+                'nearby_entities': [{**entity, 'position': point(entity['pos']),
+                                     'category': 'Hostile mobs' if entity['type'] == 'hostile' else entity['type'],
+                                     'attackable': entity['type'] in ('hostile', 'animal')}
+                                    for entity in entities[:16]]}
+
+    async def _progress(self, *, baseline=False, finalize=False):
+        tracker = self.tracker
+        cursor = tracker.cursor
+        events = []
+        while True:
+            batch = await self._post('/events', since=cursor, limit=500)
+            events.extend(batch['events'])
+            next_cursor = batch['last_seq']
+            if not batch.get('has_more'):
+                cursor = next_cursor
+                break
+            if next_cursor <= cursor:
+                raise TransportError('game_transport', 'Invalid event pagination cursor')
+            cursor = next_cursor
+        status = await self._request('GET', '/status')
+        inventory = inventory_counts(await self._request('GET', '/inventory'))
+        try:
+            result = await self._post('/advancements', status='completed', include_recipes=False)
+            advancements = result['advancements'] if result.get('ready', True) else []
+        except HarnessError as error:
+            if error.code != 'not_ready':
+                raise
+            advancements = []
+        progress = tracker.update(status, inventory, events, advancements, baseline=baseline, finalize=finalize)
+        tracker.cursor = cursor
+        return progress
+
+    async def _step(self, call_id, tool, args):
+        start = time.monotonic()
+        result = dict(call_id=call_id, tool=tool, started_at=stamped())
+        try:
+            value = await execute(self, tool, args)
+        except TransportError:
             raise
-        return cls(process, stderr, timeout)
+        except HarnessError as error:
+            result.update(status='failed', error={'code': error.code, 'message': str(error),
+                                                 'details': getattr(error, 'details', {})})
+        else:
+            result.update(status='succeeded', data={'result': value})
+        return {**result, 'elapsed_ms': round((time.monotonic() - start) * 1000)}
 
     async def rpc(self, method, **arguments):
         async with self.lock:
-            if self.closed or self.process.returncode is not None:
-                raise TransportError('game_transport', 'Game worker is closed')
+            if self.closed:
+                if method == 'close':
+                    return {'closed': True}
+                raise TransportError('game_transport', 'Game HTTP service is closed')
+            if method == 'close':
+                return await self._close_locked()
             try:
-                request_id = uuid.uuid4().hex
-                self.process.stdin.write((json.dumps({'id': request_id, 'method': method, **arguments}, allow_nan=False)+'\n').encode())
-                await self.process.stdin.drain()
-                line = await asyncio.wait_for(self.process.stdout.readline(), self.timeout)
-                result = json.loads(line)
-                if result.get('id') != request_id or 'error' in result or 'result' not in result:
-                    raise TransportError('game_rpc_error', 'Game RPC failed; inspect game-events.jsonl')
-                return result['result']
+                if self.process is not None and self.process.returncode is not None:
+                    raise TransportError('game_transport', 'Game HTTP service exited')
+                if method == 'spec':
+                    return {'tools': TOOLS}
+                if method == 'connect':
+                    await self._post('/connect')
+                    self.connected = True
+                    await self._ready()
+                    await self._progress(baseline=True)
+                    return {'observation': await self._observe()}
+                if method == 'observe':
+                    return await self._observe()
+                if method == 'progress':
+                    return await self._progress(**arguments)
+                if method == 'step':
+                    return await self._step(**arguments)
+                raise ValueError('Unknown game operation')
             except BaseException as error:
-                # A cancelled/timed-out RPC must not leave an action running or a stale reply queued.
-                await self._terminate()
+                # A failed transport may have delivered the mutation.
+                try:
+                    if self.process is None and self.connected:
+                        for path in ('/stop', '/disconnect'):
+                            try:
+                                await asyncio.wait_for(self._post(path), 5)
+                            except Exception:
+                                pass
+                finally:
+                    await self._terminate()
                 if isinstance(error, (asyncio.CancelledError, TransportError)):
                     raise
-                raise TransportError('game_transport', 'Game RPC channel failed; session closed') from error
+                if isinstance(error, HarnessError):
+                    raise TransportError(error.code, str(error)) from error
+                raise TransportError('game_transport', 'Game HTTP request failed; session closed') from error
+
+    @staticmethod
+    async def _reap(process):
+        if process.returncode is not None:
+            return
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
 
     async def _terminate(self):
         if self.closed:
             return
         self.closed = True
-        if self.process.returncode is None:
-            try:
-                self.process.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(self.process.wait(), 5)
-            except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
-        self.stderr.close()
+        try:
+            if self.process is not None:
+                await self._reap(self.process)
+        finally:
+            if self.stderr is not None:
+                self.stderr.close()
+            await self.client.aclose()
+
+    async def _close_locked(self):
+        try:
+            if self.connected and (self.process is None or self.process.returncode is None):
+                await asyncio.wait_for(self._request('POST', '/disconnect', {}), 5)
+            return {'closed': True}
+        finally:
+            await self._terminate()
 
     async def close(self):
-        if not self.closed:
-            try:
-                await asyncio.wait_for(self.rpc('close'), 5)
-            finally:
-                await self._terminate()
+        await self.rpc('close')
 
     async def observe(self):
         return await self.rpc('observe')
 
-    async def probe(self):
-        return await self.rpc('navigation_probe')
-
-    async def recover(self, mode, target=None):
-        return await self.rpc('recover', call_id=uuid.uuid4().hex, mode=mode, target=target)
+    async def progress(self, finalize=False):
+        return await self.rpc('progress', finalize=finalize)
 
     async def execute(self, call, args):
         return await self.rpc('step', call_id=call['id'], tool=call['function']['name'], args=args)

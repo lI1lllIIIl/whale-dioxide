@@ -1,0 +1,87 @@
+"""Regression coverage for model-tool adapters versus Agent API v1.3 inputs."""
+import copy
+import importlib.util
+import json
+import unittest
+
+from harness.game_tools import BY_NAME, TOOLS, execute, validate
+from harness.model import ChatModel
+from harness.runner import HarnessError
+from scripts.local_model_server import parse_tools
+
+
+class RecordingAPI:
+    def __init__(self):
+        self.requests=[]
+
+    async def _post(self,path,**body):
+        self.requests.append((path,copy.deepcopy(body)))
+        return dict(pos=[body.get('x',0),body.get('y',100),body.get('z',0)]) if path=='/move_to' else dict(killed=False,fired=True)
+
+
+class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_observed_fractional_coordinates_reach_http_unchanged(self):
+        game=RecordingAPI()
+        position=dict(x=.5,y=100,z=.5)
+        result=await execute(game,'navigate',dict(position=position,range=1))
+        self.assertEqual(game.requests,[('/move_to',dict(x=.5,y=100,z=.5,range=1))])
+        self.assertEqual(result['position'],position)
+        await execute(game,'navigate',dict(position=dict(x=8.4,y=100,z=7.6),range=10))
+        self.assertEqual(game.requests[-1],('/move_to',dict(x=8.4,y=100,z=7.6,range=10)))
+
+    async def test_horizontal_navigation_and_api_defaults_are_not_filled_or_truncated(self):
+        game=RecordingAPI()
+        await execute(game,'navigate',dict(position=dict(x=-2.7,z=8.4)))
+        self.assertEqual(game.requests,[('/move_to',dict(x=-2.7,z=8.4))])
+        await execute(game,'attack_entity',dict(entity_id=7))
+        self.assertEqual(game.requests[-1],('/attack',dict(entity_id=7)))
+
+    async def test_native_combat_controls_are_validated_and_forwarded(self):
+        game=RecordingAPI();native=[dict(type='function',function=tool) for tool in TOOLS]
+        message=parse_tools('<tool_call><function=attack_entity><parameter=entity_id>7</parameter><parameter=stop_on>["hurt", "death"]</parameter><parameter=timeout>2500</parameter></function></tool_call>','qwen35',native)
+        args=json.loads(message['tool_calls'][0]['function']['arguments'])
+        await execute(game,'attack_entity',args)
+        self.assertEqual(game.requests[-1],('/attack',dict(entity_id=7,stop_on=['hurt','death'],timeout=2500)))
+        await execute(game,'ranged_attack_at',dict(position=dict(x=1.5,y=65.5,z=-3.7),weapon='bow',stop_on=['hurt','death'],timeout=3000))
+        self.assertEqual(game.requests[-1],('/shoot',dict(pos=[1.5,65.5,-3.7],weapon='bow',stop_on=['hurt','death'],timeout=3000)))
+        await execute(game,'navigate',dict(position=dict(x=2.5,z=3.5),stop_on=['death'],timeout=5000))
+        self.assertEqual(game.requests[-1],('/move_to',dict(x=2.5,z=3.5,stop_on=['death'],timeout=5000)))
+
+    async def test_bad_types_unknown_parameters_and_block_coordinates_still_reject(self):
+        game=RecordingAPI()
+        bad=[('navigate',dict(position=dict(x=.5))),
+             ('navigate',dict(position=dict(x=True,z=1))),
+             ('navigate',dict(position=dict(x=float('nan'),z=1))),
+             ('navigate',dict(position=dict(x=1,z=1),range=float('inf'))),
+             ('navigate',dict(position=dict(x=1,z=1),range=129)),
+             ('navigate',dict(position=dict(x=1,z=1),typo=3)),
+             ('attack_entity',dict(entity_id=7,timeout=0)),
+             ('attack_entity',dict(entity_id=7,timeout=True)),
+             ('attack_entity',dict(entity_id=7,stop_on='hurt')),
+             ('attack_entity',dict(entity_id=7,stop_on=['unknown'])),
+             ('attack_entity',dict(entity_id=7,min_health=5)),
+             ('interact',dict(position=dict(x=.5,y=100,z=.5)))]
+        for name,args in bad:
+            with self.subTest(name=name,args=args),self.assertRaises(HarnessError):
+                await execute(game,name,args)
+        self.assertEqual(game.requests,[])
+
+    @unittest.skipUnless(importlib.util.find_spec('httpx'),'HTTP transport dependency unavailable')
+    async def test_model_request_does_not_claim_strict_output_for_optional_controls(self):
+        import httpx
+        requests=[]
+        async def respond(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200,json=dict(choices=[dict(message=dict(role='assistant',content='done'))]))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+            client=ChatModel(dict(endpoint_env='E',model_env='M',api_key_env='K',timeout_ms=1000,max_completion_tokens=50),
+                             env=dict(E='https://model.test/v1/chat/completions',M='test'),client=transport)
+            await client.complete([dict(role='user',content='test')],[BY_NAME['observe'],BY_NAME['navigate'],BY_NAME['attack_entity']])
+        tools={tool['function']['name']:tool['function'] for tool in requests[0]['tools']}
+        self.assertTrue(tools['observe']['strict'])
+        self.assertFalse(tools['navigate']['strict'])
+        self.assertFalse(tools['attack_entity']['strict'])
+        self.assertEqual(tools['attack_entity']['parameters']['required'],['entity_id'])
+
+
+if __name__=='__main__':unittest.main()

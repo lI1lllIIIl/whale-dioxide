@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
+import { test } from 'node:test'
+import { Vec3 } from 'vec3'
+import type { Bot } from 'mineflayer'
+import { readConfig } from '../src/config.ts'
+import { AgentAdvancements } from '../src/environment/http-advancements.ts'
+import { AgentEvents } from '../src/environment/http-observe.ts'
+import { createAgentHttpServer } from '../src/environment/http.ts'
+import type { MineflayerGame } from '../src/environment/mineflayer.ts'
+
+test('hurt attribution uses projectile owner packets and never a nearby-hostile guess', () => {
+  const attacker = { id: 2, name: 'skeleton', type: 'hostile', position: new Vec3(3, 64, 0) }
+  const bot = Object.assign(new EventEmitter(), {
+    entity: { id: 1, position: new Vec3(0, 64, 0) }, health: 20,
+    entities: { 2: attacker }, _client: new EventEmitter(),
+  })
+  const events = new AgentEvents()
+  events.attach(bot as unknown as Bot, () => {})
+  bot._client.emit('damage_event', { entityId: 1, sourceCauseId: 3, sourceDirectId: 99, sourceTypeId: 0 })
+  bot.health = 18; bot.emit('health')
+  bot.health = 16; bot.emit('health')
+  const hurts = events.read({ since: 0, limit: 20 }).events.filter(event => event.type === 'hurt')
+  assert.equal(hurts[0].monster_damage, true)
+  assert.equal((hurts[0].damage_sources as { responsible_entity_id: number }[])[0].responsible_entity_id, 2)
+  assert.equal(hurts[1].monster_damage, null)
+  assert.equal((hurts[1].likely_attacker as { id: number }).id, 2)
+})
+
+test('Agent API routes visible block coordinates into dig and handles concurrent stop', async () => {
+  const target = new Vec3(2, 64, 1)
+  const buried = new Vec3(3, 64, 1)
+  const anvil = new Vec3(1, 64, 0)
+  type Window = NonNullable<Bot['currentWindow']>
+  const anvilWindow = { type: 'minecraft:anvil', slots: Array(39).fill(null), inventoryStart: 3, inventoryEnd: 39 } as Window
+  const names: string[] = []
+  const log = { name: 'oak_log', type: 1, transparent: false, diggable: true, hardness: 2,
+    getProperties: () => ({ axis: 'y' }), canHarvest: () => true }
+  let sneaking = false
+  const chats: string[] = []
+  let navigations = 0
+  const bot = Object.assign(new EventEmitter(), {
+    entity: { position: new Vec3(0, 64, 0), onGround: true },
+    inventory: { slots: Array(46).fill(null) },
+    health: 20, game: {}, time: {}, experience: {}, entities: {}, currentWindow: null as Window | null,
+    pathfinder: { goto: async () => { navigations++ } },
+    world: { raycast: () => ({ position: anvil }) },
+    _client: Object.assign(new EventEmitter(), { write: (_packet: string, value: { name: string }) => { names.push(value.name) } }),
+    supportFeature: () => false,
+    getControlState: () => sneaking,
+    setControlState: (_key: string, value: boolean) => { sneaking = value },
+    chat: (message: string) => chats.push(message),
+    registry: { blocksByName: { oak_log: { id: 1 } }, blocks: {} },
+    blockAt: (point: Vec3) => {
+      if (point.floored().equals(anvil)) return { ...log, name: 'anvil', position: anvil }
+      if (point.equals(target) || point.equals(buried)) return { ...log, position: point }
+      return point.equals(target.offset(0, 1, 0)) ? { transparent: true } : null
+    },
+    openBlock: async () => { bot.currentWindow = anvilWindow; return anvilWindow },
+    closeWindow: async () => { bot.currentWindow = null },
+    findBlocks: (options: { matching: (block: unknown) => boolean; useExtraInfo: (block: unknown) => boolean }) =>
+      [target, buried].filter(point => options.matching(bot.blockAt(point)) && options.useExtraInfo(bot.blockAt(point))),
+  })
+  const controller = new AbortController()
+  let pending = false
+  let stopCalls = 0
+  let onStart = () => {}
+  const advancements = new AgentAdvancements()
+  const session = {
+    bot, advancements, blockInReach: (point: Vec3) => bot.blockAt(point), alive: true, ready: true, signal: controller.signal,
+    actionSignal: () => controller.signal,
+    check: (signal: AbortSignal) => signal.throwIfAborted(),
+    stop: () => { stopCalls++; sneaking = false },
+    disconnect: () => controller.abort(),
+    digAt: async (position: { x: number; y: number; z: number }, collect: boolean, signal: AbortSignal) => {
+      assert.deepEqual(position, { x: 2, y: 64, z: 1 })
+      assert.equal(collect, true)
+      if (pending) {
+        await new Promise<void>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          onStart()
+        })
+      }
+      bot.inventory.slots[9] = { name: 'oak_log', count: 1 }
+      return { dug: 'oak_log', gained: { oak_log: 1 } }
+    },
+  } as unknown as MineflayerGame
+  const config = await readConfig('configs/text-smoke.json')
+  config.runtime.tool_timeout_ms = 1000
+  const { server } = createAgentHttpServer(config, () => {}, async () => session)
+  function request(method: string, path: string, body?: unknown, host = '127.0.0.1:8080'): Promise<{ status: number; payload: any }> {
+    const incoming = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), {
+      method, url: `/api/v1/${path}`, headers: { host },
+    })
+    return new Promise(resolve => {
+      let status = 0
+      server.emit('request', incoming, {
+        writeHead: (value: number) => { status = value },
+        end: (json: string) => resolve({ status, payload: JSON.parse(json) }),
+      })
+    })
+  }
+  assert.equal((await request('POST', 'connect', {}, 'external.example')).status, 403)
+  assert.equal((await request('GET', 'aimc/tools')).status, 404)
+  assert.equal((await request('GET', 'status')).payload.error.code, 'not_connected')
+  assert.equal((await request('POST', 'connect')).payload.ok, true)
+  const navigate = { x: 0, y: 64, z: 0, range: 1 }
+  assert.equal((await request('POST', 'move_to', navigate)).payload.ok, true)
+  assert.equal(navigations, 1)
+  assert.equal((await request('GET', 'status')).payload.result.ready, true)
+  const { blocks } = (await request('POST', 'find_blocks', { types: ['oak_log'] })).payload.result
+  assert.deepEqual(blocks.map((block: { pos: number[] }) => block.pos), [[2, 64, 1]])
+  assert.deepEqual((await request('POST', 'get_block', { pos: blocks[0].pos })).payload.result, {
+    name: 'oak_log', pos: [2, 64, 1], properties: { axis: 'y' }, diggable: true, hardness: 2, harvest_tool_ok: true,
+  })
+  assert.equal((await request('POST', 'get_block', { pos: [0, 64, 0] })).payload.error.code, 'not_loaded')
+  assert.deepEqual((await request('POST', 'get_entities', { types: ['hostile'] })).payload.result.entities, [])
+  assert.equal((await request('POST', 'advancements')).payload.error.code, 'not_ready')
+  advancements.update({ advancementMapping: [{ key: 'minecraft:story/root', value: { requirements: [['table']] } }],
+    progressMapping: [{ key: 'minecraft:story/root', value: [{ criterionIdentifier: 'table', criterionProgress: 123n }] }] })
+  assert.equal((await request('POST', 'advancements', { status: 'completed' })).payload.result.advancements[0].completed_at, 123)
+  assert.equal((await request('POST', 'chat', { message: ' /give player diamond' })).payload.error.code, 'bad_args')
+  assert.equal((await request('POST', 'chat', { message: 'hello' })).payload.result.sent, true)
+  assert.equal((await request('POST', 'chat', { message: 'hello again' })).payload.error.code, 'rate_limited')
+  assert.deepEqual(chats, ['hello'])
+  bot.emit('messagestr', 'hello')
+  bot.health = 18
+  bot.emit('health')
+  const first = (await request('GET', 'events?since=0&limit=1')).payload.result
+  assert.equal(first.events[0].type, 'spawn')
+  assert.equal(first.has_more, true)
+  const second = (await request('POST', 'events?since=0&limit=1', { since: first.last_seq, limit: 2 })).payload.result
+  assert.deepEqual(second.events.map((event: { type: string }) => event.type), ['chat', 'hurt'])
+  assert.equal(second.events[1].damage, 2)
+  assert.equal((await request('POST', 'dig', { pos: [2, 64] })).payload.error.code, 'bad_args')
+  assert.equal((await request('POST', 'dig', { pos: blocks[0].pos })).payload.result.gained.oak_log, 1)
+  assert.equal((await request('GET', 'inventory')).payload.result.items[0].name, 'oak_log')
+  const window = await request('POST', 'window/view', { target: { pos: anvil.toArray() } })
+  assert.equal(window.payload.result.window, 'anvil')
+  assert.deepEqual(window.payload.result.sections, { input: [], material: [], output: [] })
+  assert.equal(bot.currentWindow, null)
+  const partial = await request('POST', 'window/act', { pos: anvil.toArray(), ops: [
+    { op: 'text', value: 'test' }, { op: 'take', from: 'output', count: 1 },
+  ] })
+  assert.equal(partial.payload.error.code, 'missing_item')
+  assert.equal(partial.payload.error.failed_op, 1)
+  assert.deepEqual(partial.payload.error.done, [{ op: 'text', value: 'test' }])
+  assert.deepEqual(names, ['test'])
+  assert.equal(bot.currentWindow, null)
+  pending = true
+  const started = new Promise<void>(resolve => { onStart = resolve })
+  const dig = request('POST', 'dig', { pos: blocks[0].pos })
+  await started
+  assert.equal((await request('GET', 'status')).payload.result.busy, 'dig')
+  assert.equal((await request('POST', 'dig', { pos: blocks[0].pos })).payload.error.code, 'busy')
+  assert.equal((await request('POST', 'move_to', navigate)).payload.error.code, 'busy')
+  assert.equal((await request('POST', 'posture', { sneak: true })).payload.result.sneaking, true)
+  assert.equal(sneaking, true)
+  assert.equal((await request('POST', 'stop')).payload.result.stopped, true)
+  assert.equal((await dig).payload.error.interrupted_by, 'stop')
+  assert.equal(stopCalls, 1)
+  assert.equal(sneaking, true)
+  assert.equal((await request('GET', 'status')).payload.result.busy, null)
+  assert.equal((await request('POST', 'disconnect')).payload.ok, true)
+  assert.equal((await request('POST', 'connect')).payload.error.code, 'reconnect_cooldown')
+})

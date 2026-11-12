@@ -10,6 +10,8 @@ import { arrowSolution, crossbowState, rangedVolley, type RangedWeapon } from '.
 import type { Config } from '../config.ts'
 import { itemKey, itemView, slotViews, moveSlots, swapSlots, transferTargets, storeCraftCursor, type SlotPort } from './inventory.ts'
 import { findDryShore } from './recovery.ts'
+import { GlobalProgressTracker } from './global-progress.ts'
+import { AgentAdvancements } from './http-advancements.ts'
 
 const vec = (p: Position) => new Vec3(p.x, p.y, p.z)
 const plain = (p: Position): Position => ({ x: p.x, y: p.y, z: p.z })
@@ -26,6 +28,10 @@ export class MineflayerGame implements GamePort {
   ticks = 0
   ready = false
   combatActive = false
+  alive = true
+  life = new AbortController()
+  progress = new GlobalProgressTracker()
+  advancements = new AgentAdvancements()
   known = new Map<string, { dimension: string; position: Position }>()
   log: Log
   radius: number
@@ -35,7 +41,7 @@ export class MineflayerGame implements GamePort {
     this.radius = config.observation.radius
     this.bot = mineflayer.createBot({
       host: config.server.host, port: config.server.port, username: config.server.username,
-      version: config.server.version, auth: config.server.auth, respawn: false, logErrors: false,
+      version: config.server.version, auth: config.server.auth, respawn: config.runtime.respawn_on_death ?? false, logErrors: false,
     })
     const bot = this.bot
     bot.loadPlugin(pathfinderPlugin.pathfinder)
@@ -48,7 +54,30 @@ export class MineflayerGame implements GamePort {
     bot.on('error', error => abort('connection_error', error.message))
     bot.on('kicked', () => abort('kicked', 'Server rejected or removed the bot'))
     bot.on('end', () => abort('disconnected', 'Game connection ended'))
-    bot.on('death', () => abort('death', 'Bot died; automatic respawn is disabled'))
+    bot._client.on('advancements', packet => {
+      this.progress.advancement(packet as any)
+      this.advancements.update(packet)
+      this.log('advancement_update', {
+        reset: packet.reset,
+        advancements: packet.progressMapping?.map((entry: any) => entry.key) ?? [],
+      })
+    })
+    bot.on('death', () => {
+      this.progress.death(this.inventory(), bot.game.dimension, plain(bot.entity.position))
+      if (!config.runtime.respawn_on_death) return abort('death', 'Bot died; automatic respawn is disabled')
+      this.alive = false
+      this.life.abort(new ActionError('death', 'Bot died; action stopped and respawn is pending', {
+        death_position: plain(bot.entity.position), death_dimension: bot.game.dimension, recovery_seconds: 300,
+      }))
+      this.stop()
+      this.log('environment_event', { code: 'death', message: 'Bot died; respawning', tick: this.ticks })
+    })
+    bot.on('spawn', () => {
+      if (this.alive) return
+      this.alive = true
+      this.life = new AbortController()
+      this.log('environment_event', { code: 'respawn', message: 'Bot respawned', tick: this.ticks })
+    })
     let previousHealth: number | null = null
     bot.on('health', () => {
       this.log('health', { health: bot.health, food: bot.food, tick: this.ticks })
@@ -115,6 +144,18 @@ export class MineflayerGame implements GamePort {
     return counts
   }
 
+  actionSignal() { return this.life.signal }
+
+  async waitUntilReady(signal: AbortSignal) {
+    if (this.alive && this.bot.health > 0) return
+    await once(this.bot, 'spawn', { signal })
+  }
+
+  globalProgress(finalize = false) {
+    this.progress.observe(this.inventory())
+    return this.progress.snapshot(finalize)
+  }
+
   inspectInventory() {
     const bot = this.bot
     return { inventory_slots: slotViews(bot.inventory.slots, 0, bot.inventory.slots.length, true),
@@ -127,6 +168,7 @@ export class MineflayerGame implements GamePort {
     const bot = this.bot
     if (!bot.entity || !this.ready) throw new ActionError('not_ready', 'Bot has not finished spawning')
     const now = new Date().toISOString()
+    this.progress.observe(this.inventory())
     const known: WorldState['known_blocks'] = []
     for (const [key, entry] of this.known) {
       if (entry.dimension !== bot.game.dimension) { this.known.delete(key); continue }
@@ -277,7 +319,7 @@ export class MineflayerGame implements GamePort {
     if (this.bot.usingHeldItem) throw new ActionError('item_in_use', 'Finish using the held item before manipulating inventory')
   }
 
-  private slotPort(window: Bot['inventory'], signal: AbortSignal): SlotPort {
+  slotPort(window: Bot['inventory'], signal: AbortSignal): SlotPort {
     const active = () => {
       this.check(signal)
       if ((this.bot.currentWindow ?? this.bot.inventory) !== window) throw new ActionError('effect_unconfirmed', 'Inventory window changed during operation')
@@ -407,26 +449,94 @@ export class MineflayerGame implements GamePort {
       if (bot.blockAt(block.position)?.type === block.type) throw new ActionError('effect_unconfirmed', 'Target block was not changed')
       // A broken block can throw its item beyond the block's pickup radius.
       // Follow the matching observed drop, rather than only the former block position.
-      if (gained() <= before) {
-        const deadline = Date.now() + 5000
-        let drop: (typeof bot.entities)[number] | undefined
-        while (gained() <= before && !drop && Date.now() < deadline) {
-          this.check(signal)
-          drop = Object.values(bot.entities).filter(entity => {
-            const item = entity.getDroppedItem()
-            return item && drops.includes(item.name) && entity.position.distanceTo(block.position) <= 6
-          }).sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
-          if (!drop) await delay(50, undefined, { signal })
-        }
-        if (drop && gained() <= before) {
-          this.log('pickup_target', { entity_id: drop.id, position: plain(drop.position) })
-          await this.navigate(plain(drop.position.floored()), 0, signal)
-        }
-      }
-      await this.waitUntil(() => gained() > before, signal, 5000)
+      await this.collectDrop(block, drops, () => gained() > before, signal)
     }
     if (gained() < count) throw new ActionError('partial_collection', 'Available blocks did not yield the requested amount', { requested: count, collected: gained(), drops })
     return { collected: gained(), drops }
+  }
+
+  async digAt(position: Position, collect: boolean, signal: AbortSignal, approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>) {
+    this.check(signal)
+    const bot = this.bot
+    const target = vec(position).floored()
+    const readTarget = () => {
+      const block = bot.blockAt(target)
+      if (!block) throw new ActionError('not_loaded', 'The target chunk is not loaded')
+      if (['air', 'cave_air', 'void_air'].includes(block.name)) throw new ActionError('nothing_to_dig', 'Target is air')
+      if (!block.diggable) throw new ActionError('undiggable', 'Target cannot be dug')
+      return block
+    }
+    let block = readTarget()
+    if (approach || !bot.canDigBlock(block)) {
+      try {
+        if (approach) await approach(target, signal)
+        else await this.navigate(target, 3, signal)
+      }
+      catch (error) {
+        this.check(signal)
+        if (error instanceof Error && ['NoPath', 'Timeout'].includes(error.name)) {
+          throw new ActionError(error.name === 'Timeout' ? 'timeout' : 'path_not_found', error.message)
+        }
+        if (error instanceof ActionError && ['target_too_far', 'goal_not_reached'].includes(error.code)) {
+          throw new ActionError('path_not_found', error.message)
+        }
+        throw error
+      }
+      this.check(signal)
+      block = readTarget()
+    }
+    const tool = bot.pathfinder.bestHarvestTool(block)
+    if (tool && bot.heldItem !== tool) await bot.equip(tool, 'hand')
+    this.check(signal)
+    if (!bot.canDigBlock(block)) throw new ActionError('out_of_reach', 'Target cannot be reached')
+    const canHarvest = block.canHarvest(bot.heldItem?.type ?? null)
+    const held = bot.heldItem?.name ?? null
+    const sneaked = bot.getControlState('sneak')
+    const drops = (block.drops ?? []).map(entry => {
+      const drop = typeof entry === 'number' ? entry : entry.drop
+      return bot.registry.items[typeof drop === 'number' ? drop : drop.id]?.name
+    }).filter((name): name is string => Boolean(name))
+    const initial = this.inventory()
+    const started = Date.now()
+    await bot.dig(block)
+    const digMs = Date.now() - started
+    this.check(signal)
+    const changed = bot.blockAt(target)
+    if (!changed) throw new ActionError('not_loaded', 'The target chunk unloaded before the dig could be verified')
+    if (changed.type === block.type) throw new ActionError('effect_unconfirmed', 'Target block was not changed')
+    if (collect && canHarvest && drops.length) {
+      try {
+        await this.collectDrop(block, drops, () => drops.some(name => (this.inventory()[name] ?? 0) > (initial[name] ?? 0)), signal)
+      } catch (error) {
+        this.check(signal)
+        if (!(error instanceof ActionError) || error.code !== 'effect_unconfirmed') throw error
+      }
+    }
+    const gained = Object.fromEntries(Object.entries(this.inventory()).map(([name, count]) => [name, count - (initial[name] ?? 0)] as const)
+      .filter(([, count]) => count > 0))
+    return { dug: block.name, dig_ms: digMs, tool: held, gained, sneaked,
+      ...(!canHarvest ? { warning: 'No suitable harvesting tool' } : {}) }
+  }
+
+  private async collectDrop(block: NonNullable<ReturnType<Bot['blockAt']>>, drops: string[], pickedUp: () => boolean, signal: AbortSignal) {
+    const bot = this.bot
+    if (!pickedUp()) {
+      const deadline = Date.now() + 5000
+      let drop: (typeof bot.entities)[number] | undefined
+      while (!pickedUp() && !drop && Date.now() < deadline) {
+        this.check(signal)
+        drop = Object.values(bot.entities).filter(entity => {
+          const item = entity.getDroppedItem()
+          return item && drops.includes(item.name) && entity.position.distanceTo(block.position) <= 6
+        }).sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+        if (!drop) await delay(50, undefined, { signal })
+      }
+      if (drop && !pickedUp()) {
+        this.log('pickup_target', { entity_id: drop.id, position: plain(drop.position) })
+        await this.navigate(plain(drop.position.floored()), 0, signal)
+      }
+    }
+    await this.waitUntil(() => pickedUp(), signal, 5000)
   }
 
   blockInReach(position: Position) {
@@ -592,7 +702,7 @@ export class MineflayerGame implements GamePort {
       return { input: name, item: output, produced: (this.inventory()[output] ?? 0) - before, furnace_position: position }
     } catch (error) {
       // Loading a furnace changes persistent world state even if a later click fails.
-      if (loaded && !signal.aborted) throw new ActionError('effect_unconfirmed', 'Smelting job was interrupted after loading; start a new episode', { cause: String(error) })
+      if (loaded && !signal.aborted) throw new ActionError('effect_unconfirmed', 'Smelting job was interrupted after loading; inspect the furnace and inventory before continuing', { cause: String(error), furnace_position: position })
       throw error
     } finally {
       if (this.bot.currentWindow) await this.bot.closeWindow(this.bot.currentWindow)

@@ -30,7 +30,12 @@ class ChatModel:
             response = await asyncio.wait_for(self.client.post(self.endpoint,
                 headers={'Authorization': 'Bearer ' + self.key} if self.key else {},
                 json={'model': self.model, 'messages': messages,
-                      'tools': [{'type': 'function', 'function': {**tool, 'strict': True}} for tool in tools],
+                      # Strict structured-output schemas require every field.
+                      # Optional Agent API controls use ordinary JSON Schema;
+                      # the game bridge still validates all supplied arguments.
+                      'tools': [{'type': 'function', 'function': {**tool, 'strict':
+                          set(tool['parameters']['required']) == set(tool['parameters']['properties'])}}
+                          for tool in tools],
                       'tool_choice': 'auto', 'parallel_tool_calls': False,
                       'max_completion_tokens': self.options['max_completion_tokens']}, timeout=timeout), timeout)
         except (asyncio.TimeoutError, httpx.TimeoutException) as error:

@@ -9,18 +9,20 @@ const distance = (a: Position, b: Position) => norm({ x: a.x-b.x, y: a.y-b.y, z:
 // Air-only discrete arrow model: move, drag .99, gravity .05 per tick.
 // Reference constants: github.com/Bactrosaurus/projectile-trajectories. This
 // predictor does not model random spread, water or abrupt target acceleration.
-function factors(t: number) {
-  const n = Math.floor(t), q = .99 ** n
-  const sum = (1-q)/.01 + (t-n)*q
-  return { sum, drop: 5*(t-sum) }
+function factors(t: number, gravity: number, drag: number) {
+  const n = Math.floor(t), fraction = t - n
+  if (drag === 1) return { sum: t, drop: gravity * (n * (n - 1) / 2 + fraction * n) }
+  const q = drag ** n
+  const sum = (1 - q) / (1 - drag) + fraction * q
+  return { sum, drop: gravity * (t - sum) / (1 - drag) }
 }
-export function trajectoryPoint(origin: Position, launch: Position, t: number): Position {
-  const { sum, drop } = factors(t)
+export function trajectoryPoint(origin: Position, launch: Position, t: number, gravity = .05, drag = .99): Position {
+  const { sum, drop } = factors(t, gravity, drag)
   return { x: origin.x+launch.x*sum, y: origin.y+launch.y*sum-drop, z: origin.z+launch.z*sum }
 }
-export function arrowSolution(origin: Position, target: Position, velocity: Position, speed: number) {
+export function arrowSolution(origin: Position, target: Position, velocity: Position, speed: number, gravity = .05, drag = .99) {
   const required = (t: number): Position => {
-    const { sum, drop } = factors(t)
+    const { sum, drop } = factors(t, gravity, drag)
     return { x: (target.x+velocity.x*t-origin.x)/sum,
       y: (target.y+velocity.y*t-origin.y+drop)/sum, z: (target.z+velocity.z*t-origin.z)/sum }
   }
@@ -33,8 +35,8 @@ export function arrowSolution(origin: Position, target: Position, velocity: Posi
       }
       const flightTicks = (low+high)/2, launch = required(flightTicks)
       const path = [origin]
-      for (let t=.25; t<flightTicks; t+=.25) path.push(trajectoryPoint(origin, launch, t))
-      path.push(trajectoryPoint(origin, launch, flightTicks))
+      for (let t=.25; t<flightTicks; t+=.25) path.push(trajectoryPoint(origin, launch, t, gravity, drag))
+      path.push(trajectoryPoint(origin, launch, flightTicks, gravity, drag))
       return { launch, flightTicks, path }
     }
     low = high

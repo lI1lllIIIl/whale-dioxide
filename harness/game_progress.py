@@ -1,0 +1,101 @@
+"""Rollout reward from standard advancement, inventory and event responses."""
+import time
+from .game_tools import point
+
+MILESTONES = {
+    'story/root': ('crafting_table', .02), 'story/upgrade_tools': ('stone_pickaxe', .03),
+    'story/iron_tools': ('iron_pickaxe', .05), 'story/obtain_armor': ('iron_armor', .05),
+    'story/shiny_gear': ('diamond_armor', .03), 'nether/root': ('enter_nether', .08),
+    'nether/find_fortress': ('find_fortress', .10), 'nether/obtain_blaze_rod': ('blaze_rod', .10),
+    'story/follow_ender_eye': ('find_stronghold', .14), 'end/kill_dragon': ('kill_dragon', .30),
+}
+STRATEGIC_VALUE = {
+    'blaze_rod': .04, 'blaze_powder': .02, 'ender_pearl': .015, 'ender_eye': .04,
+    'diamond': .01, 'diamond_pickaxe': .05, 'iron_pickaxe': .02, 'diamond_helmet': .03,
+    'diamond_chestplate': .05, 'diamond_leggings': .04, 'diamond_boots': .03, 'iron_helmet': .01,
+    'iron_chestplate': .02, 'iron_leggings': .015, 'iron_boots': .01, 'shield': .015,
+    'obsidian': .005, 'flint_and_steel': .01,
+}
+
+
+class GameProgress:
+    def __init__(self):
+        self.cursor = 0
+        self.started = time.time() * 1000
+        self.credited = {}
+        self.total = 0
+        self.deaths = 0
+        self.pending = None
+        self.last_inventory = {}
+        self.dimension = None
+
+    def update(self, status, inventory, events, advancements, *, baseline=False, finalize=False):
+        changes = []
+        now = time.time() * 1000
+
+        def credit(item, reward, source, **extra):
+            if item in self.credited:
+                return
+            self.credited[item] = None
+            if not baseline:
+                changes.append(dict(kind='milestone', source=source, id=item, weight=reward, **extra))
+
+        def settle(reason):
+            if self.pending:
+                p = self.pending
+                lost = {item: count - p['recovered'].get(item, 0) for item, count in p['before'].items()
+                        if count > p['recovered'].get(item, 0)}
+                loss = min(.25, sum(STRATEGIC_VALUE[item] * count for item, count in lost.items()))
+                if loss:
+                    changes.append(dict(kind='death', component='unrecovered_items', death=self.deaths,
+                                        reason=reason, reward=-loss, lost=lost, death_dimension=p['dimension'],
+                                        death_position=p['position'], estimated=True))
+                self.pending = None
+
+        for event in events:
+            if baseline:
+                continue
+            if event['type'] == 'death':
+                settle('next_death')
+                self.deaths += 1
+                changes.append(dict(kind='death', component='base', death=self.deaths, reward=-.05))
+                self.pending = dict(deadline=event['t'] + 300_000, dimension=self.dimension,
+                                    position=point(event['pos']), recovered={}, before={
+                                        item: self.last_inventory[item] for item in STRATEGIC_VALUE if item in self.last_inventory
+                                    })
+                self.last_inventory = {}
+            if event['type'] == 'pickup':
+                if event['item'] == 'ender_pearl':
+                    credit('ender_pearl', .10, 'pickup')
+                if self.pending and event['t'] <= self.pending['deadline']:
+                    item = event['item']
+                    previous = self.pending['recovered'].get(item, 0)
+                    self.pending['recovered'][item] = min(self.pending['before'].get(item, 0), previous + event['count'])
+
+        for advancement in advancements:
+            identifier = advancement['id']
+            if not identifier.startswith('minecraft:') or identifier[10:] not in MILESTONES:
+                continue
+            item, reward = MILESTONES[identifier[10:]]
+            completed = advancement.get('completed_at')
+            if isinstance(completed, (int, float)) and completed < self.started:
+                self.credited.setdefault(item, None)
+            else:
+                credit(item, reward, 'advancement', advancement=identifier)
+        if inventory.get('ender_pearl', 0):
+            credit('ender_pearl', .10, 'inventory')
+        if status.get('alive'):
+            self.last_inventory = inventory
+            self.dimension = status['dimension']
+        if finalize:
+            settle('rollout_end')
+        elif self.pending and now >= self.pending['deadline']:
+            settle('recovery_budget')
+        recovery = None
+        if self.pending:
+            recovery = dict(death=self.deaths, dimension=self.pending['dimension'], position=self.pending['position'],
+                            seconds_remaining=max(0, (self.pending['deadline'] - now) / 1000))
+        reward = sum(change.get('reward', change.get('weight', 0)) for change in changes)
+        self.total += reward
+        return dict(reward=reward, total_reward=self.total, deaths=self.deaths, completed=list(self.credited),
+                    events=changes, recovery=recovery)

@@ -1,0 +1,206 @@
+"""Model tool registry and compositions over the standard Agent API."""
+from datetime import datetime, timezone
+from math import isfinite
+import asyncio
+import time
+from .runner import HarnessError
+
+
+def obj(**properties):
+    return dict(type='object', properties=properties, required=list(properties), additionalProperties=False)
+
+
+def integer(low, high):
+    return dict(type='integer', minimum=low, maximum=high)
+
+
+def choices(*values):
+    return dict(type='string', enum=list(values))
+
+
+ITEM = dict(type='string', minLength=1, maxLength=80)
+POSITION = obj(x=integer(-30_000_000, 30_000_000), y=integer(-2048, 2048), z=integer(-30_000_000, 30_000_000))
+ENTITY = integer(0, 2_147_483_647)
+AIM_POSITION = obj(**{axis: {**schema, 'type': 'number'} for axis, schema in POSITION['properties'].items()})
+NAV_POSITION = {**AIM_POSITION, 'required': ['x', 'z']}
+ACTION_OPTIONS = {
+    'stop_on': dict(type='array', items=choices('hurt', 'death'),
+                    description='Events that interrupt this action. Omit to use the Agent API default.'),
+    'timeout': {**integer(1, 300_000), 'description': 'Maximum action duration in milliseconds.'},
+}
+FACES = dict(up=(0, 1, 0), down=(0, -1, 0), north=(0, 0, -1), south=(0, 0, 1), east=(1, 0, 0), west=(-1, 0, 0))
+
+
+def tool(name, description, *, required=None, **parameters):
+    schema = obj(**parameters)
+    if required is not None:
+        schema['required'] = list(required)
+    return dict(name=name, description=description, parameters=schema)
+
+
+TOOLS = [
+    tool('observe', 'Read status, inventory and nearby entities.'),
+    tool('inspect_inventory', 'Read inventory stacks, equipment, durability and available space.'),
+    tool('find_blocks', 'Find exposed blocks of one type in loaded terrain.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
+    tool('navigate', 'Move within range of a coordinate. Fractional observed coordinates are accepted; y is optional for horizontal movement. Range defaults to 1.',
+         required=['position'], position=NAV_POSITION, range=dict(type='number', minimum=0, maximum=128, default=1), **ACTION_OPTIONS),
+    tool('collect_blocks', 'Search exposed blocks of one type and dig until count matching drop items have been gained or the candidate budget is exhausted.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
+    tool('craft', 'Craft at least count new items. The game service locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
+    tool('place_block', 'Place at the cell adjacent to the given reference position and face. The game service chooses a valid support.', item=ITEM, reference_position=POSITION, face=choices(*FACES)),
+    tool('place_nearby', 'Automatically place an owned crafting table or furnace nearby.', item=choices('crafting_table', 'furnace')),
+    tool('equip', 'Equip an item by name in the given equipment position.', item=ITEM, slot=choices('hand', 'off-hand', 'head', 'torso', 'legs', 'feet')),
+    tool('interact', 'Interact with a block at a coordinate. Use container tools for storage windows.', position=POSITION),
+    tool('inspect_container', 'Read a chest or barrel contents.', position=POSITION),
+    tool('transfer_container_item', 'Deposit or withdraw items by name from a chest or barrel.', position=POSITION, direction=choices('deposit', 'withdraw'), item=ITEM, count=integer(1, 64)),
+    tool('smelt', 'Put ore and fuel in an empty furnace, then wait for and take the output.', item=choices('raw_iron', 'raw_gold', 'raw_copper'), fuel=choices('coal', 'charcoal'), count=integer(1, 8), furnace_position=POSITION),
+    tool('attack_entity', 'Use standard melee attack, following the target until killed or timed out and collecting drops. Default timeout is 20000 ms and only death interrupts. Set stop_on to ["hurt", "death"] to regain control when damaged and decide whether to retreat.',
+         required=['entity_id'], entity_id=ENTITY, **ACTION_OPTIONS),
+    tool('ranged_attack', 'Fire one shot at an entity. A fired projectile does not confirm a hit. By default only death interrupts; stop_on and timeout are optional.',
+         required=['entity_id', 'weapon'], entity_id=ENTITY, weapon=choices('bow', 'crossbow', 'trident'), **ACTION_OPTIONS),
+    tool('ranged_attack_at', 'Fire one shot at a coordinate. A fired projectile does not confirm a hit. By default only death interrupts; stop_on and timeout are optional.',
+         required=['position', 'weapon'], position=AIM_POSITION, weapon=choices('bow', 'crossbow', 'trident'), **ACTION_OPTIONS),
+]
+BY_NAME = {spec['name']: spec for spec in TOOLS}
+
+
+def validate(schema, value):
+    kind = schema['type']
+    valid = {
+        'object': lambda: isinstance(value, dict) and set(schema.get('required', [])) <= set(value) <= set(schema['properties']),
+        'array': lambda: isinstance(value, list),
+        'string': lambda: isinstance(value, str) and schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', float('inf')),
+        'integer': lambda: type(value) is int and schema['minimum'] <= value <= schema['maximum'],
+        'number': lambda: type(value) in (int, float) and schema['minimum'] <= value <= schema['maximum'] and isfinite(value),
+    }[kind]()
+    if not valid or ('enum' in schema and value not in schema['enum']):
+        raise HarnessError('invalid_arguments', 'Arguments must match the tool schema')
+    if kind == 'object':
+        for key, item in value.items():
+            validate(schema['properties'][key], item)
+    elif kind == 'array':
+        for item in value:
+            validate(schema['items'], item)
+
+
+def point(value):
+    return dict(zip(('x', 'y', 'z'), value, strict=True))
+
+
+def coords(value):
+    return [value[axis] for axis in ('x', 'y', 'z')]
+
+
+def inventory_counts(inventory):
+    counts = {}
+    for stack in inventory['items']:
+        name = stack['name']
+        counts[name] = counts.get(name, 0) + stack['count']
+    return counts
+
+
+def stamped():
+    return datetime.now(timezone.utc).isoformat()
+
+
+async def execute(game, name, args):
+    if name not in BY_NAME:
+        raise HarnessError('unknown_tool', f'Unknown game tool {name}')
+    validate(BY_NAME[name]['parameters'], args)
+    post = game._post
+    if name == 'observe':
+        return await game._observe()
+    if name == 'inspect_inventory':
+        return await game._request('GET', '/inventory')
+    if name == 'find_blocks':
+        found = await post('/find_blocks', types=[args['block']], radius=args['radius'], limit=args['limit'])
+        return [{**block, 'position': point(block['pos'])} for block in found['blocks']]
+    if name == 'navigate':
+        options = {key: value for key, value in args.items() if key != 'position'}
+        result = await post('/move_to', **args['position'], **options)
+        return {**result, 'position': point(result['pos'])}
+    if name == 'collect_blocks':
+        return await collect(post, args)
+    if name == 'craft':
+        result = await post('/craft', **args)
+        return {**result, 'item': result.get('crafted', args['item']), 'produced': result['gained']}
+    if name in ('place_block', 'place_nearby'):
+        body = {'item': args['item']}
+        if name == 'place_block':
+            body['pos'] = [coordinate + offset for coordinate, offset in zip(coords(args['reference_position']), FACES[args['face']])]
+        result = await post('/place', **body)
+        return {**result, 'position': point(result['pos'])}
+    if name == 'equip':
+        return await post('/equip', **args)
+    if name == 'interact':
+        return await post('/interact', pos=coords(args['position']))
+    if name == 'attack_entity':
+        return await post('/attack', **args)
+    if name == 'ranged_attack':
+        return await post('/shoot', **args)
+    if name == 'ranged_attack_at':
+        options = {key: value for key, value in args.items() if key != 'position'}
+        return await post('/shoot', pos=coords(args['position']), **options)
+    if name == 'smelt':
+        return await smelt(game, args)
+    target = {'pos': coords(args['position'])}
+    if name == 'inspect_container':
+        result = await post('/window/view', target=target)
+    else:
+        operation = {'op': 'put', 'to': 'storage'} if args['direction'] == 'deposit' else {'op': 'take', 'from': 'storage'}
+        result = await post('/window/act', target=target, ops=[{**operation, 'item': args['item'], 'count': args['count']}])
+    return {**result, 'position': args['position']}
+
+
+# Common ores and stone drop items with a different name. Other blocks use their own name.
+DROP_ITEMS = {
+    'stone': ('cobblestone', 'stone'), 'deepslate': ('cobbled_deepslate', 'deepslate'),
+    'grass_block': ('dirt', 'grass_block'), 'gravel': ('gravel', 'flint'),
+    **{prefix + ore + '_ore': (drop, prefix + ore + '_ore')
+       for prefix in ('', 'deepslate_') for ore, drop in {
+           'iron': 'raw_iron', 'copper': 'raw_copper', 'gold': 'raw_gold', 'coal': 'coal',
+           'diamond': 'diamond', 'emerald': 'emerald', 'lapis': 'lapis_lazuli', 'redstone': 'redstone',
+       }.items()},
+}
+
+
+async def collect(post, args):
+    block = args['block']
+    drops = DROP_ITEMS.get(block, (block,))
+    found = await post('/find_blocks', types=[block], radius=args['radius'], limit=32)
+    gained, dug = {}, 0
+    for candidate in found['blocks']:
+        try:
+            result = await post('/dig', pos=candidate['pos'], collect=True)
+        except HarnessError as error:
+            error.details = {**getattr(error, 'details', {}), 'gained': gained, 'blocks_dug': dug}
+            raise
+        dug += 1
+        for item, count in result['gained'].items():
+            gained[item] = gained.get(item, 0) + count
+        if sum(gained.get(item, 0) for item in drops) >= args['count']:
+            return {'block': block, 'gained': gained, 'blocks_dug': dug}
+    error = HarnessError('insufficient_drops', 'Candidate budget exhausted before collecting the requested drops')
+    error.details = {'gained': gained, 'blocks_dug': dug}
+    raise error
+
+
+async def smelt(game, args):
+    target = {'pos': coords(args['furnace_position'])}
+    output = {'raw_iron': 'iron_ingot', 'raw_gold': 'gold_ingot', 'raw_copper': 'copper_ingot'}[args['item']]
+    count = args['count']
+    post = game._post
+    window = await post('/window/view', target=target)
+    if window['window'] != 'furnace' or any(window['sections'].get(section) for section in ('input', 'fuel', 'output')):
+        raise HarnessError('furnace_unavailable', 'Smelting requires an empty furnace')
+    await post('/window/act', target=target, ops=[
+        {'op': 'put', 'item': args['item'], 'count': count, 'to': 'input'},
+        {'op': 'put', 'item': args['fuel'], 'count': 1, 'to': 'fuel'},
+    ])
+    deadline = time.monotonic() + 10 * count + 15
+    while time.monotonic() < deadline:
+        window = await post('/window/view', target=target)
+        if sum(stack['count'] for stack in window['sections']['output'] if stack['name'] == output) >= count:
+            await post('/window/act', target=target, ops=[{'op': 'take', 'from': 'output', 'item': output, 'count': count}])
+            return {'item': output, 'produced': count, 'furnace_position': args['furnace_position']}
+        await asyncio.sleep(2)
+    raise HarnessError('timeout', 'Furnace did not produce the requested output before the deadline')

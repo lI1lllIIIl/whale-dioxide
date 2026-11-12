@@ -242,39 +242,136 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_real_node_spec_rpc_has_canonical_tools_without_connecting(self):
-        with tempfile.TemporaryDirectory() as directory:
-            game = await GameClient.start(ROOT/'configs/text-smoke.json', Path(directory)/'events.jsonl')
-            try:
-                specs = await game.rpc('spec')
-                self.assertEqual(len(specs['tools']), 19)
-                self.assertIn('collect_blocks', [t['name'] for t in specs['tools']])
-                self.assertEqual((await game.rpc('close')), {'closed': True})
-            finally:
-                await game.close()
-            self.assertTrue(game.closed); self.assertIsNotNone(game.process.returncode)
+    async def test_game_operations_use_only_standard_http(self):
+        from unittest.mock import AsyncMock, Mock
+        status = {'ready': True, 'alive': True, 'health': 20, 'pos': [1, 64, 2], 'dimension': 'overworld'}
+        inventory = {'items': [], 'armor': {}, 'held': None, 'empty_slots': 36}
+        advancement = {'id': 'minecraft:story/root'}
+        replies = {
+            '/connect': [{'ok': True}], '/disconnect': [{'ok': True}],
+            '/status': [status] * 4, '/inventory': [inventory] * 3,
+            '/get_entities': [{'entities': []}],
+            '/events': [{'last_seq': 2, 'events': []}, {'last_seq': 3, 'events': [
+                {'type': 'death', 't': 2000, 'pos': [1, 64, 2]},
+            ]}],
+            '/advancements': [{'advancements': []}, {'advancements': [advancement]}],
+            '/find_blocks': [{'total': 1, 'blocks': [{'pos': [2, 64, 2], 'name': 'oak_log'}]}],
+            '/dig': [{'dug': 'oak_log', 'gained': {'oak_log': 1}}],
+            '/attack': [{'killed': True}],
+            '/shoot': [{'fired': True}, {'fired': True}],
+            '/window/act': [{'window': 'chest', 'sections': {'storage': [{'name': 'oak_log', 'count': 1}]}}],
+        }
 
-    async def test_rpc_error_poison_closes_real_worker(self):
-        with tempfile.TemporaryDirectory() as directory:
-            game = await GameClient.start(ROOT/'configs/text-smoke.json', Path(directory)/'events.jsonl')
-            with self.assertRaises(TransportError):
-                await game.rpc('observe')  # No connect was issued.
-            self.assertTrue(game.closed); self.assertIsNotNone(game.process.returncode)
+        async def respond(method, url, *, json, timeout):
+            path = url.split('/api/v1', 1)[1]
+            if path == '/equip':
+                return Mock(status_code=200, json=lambda: {
+                    'ok': False, 'error': {'code': 'missing_item', 'message': 'No item'},
+                })
+            return Mock(status_code=200, json=lambda: {'ok': True, 'result': replies[path].pop(0)})
 
-    async def test_rpc_timeout_and_cancellation_reap_worker(self):
+        client = AsyncMock()
+        client.request.side_effect = respond
+        process = Mock(returncode=None, wait=AsyncMock(return_value=0))
+        stderr = Mock()
+        game = GameClient(process, stderr, client, 'http://127.0.0.1:12345/api/v1')
+        self.assertNotIn('equip_inventory_item', {spec['name'] for spec in (await game.rpc('spec'))['tools']})
+        connected = await game.rpc('connect')
+        self.assertEqual(connected['observation']['position'], {'x': 1, 'y': 64, 'z': 2})
+
+        async def step(name, args):
+            return await game.execute(call(name + '-1', name, args), args)
+
+        collected = await step('collect_blocks', {'block': 'oak_log', 'count': 1, 'radius': 16})
+        self.assertEqual(collected['data']['result']['gained'], {'oak_log': 1})
+        self.assertEqual((await step('equip', {'item': 'stone_sword', 'slot': 'hand'}))['error']['code'], 'missing_item')
+        self.assertEqual((await step('attack_entity', {'entity_id': 7}))['data']['result'], {'killed': True})
+        self.assertEqual((await step('ranged_attack', {'entity_id': 8, 'weapon': 'bow'}))['data']['result'], {'fired': True})
+        position = {'x': 2, 'y': 64, 'z': 2}
+        transferred = await step('transfer_container_item', {'position': position, 'direction': 'deposit',
+                                                                'item': 'oak_log', 'count': 1})
+        self.assertEqual(transferred['data']['result']['sections']['storage'][0]['count'], 1)
+        target = {'x': 1.5, 'y': 65, 'z': 3.5}
+        self.assertEqual((await step('ranged_attack_at', {'position': target, 'weapon': 'crossbow'}))['status'], 'succeeded')
+        progress = await game.progress(finalize=True)
+        self.assertEqual(progress['deaths'], 1)
+        self.assertAlmostEqual(progress['reward'], -.03)
+        self.assertEqual(progress['completed'], ['crafting_table'])
+        await game.close()
+        await game.close()
+        requests = [(entry.args[1].split('/api/v1', 1)[1], entry.kwargs['json'])
+                    for entry in client.request.await_args_list]
+        self.assertIn(('/dig', {'pos': [2, 64, 2], 'collect': True}), requests)
+        self.assertIn(('/attack', {'entity_id': 7}), requests)
+        self.assertIn(('/shoot', {'entity_id': 8, 'weapon': 'bow'}), requests)
+        self.assertIn(('/shoot', {'pos': [1.5, 65, 3.5], 'weapon': 'crossbow'}), requests)
+        self.assertIn(('/window/act', {'target': {'pos': [2, 64, 2]},
+                                      'ops': [{'op': 'put', 'to': 'storage', 'item': 'oak_log', 'count': 1}]}), requests)
+        self.assertIn(('/events', {'since': 2, 'limit': 500}), requests)
+        self.assertTrue(all(not values for values in replies.values()))
+        self.assertTrue(game.closed)
+        process.terminate.assert_called_once()
+        client.aclose.assert_awaited_once()
+        stderr.close.assert_called_once()
+
+    async def test_remote_backend_uses_bearer_and_skips_local_process(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        remote_url = 'https://game.test/api/v1'
+        client = AsyncMock()
+        client.request.return_value = Mock(status_code=200, json=lambda: {'ok': True, 'result': {'ok': True}})
+        make_client = Mock(return_value=client)
+        with (patch.dict('os.environ', AIMC_GAME_API_URL=remote_url + '/', AIMC_GAME_API_TOKEN='test-token'),
+              patch.dict('sys.modules', httpx=SimpleNamespace(AsyncClient=make_client)),
+              patch('harness.game.asyncio.create_subprocess_exec') as spawn):
+            game = await GameClient.start(None, None)
+        self.assertIsNone(game.process)
+        spawn.assert_not_called()
+        self.assertEqual(make_client.call_args.kwargs['headers'], {'Authorization': 'Bearer test-token'})
+        game.connected = True
+        await game.close()
+        client.request.assert_awaited_once_with('POST', remote_url + '/disconnect', json={}, timeout=310)
+        client.aclose.assert_awaited_once()
+
+    async def test_service_error_poison_closes_transport(self):
+        from unittest.mock import AsyncMock, Mock
+        client = AsyncMock()
+        client.request.return_value = Mock(status_code=200, json=lambda: {
+            'ok': False, 'error': {'code': 'not_connected', 'message': 'Bot is not connected'},
+        })
+        process = Mock(returncode=None, wait=AsyncMock(return_value=0))
+        game = GameClient(process, Mock(), client, 'http://127.0.0.1:12345/api/v1')
+        with self.assertRaises(TransportError) as error:
+            await game.observe()
+        self.assertEqual(error.exception.code, 'not_connected')
+        self.assertTrue(game.closed)
+        process.terminate.assert_called_once()
+
+    async def test_http_timeout_and_cancellation_reap_owned_service(self):
+        from unittest.mock import AsyncMock
         for cancelled in (False, True):
             with tempfile.TemporaryDirectory() as directory:
                 stderr = (Path(directory)/'stderr').open('x')
-                # Test-only worker deliberately ignores all RPC messages.
-                process = await asyncio.create_subprocess_exec(sys.executable, '-c', 'import time; time.sleep(60)',
-                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr)
-                game = GameClient(process, stderr, timeout=5 if cancelled else .02)
-                running = asyncio.create_task(game.rpc('spec'))
+                process = await asyncio.create_subprocess_exec(sys.executable, '-c', 'import time; time.sleep(60)', stderr=stderr)
+                client = AsyncMock()
+                requested = asyncio.Event()
+
+                async def hanging_request(*args, **kwargs):
+                    requested.set()
+                    await asyncio.Future()
+
+                client.request.side_effect = hanging_request
+                game = GameClient(process, stderr, client, 'http://127.0.0.1:12345/api/v1', timeout=5 if cancelled else .02)
+                running = asyncio.create_task(game.observe())
+                await requested.wait()
                 if cancelled:
-                    await asyncio.sleep(.02); running.cancel()
+                    running.cancel()
                 with self.assertRaises(asyncio.CancelledError if cancelled else TransportError):
                     await running
-                self.assertTrue(game.closed); self.assertIsNotNone(process.returncode); self.assertTrue(stderr.closed)
+                self.assertTrue(game.closed)
+                self.assertIsNotNone(process.returncode)
+                self.assertTrue(stderr.closed)
+                client.aclose.assert_awaited_once()
 
 
 @unittest.skipUnless(importlib.util.find_spec('httpx'), 'Install environments/harness-requirements.lock for HTTP transport tests')

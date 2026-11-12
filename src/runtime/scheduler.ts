@@ -23,7 +23,7 @@ export class Scheduler {
   }
 
   run(id: string, tool: string, args: unknown, timeoutMs: number, parent: AbortSignal,
-      execute: (signal: AbortSignal) => Promise<unknown>, uncertainOnAbort = false): Promise<ToolResult> {
+      execute: (signal: AbortSignal) => Promise<unknown>): Promise<ToolResult> {
     const signature = JSON.stringify([tool, args])
     const previous = this.seen.get(id)
     if (previous) {
@@ -35,13 +35,13 @@ export class Scheduler {
     parent.throwIfAborted()
     const controller = new AbortController()
     this.active = controller
-    const result = this.execute(id, tool, timeoutMs, parent, controller, execute, uncertainOnAbort)
+    const result = this.execute(id, tool, timeoutMs, parent, controller, execute)
     this.seen.set(id, { signature, result })
     return result
   }
 
   private async execute(id: string, tool: string, timeoutMs: number, parent: AbortSignal,
-                        controller: AbortController, execute: (signal: AbortSignal) => Promise<unknown>, uncertainOnAbort: boolean): Promise<ToolResult> {
+                        controller: AbortController, execute: (signal: AbortSignal) => Promise<unknown>): Promise<ToolResult> {
     const started = Date.now()
     const base = { call_id: id, tool, started_at: new Date(started).toISOString() }
     const abortFromParent = () => controller.abort(parent.reason)
@@ -70,19 +70,14 @@ export class Scheduler {
           graceTimer = setTimeout(() => resolve(false), this.graceMs)
         })])
         clearTimeout(graceTimer)
-        if (!drained || uncertainOnAbort) {
+        if (!drained) {
           this.poisoned = true
           this.disconnect()
-          this.log('session_disconnected', { reason: !drained ? 'operation_did_not_settle' : 'cancelled_non_interruptible_skill', call_id: id })
+          this.log('session_disconnected', { reason: 'operation_did_not_settle', call_id: id })
         }
         const reason = failure(controller.signal.reason)
         return { ...base, status: reason.code === 'timeout' ? 'timed_out' : 'cancelled',
           elapsed_ms: Date.now() - started, error: reason }
-      }
-      if (uncertainOnAbort && (!(error instanceof ActionError) || error.code === 'effect_unconfirmed')) {
-        this.poisoned = true
-        this.disconnect()
-        this.log('session_disconnected', { reason: 'uncertain_skill_failure', call_id: id })
       }
       return { ...base, status: 'failed', elapsed_ms: Date.now() - started, error: failure(error) }
     } finally {

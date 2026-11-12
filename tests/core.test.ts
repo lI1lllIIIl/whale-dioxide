@@ -84,29 +84,41 @@ test('reusing a call ID cannot repeat a mutation', async () => {
   assert.throws(() => scheduler.run('once', 'craft', { count: 2 }, 100, live(), action), /different arguments/)
 })
 
-test('cancelled inventory actions require a new session even if their Promise settles', async () => {
+test('a cancelled action that settles returns its failure without disconnecting', async () => {
   let disconnects = 0
   const scheduler = new Scheduler(noop, () => disconnects++, noop, 100)
   const result = scheduler.run('inventory', 'craft', {}, 1000, live(), async signal => {
     scheduler.cancel()
     signal.throwIfAborted()
-  }, true)
+  })
   assert.equal((await result).status, 'cancelled')
-  assert.equal(disconnects, 1)
-  assert.equal(scheduler.poisoned, true)
+  assert.equal(disconnects, 0)
+  assert.equal(scheduler.poisoned, false)
+  assert.equal((await scheduler.run('next', 'observe', {}, 100, live(), async () => 'ok')).status, 'succeeded')
 })
 
-test('missing ingredients remain recoverable, but uncertain mutation failures disconnect', async () => {
-  const scheduler = new Scheduler(noop, noop, noop)
+test('settled mutation failures are returned to the model and the session remains usable', async () => {
+  let disconnects = 0
+  const scheduler = new Scheduler(noop, () => disconnects++, noop)
   const missing = await scheduler.run('missing', 'craft', {}, 100, live(), async () => {
     throw new ActionError('missing_requirements', 'No ingredients')
-  }, true)
+  })
   assert.equal(missing.status, 'failed')
+  assert.equal(missing.error?.code, 'missing_requirements')
+  const unconfirmed = await scheduler.run('unconfirmed', 'craft', {}, 100, live(), async () => {
+    throw new ActionError('effect_unconfirmed', 'Inventory protocol interrupted after a click')
+  })
+  assert.equal(unconfirmed.status, 'failed')
+  assert.equal(unconfirmed.error?.code, 'effect_unconfirmed')
+  assert.match(unconfirmed.error?.message ?? '', /interrupted after a click/)
+  const generic = await scheduler.run('generic', 'craft', {}, 100, live(), async () => {
+    throw new Error('Pathfinder could not reach the target')
+  })
+  assert.equal(generic.status, 'failed')
+  assert.match(generic.error?.message ?? '', /could not reach/)
+  assert.equal(disconnects, 0)
   assert.equal(scheduler.poisoned, false)
-  await scheduler.run('uncertain', 'craft', {}, 100, live(), async () => {
-    throw new Error('Inventory protocol interrupted after a click')
-  }, true)
-  assert.equal(scheduler.poisoned, true)
+  assert.equal((await scheduler.run('next', 'observe', {}, 100, live(), async () => 'ok')).status, 'succeeded')
 })
 
 test('independent scoring requires new inventory and a live final state', () => {

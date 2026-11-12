@@ -85,15 +85,16 @@ test('container destination planning counts merge capacity and rejects full cont
   assert.deepEqual(transferTargets([stack(2, 1, 249), null], stack(2, 1, 0), 1, 0, 2), [{ slot: 1, count: 1 }])
 })
 
-test('cancellation after a click is disconnected by the scheduler before another mutation', async () => {
+test('cancellation after a click is returned after cleanup without disconnecting', async () => {
   const w = windowPort([stack(), null]), parent = new AbortController()
   const click = w.port.click; w.port.click = async (...args) => { await click(...args); parent.abort(new Error('cancelled')) }
   let disconnected = false
   const scheduler = new Scheduler(() => {}, () => { disconnected = true }, () => {})
   const result = await scheduler.run('move', 'move_inventory_item', {}, 1000, parent.signal,
-    task => moveSlots(w.port, 0, 1, 4, itemKey(stack()), task), true)
-  assert.equal(result.status, 'cancelled'); assert.equal(disconnected, true)
-  assert.equal(scheduler.poisoned, true); assert.equal(w.clicks(), 1)
+    task => moveSlots(w.port, 0, 1, 4, itemKey(stack()), task))
+  assert.equal(result.status, 'cancelled'); assert.equal(disconnected, false)
+  assert.equal(scheduler.poisoned, false); assert.equal(w.clicks(), 1)
+  assert.equal((await scheduler.run('next', 'observe', {}, 100, signal(), async () => 'ok')).status, 'succeeded')
 })
 
 test('inventory tool routing deduplicates calls and rejects protected slots', async () => {
