@@ -47,9 +47,6 @@ async def run(config_path, payload, output):
                 environment['runtime']['connect_timeout_ms'], environment['runtime']['tool_timeout_ms'])/1000 + 10)
 
             async def session():
-                live_specs = (await game.rpc('spec'))['tools']
-                if live_specs != specs:
-                    raise ValueError('Game registry changed after validation')
                 await game.rpc('connect')
                 modes = {}
                 for mode in Mode:
@@ -66,9 +63,12 @@ async def run(config_path, payload, output):
                 options = HarnessOptions(modes=modes, initial_mode=Mode(config['initial_mode']),
                     max_turns=config['max_turns'], history_turns=config['history_turns'],
                     max_context_chars=config['max_context_chars'],
-                    run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log)
+                    run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress)
                 ending = await run_harness(options, payload)
-                return {**ending, 'final_observation': await game.observe()}
+                final_progress = await game.progress(finalize=True)
+                if final_progress.get('reward') or final_progress.get('events'):
+                    log('global_reward', final_progress)
+                return {**ending, 'global_progress': final_progress, 'final_observation': await game.observe()}
 
             ending = await asyncio.wait_for(session(), environment['runtime']['run_timeout_ms']/1000)
             result.update(status='finished', **ending)

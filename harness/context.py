@@ -93,6 +93,7 @@ class ContextMemory:
             if key is None or key == k:
                 # Preserve the location, not stale keys/counts that could be copied.
                 item.pop('slots', None)
+                item.pop('sections', None)
                 item.update(requires_inspection=True, invalidated_by=reason)
 
     @staticmethod
@@ -115,10 +116,14 @@ class ContextMemory:
         key = self._position(position)
         succeeded = result.get('status') == 'succeeded'
         if tool in ('inspect_container', 'transfer_container_item') and key is not None:
-            if succeeded and isinstance(value, dict) and isinstance(value.get('slots'), list):
+            if succeeded and isinstance(value, dict) and (
+                    isinstance(value.get('slots'), list) or isinstance(value.get('sections'), dict)):
                 snapshot = {'position': clean(position), 'observed_action': self.index,
                             'requires_inspection': False, 'semantics': 'last_observed'}
-                snapshot['slots'] = clean([s for s in value['slots'] if s.get('item') is not None])
+                if 'sections' in value:
+                    snapshot['sections'] = clean(value['sections'])
+                else:
+                    snapshot['slots'] = clean([s for s in value['slots'] if s.get('item') is not None])
                 if 'slot_count' in value: snapshot['slot_count'] = value['slot_count']
                 if 'type' in value: snapshot['type'] = value['type']
                 self.containers.pop(key, None)
@@ -126,8 +131,8 @@ class ContextMemory:
                 while len(self.containers) > 8:
                     self.containers.pop(next(iter(self.containers)))
                     self.evicted_containers += 1
-            elif not succeeded and (result.get('error') or {}).get('code') in (
-                    'stale_slot', 'partial_transfer', 'effect_unconfirmed', 'timeout', 'disconnected'):
+            elif not succeeded and (tool == 'transfer_container_item' or (result.get('error') or {}).get('code') in (
+                    'stale_slot', 'partial_transfer', 'effect_unconfirmed', 'timeout', 'disconnected')):
                 self.invalidate('unconfirmed_container_state', position)
         elif tool in ('collect_blocks', 'place_block', 'interact') and key in self.containers:
             self.invalidate('possible_container_mutation', position)

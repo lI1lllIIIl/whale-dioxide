@@ -21,7 +21,7 @@ class HarnessError(RuntimeError):
 
 
 class TransportError(HarnessError):
-    """The game connection or RPC channel cannot safely accept more actions."""
+    """The game connection or transport cannot safely accept more actions."""
 
 
 class ControllerTransition(Exception):
@@ -74,11 +74,14 @@ class HarnessOptions:
 
 SWITCH_TOOL = {
     'name': 'switch_mode',
-    'description': 'Switch modes. Only the explicit payload is delivered; histories remain private. This does not claim task completion.',
+    'description': ('Switch modes. Only the explicit payload is delivered; histories remain private. '
+                    'When entering task, payload should be a self-contained short-task contract with the overall goal, '
+                    'one bounded subgoal, observable success and failure conditions, confirmed facts, next action and fallback. '
+                    'This does not claim task completion.'),
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['mode', 'payload'], 'properties': {
         'mode': {'type': 'string', 'enum': [mode.value for mode in Mode]},
         'payload': {'type': ['string', 'null'], 'maxLength': 8192,
-                    'description': 'Reserved opaque transfer field; domain format is not defined yet.'},
+                    'description': 'Self-contained handoff for the target mode; target histories are private.'},
     }},
 }
 

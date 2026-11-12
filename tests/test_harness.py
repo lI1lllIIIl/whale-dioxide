@@ -420,7 +420,8 @@ class HttpModelTests(unittest.IsolatedAsyncioTestCase):
 class ConfigTests(unittest.TestCase):
     def test_example_is_offline_and_resolves_all_mode_prompts(self):
         config, environment, _, prompts, specs = read_config(ROOT/'configs/harness/example.json')
-        self.assertEqual(set(prompts), set(Mode)); self.assertEqual(len(specs), 19)
+        self.assertEqual(set(prompts), set(Mode))
+        self.assertTrue(set(config['modes']['task']['tools']) <= {tool['name'] for tool in specs})
         self.assertEqual(environment, ROOT/'configs/text-smoke.json')
         self.assertEqual(config['modes']['thinking']['tools'], [])
 

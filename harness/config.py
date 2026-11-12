@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 from .game import ROOT
+from .game_tools import TOOLS
 from .runner import Mode
 
 
@@ -36,10 +37,8 @@ def read_config(path):
     subprocess.run(['node', str(ROOT/'src/cli.ts'), 'validate', '--config', str(environment_path)],
                    cwd=ROOT, capture_output=True, text=True, check=True)
     environment = json.loads(environment_path.read_text())
-    # Use the production registry rather than maintaining a Python copy of game schemas.
-    specs = json.loads(subprocess.check_output(['node', str(ROOT/'scripts/tool_contract.ts'), 'spec'], cwd=ROOT, text=True))
-    tools = [spec['function'] for spec in specs]
-    names = {tool['name'] for tool in tools} - {'handoff'}
+    tools = TOOLS
+    names = {tool['name'] for tool in tools}
     exact(config['modes'], 'task thinking interrupt', 'modes')
     prompts = {}
     for mode in Mode:
