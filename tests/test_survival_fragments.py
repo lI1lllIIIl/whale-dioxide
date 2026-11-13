@@ -253,7 +253,7 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
         game = GameDouble(); policies = {m:PolicyDouble(m, game) for m in Mode}
         worlds, saved = [], []
         class WorldDouble:
-            def __init__(self, config, policies, directory, index, deadline, contract):
+            def __init__(self, config, policies, directory, index, deadline, contract, *, lock_fd=None):
                 self.directory, self.level = directory, 'test-world'
                 self.collector, _ = collector(game, policies=policies)
                 self.closed = False; worlds.append(self)

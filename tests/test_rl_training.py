@@ -144,7 +144,10 @@ class OfflineContracts(unittest.TestCase):
         from scripts.server_control import server_lock
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'control.lock'
-            with server_lock(lock_path=path):
+            with server_lock(lock_path=path) as fd:
+                inherited = subprocess.run([sys.executable, '-c', 'import sys\nfrom scripts.server_control import server_lock\nwith server_lock(int(sys.argv[1]), lock_path=sys.argv[2]): pass', str(fd), str(path)],
+                                           cwd=ROOT, pass_fds=(fd,), capture_output=True)
+                self.assertEqual(inherited.returncode, 0, inherited.stderr)
                 result = subprocess.run([sys.executable, '-c', 'import sys\nfrom scripts.server_control import server_lock\nwith server_lock(lock_path=sys.argv[1]): pass', str(path)],
                                         cwd=ROOT, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)

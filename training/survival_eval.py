@@ -155,7 +155,7 @@ class EvaluationWorld(SurvivalWorld):
     def prepare_world(self, seed):
         # Repeated evaluation seeds need fresh level directories each round.
         # Existing evaluation worlds remain available for inspection.
-        return prepare_server(seed,level_name='evaluation-'+uuid.uuid4().hex)
+        return prepare_server(seed,level_name='evaluation-'+uuid.uuid4().hex,lock_fd=self.lock_fd)
 
     def make_collector(self, options):
         options.max_turns = self.c['max_turns']+1
@@ -163,11 +163,11 @@ class EvaluationWorld(SurvivalWorld):
         return FrozenRollout(options,self.policies,dict(self.c,seed=self.c['seed']+self.index*100000))
 
 
-async def evaluate_worlds(c, policies, out, manifest, contract, deadline):
+async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, lock_fd=None):
     def save(): (out/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False)+'\n')
     for index, seed in enumerate(c['world_seeds']):
         if time.monotonic() >= deadline: break
-        world = EvaluationWorld(c,policies,out/f'world-{index:04d}',index,deadline,contract)
+        world = EvaluationWorld(c,policies,out/f'world-{index:04d}',index,deadline,contract,lock_fd=lock_fd)
         episode = dict(world_seed=seed,status='running',eligible_for_update=False)
         manifest['episodes'].append(episode); save()
         try:
@@ -214,7 +214,7 @@ def run(c, out):
     save(); started=time.monotonic(); deadline=started+c['max_run_seconds']
     try:
         from scripts.server_control import server_lock
-        with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock'):
+        with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock') as lock_fd:
             policies = {mode:HFPolicy(c['policy' if mode==Mode.TASK else mode.value+'_policy'],c['seed'],
                 trainable=False,enable_thinking=mode==Mode.THINKING,
                 adapter_dir=local_path(c[mode.value+'_adapter']) if c[mode.value+'_adapter'] else None)
@@ -223,7 +223,7 @@ def run(c, out):
                 raise ValueError('Evaluation policies must have no gradients')
             manifest.update(status='running',policies={m.value:p.metadata for m,p in policies.items()},
                             policy_versions={m.value:p.version for m,p in policies.items()}); save()
-            asyncio.run(evaluate_worlds(c,policies,out,manifest,contract,deadline))
+            asyncio.run(evaluate_worlds(c,policies,out,manifest,contract,deadline,lock_fd=lock_fd))
     except BaseException as error:
         manifest.update(status='interrupted' if isinstance(error,(KeyboardInterrupt,asyncio.CancelledError)) else 'failed',
                         error=repr(error))

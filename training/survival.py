@@ -82,12 +82,14 @@ def validate_config(c):
     return c
 
 
-def controller(command):
-    return subprocess.run([sys.executable, str(ROOT/'scripts/baseline_fixture.py'),command],
+def controller(command, lock_fd=None):
+    args = [sys.executable, str(ROOT/'scripts/baseline_fixture.py'), command]
+    if lock_fd is not None: args.extend(['--lock-fd', str(lock_fd)])
+    return subprocess.run(args, pass_fds=() if lock_fd is None else (lock_fd,),
         cwd=ROOT,env={**os.environ,'AIMC_INSTANCE':'10'},capture_output=True,text=True,check=True,timeout=150)
 
 
-def prepare_server(seed, *, level_name=None):
+def prepare_server(seed, *, level_name=None, lock_fd=None):
     server=ROOT/'servers/aimc-1.20.4-10'
     if not server.exists():
         source=ROOT/'servers/aimc-1.20.4-9'
@@ -96,7 +98,7 @@ def prepare_server(seed, *, level_name=None):
             shutil.copy2(source/name,server/name)
         props=(source/'server.properties').read_text()
         (server/'server.properties').write_text(props.replace('server-port=25574','server-port=25575'))
-    controller('stop')
+    controller('stop', lock_fd)
     # A fresh level name preserves every previous world without overwriting it.
     level=level_name or f'thinking-seed-{seed}'
     if (server/level).exists():
@@ -108,7 +110,7 @@ def prepare_server(seed, *, level_name=None):
            if '=' in line and line.split('=',1)[0] in replacements else line for line in props]
     props.extend(f'{k}={v}' for k,v in replacements.items())
     (server/'server.properties').write_text('\n'.join(props)+'\n')
-    controller('start')
+    controller('start', lock_fd)
     return level
 
 
@@ -177,20 +179,21 @@ def initialize_stage(directory, policy, optimizer, c, contract):
 
 class SurvivalWorld:
     """One owned server world and game connection across any number of fragments."""
-    def __init__(self, c, policies, directory, index, deadline, contract):
+    def __init__(self, c, policies, directory, index, deadline, contract, *, lock_fd=None):
         self.c, self.policies, self.directory = c, policies, directory
         self.index, self.deadline, self.contract = index, deadline, contract
         self.game, self.events, self.collector = None, None, None
         self.frozen = False; self.pause_started = None; self.pause_seconds = 0.
         self.level = None
         self.server_owned = False
+        self.lock_fd = lock_fd
         self.final_progress = None
 
     def world_seed(self):
         return self.c['world_seed_start']+self.index
 
     def prepare_world(self, seed):
-        return prepare_server(seed)
+        return prepare_server(seed, lock_fd=self.lock_fd)
 
     def log(self, kind, data):
         self.events.write(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), type=kind, data=data),
@@ -321,19 +324,19 @@ class SurvivalWorld:
                 if self.game: await self.game.close()
             finally:
                 try:
-                    if self.server_owned: controller('stop')
+                    if self.server_owned: controller('stop', self.lock_fd)
                 finally:
                     if self.events: self.events.close()
 
 
-async def train_fragments(c, policies, optimizer, out, manifest, contract, deadline):
+async def train_fragments(c, policies, optimizer, out, manifest, contract, deadline, *, lock_fd=None):
     active = Mode.THINKING if c['role'] == 'survival-thinking' else Mode.TASK
     policy = policies[active]
     def save(): (out/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     group = 0
     for world_index in range(c['max_worlds']):
         if group >= c['max_groups'] or time.monotonic()+300 >= deadline: break
-        world = SurvivalWorld(c, policies, out/f'world-{world_index:04d}', world_index, deadline, contract)
+        world = SurvivalWorld(c, policies, out/f'world-{world_index:04d}', world_index, deadline, contract, lock_fd=lock_fd)
         applied = 0
         try:
             await world.open()
@@ -407,7 +410,7 @@ def main():
         import torch
         from scripts.server_control import server_lock
         thinking_train=c['role']=='survival-thinking'
-        with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock'):
+        with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock') as lock_fd:
             if thinking_train:
                 thinking=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True,enable_thinking=True)
                 task=HFPolicy(c['task_policy'],c['seed'],trainable=False,
@@ -430,7 +433,7 @@ def main():
             if c.get('initial_checkpoint'):
                 m['initialization'] = initialize_stage(c['initial_checkpoint'],active,optimizer,c,contract)
             m.update(status='running',policies={mode.value:policy.metadata for mode,policy in policies.items()});save()
-            asyncio.run(train_fragments(c,policies,optimizer,out,m,contract,deadline))
+            asyncio.run(train_fragments(c,policies,optimizer,out,m,contract,deadline,lock_fd=lock_fd))
             m['status']='completed'
     except BaseException as error:
         import traceback

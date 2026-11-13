@@ -28,8 +28,11 @@ class AlternatingTests(unittest.TestCase):
             self.assertEqual(stage['policy']['model'],'Qwen/Qwen3.5-9B')
             self.assertEqual(stage['policy']['quantization'],'none')
             peer = 'thinking' if role == 'task' else 'task'
-            self.assertEqual(stage[peer+'_policy'],stage['policy'])
-            self.assertEqual(stage['interrupt_policy']['model'],'Qwen/Qwen3.5-0.8B')
+            self.assertEqual(stage['policy']['max_new_tokens'],2048 if role=='thinking' else 512)
+            self.assertEqual(stage[peer+'_policy']['max_new_tokens'],2048 if peer=='thinking' else 512)
+            self.assertEqual({k:v for k,v in stage[peer+'_policy'].items() if k!='max_new_tokens'},
+                             {k:v for k,v in stage['policy'].items() if k!='max_new_tokens'})
+            self.assertEqual(stage['interrupt_policy']['model'],'Qwen/Qwen3.5-4B')
             self.assertIsNone(stage['initial_checkpoint'])
         with self.assertRaisesRegex(ValueError,'Unknown configuration field'):
             load_config(PRESET,['stages.task.max_group=12'])
@@ -91,15 +94,15 @@ class AlternatingTests(unittest.TestCase):
         self.assertEqual(stages[4]['task_adapter'],second_task+'/adapter')
         self.assertEqual([s['world_seed_start'] for s in stages if s['split']=='train'],
                          [2026111200,2026111202,2026111204,2026111206])
-        self.assertTrue(all(s['interrupt_adapter'] is None for s in stages))
+        self.assertTrue(all(s['interrupt_adapter']=='runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032/adapter' for s in stages))
         self.assertTrue(all(s['interrupt_policy']==stages[0]['interrupt_policy'] for s in stages))
         self.assertEqual(contracts[0]['role_sha256'],contracts[3]['role_sha256'])
         self.assertNotEqual(contracts[0]['sha256'],contracts[3]['sha256'])
         self.assertEqual(stages[2]['checkpoints']['task'],first_task)
         self.assertEqual(stages[2]['checkpoints']['thinking'],first_thinking)
         self.assertEqual(stages[2]['world_seeds'],stages[5]['world_seeds'])
-        self.assertEqual(result['stages'][2]['policy_versions'],dict(task=1,thinking=1,interrupt=0))
-        self.assertEqual(result['stages'][5]['policy_versions'],dict(task=2,thinking=2,interrupt=0))
+        self.assertEqual(result['stages'][2]['policy_versions'],dict(task=1,thinking=1,interrupt=64))
+        self.assertEqual(result['stages'][5]['policy_versions'],dict(task=2,thinking=2,interrupt=64))
 
     def test_world_budget_without_a_complete_stage_stops_before_next_role(self):
         stages,result,_ = self.schedule(incomplete=True)

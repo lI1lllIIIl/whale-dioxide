@@ -98,7 +98,7 @@ def read_policy(value):
     import re
     if not isinstance(p['revision'], str) or not re.fullmatch('[0-9a-f]{40}', p['revision']): raise ValueError('Pin a full model revision')
     local_path(p['model_dir'])
-    for key, low, high in [('max_context_tokens', 1024, 16384), ('max_new_tokens', 16, 1024), ('history_turns', 1, 12), ('lora_r', 1, 64), ('lora_alpha', 1, 128)]:
+    for key, low, high in [('max_context_tokens', 1024, 16384), ('max_new_tokens', 16, 2048), ('history_turns', 1, 12), ('lora_r', 1, 64), ('lora_alpha', 1, 128)]:
         bounded(p[key], low, high, key, True)
     if p['max_new_tokens'] >= p['max_context_tokens'] or p['quantization'] not in ['nf4', 'none']:
         raise ValueError('Invalid context or quantization setting')

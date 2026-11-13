@@ -44,7 +44,7 @@ Thinking 只在真实的下一次 Thinking 请求处闭合区间和 bootstrap。
 
 `training.alternating` 读取固定 JSON 预设 `configs/rl/survival-alternating-9b.json`，支持重复的 `--set path.to.field=value` 覆盖。沿用现有 JSON 依赖，不额外引入 Hydra。覆盖值支持 JSON 数值、布尔、`null` 和对象；未加引号的普通字符串作为路径/文本。拼错的字段拒绝接受。
 
-预设将 Task 和 Thinking 接到固定 revision 的 9B BF16，分别维护 LoRA、critic 和 optimizer。Interrupt 默认是冻结的 0.8B BF16 底座。`roles.<role>.checkpoint=null` 表示首次从底座开始；填写的是完整 group checkpoint 目录，程序自动定位其中的 `adapter/`。初始 Task/Thinking checkpoint 必须满足上述角色接口要求；Interrupt 仍使用既有冻结 adapter 身份检查。
+预设将 Task 和 Thinking 接到固定 revision 的 9B BF16，分别维护 LoRA、critic 和 optimizer。Thinking 使用 `configs/policy/qwen35-9b-thinking-bf16.json`，生成上限为 2048 token，训练和冻结评估共用；Task 生成上限为 512 token，总上下文预算均为 8192 token。Interrupt 使用已训练 32 组的冻结 4B BF16：`runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032`，policy version 为 64。`roles.<role>.checkpoint=null` 表示首次从底座开始；填写的是完整 group checkpoint 目录，程序自动定位其中的 `adapter/`。初始 Task/Thinking checkpoint 必须满足上述角色接口要求；Interrupt 仍使用既有冻结 adapter 身份检查。
 
 以下是离线展开与校验，不加载模型、不连接游戏：
 

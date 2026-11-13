@@ -10,12 +10,12 @@
       "checkpoint": null
     },
     "thinking": {
-      "policy": "configs/policy/qwen35-9b-bf16.json",
+      "policy": "configs/policy/qwen35-9b-thinking-bf16.json",
       "checkpoint": null
     },
     "interrupt": {
-      "policy": "configs/policy/qwen35-08b-bf16.json",
-      "checkpoint": null
+      "policy": "configs/policy/qwen35-4b-interrupt-bf16.json",
+      "checkpoint": "runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032"
     }
   },
   "stages": {

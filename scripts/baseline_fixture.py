@@ -79,7 +79,13 @@ def hashes(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['create', 'restore', 'stop', 'start'])
+    parser.add_argument('--lock-fd', type=int)
     args = parser.parse_args()
+    with server_lock(args.lock_fd):
+        run(args)
+
+
+def run(args):
     properties = (SERVER / 'server.properties').read_text()
     if 'server-ip=127.0.0.1' not in properties or f'server-port={PORT}' not in properties:
         raise RuntimeError('Only the isolated loopback server may be controlled')
@@ -135,5 +141,4 @@ def main():
 
 
 if __name__ == '__main__':
-    with server_lock():
-        main()
+    main()
