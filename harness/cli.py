@@ -11,6 +11,7 @@ from .game import GameClient, ROOT
 from .model import ChatModel
 from .runner import HarnessOptions, Mode, ModeOptions, run_harness
 from .interrupts import configured_manager
+from .local_map import LOCAL_MAP_VERSION
 
 
 def feedback(result, automatic_observation):
@@ -42,10 +43,12 @@ async def run(config_path, payload, output):
             def log(kind, data):
                 events.write(json.dumps({'timestamp': datetime.now(timezone.utc).isoformat(), 'type': kind, 'data': data}, ensure_ascii=False)+'\n')
                 events.flush()
-            snapshot = {'config': config, 'environment': environment, 'prompts': {m.value: p for m, p in prompts.items()}}
+            snapshot = {'config': config, 'environment': environment, 'prompts': {m.value: p for m, p in prompts.items()},
+                        'local_map_format': LOCAL_MAP_VERSION}
             (directory/'config.json').write_text(json.dumps(snapshot, indent=2, ensure_ascii=False)+'\n')
             game = await GameClient.start(environment_path, directory/'game-events.jsonl', timeout=max(
-                environment['runtime']['connect_timeout_ms'], environment['runtime']['tool_timeout_ms'])/1000 + 10)
+                environment['runtime']['connect_timeout_ms'], environment['runtime']['tool_timeout_ms'])/1000 + 10,
+                local_map=config['local_map'])
 
             async def session():
                 await game.rpc('connect')

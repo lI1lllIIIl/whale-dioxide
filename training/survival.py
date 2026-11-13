@@ -15,6 +15,7 @@ from harness.cli import feedback
 from harness.game import GameClient
 from harness.game_tools import TOOLS
 from harness.entity_observation import ENTITY_OBSERVATION_VERSION
+from harness.local_map import LOCAL_MAP_VERSION, settings as map_settings
 from harness.runner import HarnessOptions, Mode, ModeOptions
 from training.algorithms import trainable_parameters, update_group
 from training.checkpoint import digest, save_checkpoint
@@ -33,6 +34,7 @@ def load_config(path):
 
 
 def validate_config(c):
+    c['local_map'] = map_settings(c.get('local_map'))
     if 'interrupts' in c:
         if c['interrupts'] is None: raise ValueError('interrupts must be an object')
         c['interrupts'] = interrupt_settings(c['interrupts'])
@@ -117,6 +119,7 @@ def interface(c):
                             +'\n'.join(f"{tool['name']}: {tool['description']}" for tool in tools))
     contract={'version':'survival-role-fragments-v3','goal':c['goal'],'prompts':prompts,
               'observation_encoding':ENTITY_OBSERVATION_VERSION,
+              'local_map':map_settings(c.get('local_map')), 'local_map_format':LOCAL_MAP_VERSION,
               'tools':tools,'thinking_enabled':True,'reward':'Harness global_progress deltas only',
               'reward_source_sha256':digest(local_path(c['reward_source'])),
               'role':c['role'],'policy':c['policy'],
@@ -245,7 +248,7 @@ class SurvivalWorld:
         self.server_owned = True
         self.level = self.prepare_world(seed)
         self.game = await GameClient.start(local_path(self.c['environment']), self.directory/'game-events.jsonl',
-                                           timeout=110, local_only=True)
+                                           timeout=110, local_only=True, local_map=self.contract['local_map'])
         initial = (await self.game.rpc('connect'))['observation']
         if initial['inventory'] or initial['health'] != 20 or not initial['connected']:
             raise ValueError('Natural world did not start with empty inventory and full health')

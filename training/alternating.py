@@ -13,10 +13,12 @@ from training.config import ROOT, local_path, read_policy
 from training.checkpoint import digest
 from training.survival import validate_config, interface, stage_checkpoint
 from training.survival_eval import evaluation_config, validate_evaluation
+from harness.local_map import settings as map_settings
 
 
 def load_config(path, overrides=(), *, for_evaluation=False):
     c = json.loads(Path(path).read_text())
+    c['training']['local_map'] = map_settings(c['training'].get('local_map'))
     for override in overrides:
         key, separator, raw = override.partition('=')
         if not separator: raise ValueError('Use --set path.to.field=value')
@@ -31,6 +33,7 @@ def load_config(path, overrides=(), *, for_evaluation=False):
         try: value = json.loads(raw)
         except json.JSONDecodeError: value = raw
         target[parts[-1]] = value
+    c['training']['local_map'] = map_settings(c['training'].get('local_map'))
     if c['schema_version'] != 1: raise ValueError('Expected alternating configuration schema 1')
     for key in ('rounds', 'max_run_seconds'):
         if type(c[key]) is not int or c[key] < 1:

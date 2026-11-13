@@ -5,6 +5,7 @@
   "max_turns": 24,
   "history_turns": 3,
   "max_context_chars": 100000,
+  "local_map": { "radius": 4, "y_offsets": [-1, 0, 1] },
   "modes": {
     "task": {
       "model": { "endpoint_env": "AIMC_TASK_ENDPOINT", "model_env": "AIMC_TASK_MODEL", "api_key_env": "AIMC_TASK_API_KEY", "timeout_ms": 120000, "max_completion_tokens": 512 },

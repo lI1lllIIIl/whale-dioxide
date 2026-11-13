@@ -38,6 +38,7 @@
     "max_turns": 60
   },
   "training": {
+    "local_map": { "radius": 4, "y_offsets": [-1, 0, 1] },
     "split": "train",
     "group_size": 1,
     "environment": "configs/harness/survival-thinking-training.json",

@@ -14,6 +14,7 @@ from training.fragments import GameClock, TaskLifecycle
 from training.interface import model_tools
 from training.policy import HFPolicy
 from training.survival import SurvivalWorld, interface, prepare_server
+from harness.local_map import settings as map_settings
 
 
 def validate_evaluation(c):
@@ -29,6 +30,7 @@ def validate_evaluation(c):
 def evaluation_config(c, checkpoints):
     result = copy.deepcopy(c['training'])
     result.update(copy.deepcopy(c['evaluation']))
+    result['local_map'] = map_settings(c['training'].get('local_map'))
     result.update(role='survival-evaluation', split='eval', policy=c['roles']['task']['policy'],
         thinking_policy=c['roles']['thinking']['policy'], interrupt_policy=c['roles']['interrupt']['policy'],
         checkpoints=copy.deepcopy(checkpoints))

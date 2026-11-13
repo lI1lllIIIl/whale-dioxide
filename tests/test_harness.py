@@ -266,6 +266,8 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         async def respond(method, url, *, json, timeout):
             path = url.split('/api/v1', 1)[1]
+            if path == '/get_block':
+                return Mock(status_code=200, json=lambda: {'ok': True, 'result': {'name': 'air', 'pos': json['pos']}})
             if path == '/equip':
                 return Mock(status_code=200, json=lambda: {
                     'ok': False, 'error': {'code': 'missing_item', 'message': 'No item'},

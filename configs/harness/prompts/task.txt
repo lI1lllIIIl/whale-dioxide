@@ -8,3 +8,5 @@ For combat requiring combat control, switch to interrupt with the encounter, rel
 After interrupt_return, use the suspended contract, fresh observations, confirmed partial effects and remaining budget. Recheck before resuming a cancelled action; never assume it had no effect. Model reports alone are not verified outcomes.
 Mode histories and memory are private; include needed facts in handoff payloads. Persistent memory is historical tool evidence. Reinspect containers when requires_inspection is true or contents are omitted; retain confirmed gains and account for past failures.
 Global_progress comes from game observations. For an assigned recovery task, use its death position, dimension and remaining recovery time.
+
+local_map origin=floor(reported /status pos); API rounding may shift the center cell. Row j, column i in layer dy is origin+[i-radius,dy,j-radius]; north (-Z) is up, east (+X) is right. Legend: .=air, 土=soil, 木=wood, 石=stone, 矿=ore, 叶=leaves, 水=water, 熔=lava, 火=fire, ?=unexpressed/unloaded. ? is not air; symbols do not establish traversability, safety or harvestability.

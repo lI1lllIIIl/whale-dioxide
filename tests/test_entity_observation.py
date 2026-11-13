@@ -36,6 +36,8 @@ class EntityObservationTests(unittest.IsolatedAsyncioTestCase):
 
         async def respond(request):
             requests.append((request.url.path, json.loads(request.content or '{}')))
+            if request.url.path == '/get_block':
+                return httpx.Response(200, json=dict(ok=True, result=dict(name='air', pos=json.loads(request.content)['pos'])))
             values = {
                 '/status': dict(pos=[.12, 64, -.38], dimension='overworld', health=20),
                 '/inventory': dict(items=[], armor={}, held=None, empty_slots=36),
@@ -77,15 +79,18 @@ class EntityObservationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupt_handoffs_group_all_entities_but_keep_raw_private_snapshot(self):
         raw = population()
-        state = dict(position=ORIGIN, dimension='overworld', nearby_entities=[
+        state = dict(position=ORIGIN, dimension='overworld', local_map=dict(origin=[0, 64, -1], radius=0, layers=[]), nearby_entities=[
             {**e, 'position': dict(zip(('x', 'y', 'z'), e['pos']))} for e in raw])
         now = [0]
         manager = InterruptManager(clock=lambda: now[0], quiet_seconds=1)
         entry = json.loads(manager.enter(Mode.TASK, state, phase='generation'))
         self.assertEqual(entry['entry_observation']['nearby_entities']['count'], 85)
+        self.assertNotIn('local_map', entry['entry_observation'])
+        self.assertEqual(manager.frame['entry_observation']['local_map'], state['local_map'])
         self.assertEqual(len(manager.frame['entry_observation']['nearby_entities']), 85)
         now[0] = 2
         _, payload = manager.exit(Mode.TASK, 'resume', state)
+        self.assertNotIn('local_map', json.loads(payload)['observation'])
         returned = json.loads(payload)['observation']['nearby_entities']
         self.assertEqual(returned['count'], 85)
         self.assertEqual(returned['sectors']['N']['skeleton']['count'], 4)

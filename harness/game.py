@@ -1,6 +1,7 @@
 """Async client for local and remote standard Agent API sessions."""
 import asyncio
 import contextvars
+import math
 from pathlib import Path
 import os
 import re
@@ -8,6 +9,7 @@ import time
 from urllib.parse import urlsplit
 from .game_progress import GameProgress
 from .game_tools import TOOLS, execute, inventory_counts, point, stamped
+from .local_map import character, settings as map_settings
 from .runner import HarnessError, TransportError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,7 +17,7 @@ ACTION_SCOPE = contextvars.ContextVar('game_action_scope', default=None)
 
 
 class GameClient:
-    def __init__(self, process, stderr, client, base_url, timeout=310):
+    def __init__(self, process, stderr, client, base_url, timeout=310, *, local_map=None):
         self.process, self.stderr, self.client = process, stderr, client
         self.base_url, self.timeout = base_url, timeout
         self.lock = asyncio.Lock()
@@ -23,9 +25,10 @@ class GameClient:
         self.connected = False
         self.tracker = GameProgress()
         self.active_scope = None
+        self.local_map = map_settings(local_map)
 
     @classmethod
-    async def start(cls, config_path, events_path, timeout=310, *, local_only=False):
+    async def start(cls, config_path, events_path, timeout=310, *, local_only=False, local_map=None):
         try:
             from httpx import AsyncClient
         except ModuleNotFoundError as error:
@@ -41,7 +44,7 @@ class GameClient:
             token = os.environ.get('AIMC_GAME_API_TOKEN')
             headers = {'Authorization': f'Bearer {token}'} if token else {}
             return cls(None, None, AsyncClient(headers=headers, follow_redirects=False, trust_env=False),
-                       base_url.rstrip('/'), timeout)
+                       base_url.rstrip('/'), timeout, local_map=local_map)
         stderr = Path(events_path).open('x')
         process = None
         try:
@@ -53,7 +56,7 @@ class GameClient:
             if not match or int(match[1]) > 65535:
                 raise TransportError('game_transport', 'Game HTTP service did not start; inspect game-events.jsonl')
             client = AsyncClient(follow_redirects=False, trust_env=False)
-            return cls(process, stderr, client, address, timeout)
+            return cls(process, stderr, client, address, timeout, local_map=local_map)
         except BaseException as error:
             try:
                 if process is not None:
@@ -104,10 +107,12 @@ class GameClient:
         inventory = await self._request('GET', '/inventory')
         scan = await self._post('/get_entities', radius=32)
         entities = scan['entities']
+        local_map = await self._read_local_map(status['pos'])
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
                 'inventory_items': inventory['items'], 'empty_slots': inventory['empty_slots'],
                 'held_item': (inventory['held'] or {}).get('name'),
+                'local_map': local_map,
                 'entity_scan': dict(radius=32, origin=point(scan.get('origin', status['pos'])),
                                     distance='3d', scope='client_tracked'),
                 'nearby_entities': [{**{key: value for key, value in entity.items() if key != 'pos'},
@@ -115,6 +120,34 @@ class GameClient:
                                      'category': 'Hostile mobs' if entity['type'] == 'hostile' else entity['type'],
                                      'attackable': entity['type'] in ('hostile', 'animal')}
                                     for entity in entities]}
+
+    async def _read_local_map(self, position):
+        # Use the reported /status position, preserving the API's existing precision.
+        origin = [math.floor(value) for value in position]
+        radius, offsets = self.local_map['radius'], self.local_map['y_offsets']
+        width = 2 * radius + 1
+        points = [[origin[0] + i - radius, origin[1] + dy, origin[2] + j - radius]
+                  for dy in offsets for j in range(width) for i in range(width)]
+
+        async def read(point):
+            try:
+                return character((await self._post('/get_block', pos=point))['name'])
+            except HarnessError as error:
+                if error.code == 'not_loaded': return '?'
+                raise
+
+        # These documented reads are independent. Join them before returning
+        # the observation, including on cancellation or a request error.
+        tasks = [asyncio.create_task(read(point)) for point in points]
+        try:
+            cells = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done(): task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        layers = [dict(dy=dy, rows=[' '.join(cells[(layer * width + j) * width:(layer * width + j + 1) * width])
+                                   for j in range(width)]) for layer, dy in enumerate(offsets)]
+        return dict(origin=origin, radius=radius, layers=layers)
 
     async def _progress(self, *, baseline=False, finalize=False):
         tracker = self.tracker
