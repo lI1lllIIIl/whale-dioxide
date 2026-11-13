@@ -6,7 +6,7 @@ import { Scheduler } from '../runtime/scheduler.ts'
 import { callTool, toolSpecs } from '../tools.ts'
 import { evaluate } from '../evaluation.ts'
 import { handoffRequest, handoffPacket } from '../runtime/handoff.ts'
-import { modelToolFeedback } from './context.ts'
+import { modelObservation, modelToolFeedback } from './context.ts'
 
 const instructions = readFileSync(new URL('../../configs/policy/system-prompt.txt', import.meta.url), 'utf8').trim()
 
@@ -19,7 +19,7 @@ export async function runAgent(game: GamePort, scheduler: Scheduler, model: Mode
   let calls = 0
   for (let turn = 0; turn < config.agent.max_turns; turn++) {
     signal.throwIfAborted()
-    const observation: Message = { role: 'user', content: JSON.stringify({ goal: config.agent.goal, state: game.observe() }) }
+    const observation: Message = { role: 'user', content: JSON.stringify({ goal: config.agent.goal, state: modelObservation(game.observe()) }) }
     const retained = history.slice(-config.agent.history_turns)
     let messages: Message[]
     while (true) {

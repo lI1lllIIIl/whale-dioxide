@@ -10,6 +10,7 @@ import json
 import time
 
 from .runner import HarnessError, Mode, TransportError
+from .context import clean
 
 
 class InterruptRequested(Exception):
@@ -206,7 +207,7 @@ class InterruptManager:
             task=self.task_summary(self.context() or fallback_context), events=events, request=payload,
             interrupted_result=copy.deepcopy(result), entry_observation=copy.deepcopy(observation))
         self.log('interrupt_entered', copy.deepcopy(self.frame))
-        return json.dumps(dict(kind='interrupt_entry', **self.frame), ensure_ascii=False)
+        return json.dumps(clean(dict(kind='interrupt_entry', **self.frame)), ensure_ascii=False)
 
     def active_context(self):
         if not self.frame: return None
@@ -228,10 +229,10 @@ class InterruptManager:
                 or observation.get('dimension') != self.frame['entry_observation'].get('dimension'))
             if task and (task.get('status') == 'returned' or task.get('budget_expired')): invalid = True
             if invalid: target, reason = Mode.THINKING, 'suspended_task_invalid'
-        payload = json.dumps(dict(kind='interrupt_return', interrupt_id=self.frame['id'],
+        payload = json.dumps(clean(dict(kind='interrupt_return', interrupt_id=self.frame['id'],
             reason=reason, source=self.frame['source'], task=self.task_summary(task or self.frame['task']),
             events=self.frame['events'], interrupted_result=self.frame['interrupted_result'],
-            report=report, report_verified=False, observation=observation), ensure_ascii=False)
+            report=report, report_verified=False, observation=observation)), ensure_ascii=False)
         return target, payload
 
     def finish(self, target):

@@ -149,7 +149,7 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
       const items = inventory(session)
       const entity = bot.entity as typeof bot.entity & { isInWater?: boolean; isInLava?: boolean; attributes?: Record<string, { value: number; modifiers?: { operation: number; amount: number }[] }> }
       const mount = vehicle(bot)
-      const nearest = entities(bot, 24, ['hostile'])[0]
+      const nearest = entities(bot, 32, ['hostile'])[0]
       const armor = entity.attributes?.['minecraft:generic.armor'] ?? entity.attributes?.['generic.armor'] ??
         entity.attributes?.['minecraft:armor'] ?? entity.attributes?.armor
       const baseArmor = armor?.value ?? 0
@@ -249,7 +249,7 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
       const interruption = code === 'death' ? 'death' : code === 'interrupted' ? details.interrupted_by : null
       if (interruption) throw new ActionError('interrupted', error?.message ?? 'Action interrupted', {
         ...details, interrupted_by: interruption, health: session.bot.health, pos: pos(session.bot.entity.position),
-        nearest_hostile: entities(session.bot, 24, ['hostile'])[0] ?? null,
+        nearest_hostile: entities(session.bot, 32, ['hostile'])[0] ?? null,
       })
       const mapped: Record<string, string> = {
         invalid_target: 'no_such_entity', target_lost: 'no_such_entity', combat_leash: 'out_of_range',

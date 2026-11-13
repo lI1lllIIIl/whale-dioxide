@@ -2,14 +2,16 @@
 import copy
 import json
 import math
+from .entity_observation import summarize_entities
 
-CONTEXT_VERSION = 'private-facts-v2'
+CONTEXT_VERSION = 'private-facts-compass-entities-v3'
 RUNTIME_FIELDS = {'observed_at', 'started_at', 'elapsed_ms', 'call_id', 'tick'}
 READ_ONLY = {'observe', 'inspect_inventory', 'inspect_container', 'find_blocks', 'switch_mode'}
 
 
 def clean(value):
     if isinstance(value, dict):
+        value = summarize_entities(value)
         return {k: clean(v) for k, v in value.items() if k not in RUNTIME_FIELDS}
     if isinstance(value, list):
         return [clean(v) for v in value]

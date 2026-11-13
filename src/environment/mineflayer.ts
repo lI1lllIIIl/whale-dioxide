@@ -183,9 +183,9 @@ export class MineflayerGame implements GamePort {
       ...this.inspectInventory(),
       time_of_day: bot.time.timeOfDay, known_blocks: known.slice(-32),
       nearby_entities: Object.values(bot.entities)
-        .filter(entity => entity.id !== bot.entity.id && entity.position.distanceTo(bot.entity.position) <= this.radius)
+        .filter(entity => entity.id !== bot.entity.id && entity.isValid !== false && entity.position.distanceTo(bot.entity.position) <= 32)
         .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))
-        .slice(0, 16).map(entity => ({ id: entity.id, name: entity.name ?? entity.type, position: plain(entity.position),
+        .map(entity => ({ id: entity.id, name: entity.name ?? entity.type, position: plain(entity.position),
           category: entity.kind ?? 'unknown', attackable: entity.type !== 'player' && entity.isValid !== false && entity.health !== 0 && attackableCategory(entity.kind),
           ...(entity.username ? { username: entity.username } : {}) })),
     }

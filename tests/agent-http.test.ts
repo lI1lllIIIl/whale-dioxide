@@ -6,9 +6,43 @@ import { Vec3 } from 'vec3'
 import type { Bot } from 'mineflayer'
 import { readConfig } from '../src/config.ts'
 import { AgentAdvancements } from '../src/environment/http-advancements.ts'
-import { AgentEvents } from '../src/environment/http-observe.ts'
+import { AgentEvents, getEntities } from '../src/environment/http-observe.ts'
 import { createAgentHttpServer } from '../src/environment/http.ts'
-import type { MineflayerGame } from '../src/environment/mineflayer.ts'
+import { MineflayerGame } from '../src/environment/mineflayer.ts'
+import { modelObservation } from '../src/agent/context.ts'
+
+test('HTTP and legacy observations include every tracked entity within 32 blocks without rounding coordinates', () => {
+  const origin = new Vec3(.125, 64, -.375)
+  const self = { id: 1, position: origin }
+  const cows = Array.from({ length: 60 }, (_, i) => ({ id: i + 2, name: 'cow', type: 'animal',
+    position: origin.offset(1 + i / 100, 0, 0) }))
+  const skeletons = [30.123456, 31, 32].map((distance, i) => ({ id: i + 100, name: 'skeleton',
+    type: 'hostile', position: origin.offset(0, 0, -distance) }))
+  const outside = { id: 200, name: 'skeleton', type: 'hostile', position: origin.offset(32.01, 0, 0) }
+  const invalid = { id: 201, name: 'skeleton', type: 'hostile', position: origin.offset(1, 0, 0), isValid: false }
+  const bot = { entity: self, entities: Object.fromEntries([self, ...cows, ...skeletons, outside, invalid].map(e => [e.id, e])),
+    game: {}, time: {} } as unknown as Bot
+  const game = { bot, ready: true, radius: 8, signal: new AbortController().signal, ticks: 0,
+    known: new Map(), inventory: () => ({}), inspectInventory: () => ({}), progress: { observe: () => {} } } as unknown as MineflayerGame
+  const queried = getEntities(game, {})
+  assert.equal(queried.radius, 32)
+  assert.deepEqual(queried.origin, origin.toArray())
+  assert.equal(queried.entities.length, 63)
+  assert.deepEqual(queried.entities.slice(-3).map(e => e.id), [100, 101, 102])
+  assert.deepEqual(queried.entities[60].pos, skeletons[0].position.toArray())
+  assert.deepEqual(getEntities(game, { types: ['hostile'] }).entities.map(e => e.id), [100, 101, 102])
+  const observed = MineflayerGame.prototype.observe.call(game)
+  assert.equal(observed.nearby_entities.length, 63)
+  assert.deepEqual(observed.nearby_entities.slice(-3).map(e => e.id), [100, 101, 102])
+  const model = modelObservation(observed).nearby_entities
+  assert.equal(model.count, 63)
+  assert.equal(model.sectors.E.cow.count, 60)
+  assert.deepEqual(model.sectors.E.cow.nearest.map(e => e.id), [2, 3])
+  assert.equal(model.sectors.N.skeleton.count, 3)
+  assert.deepEqual(model.sectors.N.skeleton.nearest.map(e => e.id), [100, 101])
+  assert.equal(model.sectors.N.skeleton.nearest[0].position.z, skeletons[0].position.z)
+  assert.equal(observed.nearby_entities.length, 63)
+})
 
 test('hurt attribution uses projectile owner packets and never a nearby-hostile guess', () => {
   const attacker = { id: 2, name: 'skeleton', type: 'hostile', position: new Vec3(3, 64, 0) }

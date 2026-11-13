@@ -14,6 +14,7 @@ import time
 from harness.cli import feedback
 from harness.game import GameClient
 from harness.game_tools import TOOLS
+from harness.entity_observation import ENTITY_OBSERVATION_VERSION
 from harness.runner import HarnessOptions, Mode, ModeOptions
 from training.algorithms import trainable_parameters, update_group
 from training.checkpoint import digest, save_checkpoint
@@ -115,6 +116,7 @@ def interface(c):
     prompts['thinking'] += ('\n\nTask capabilities (delegate through a Task contract):\n'
                             +'\n'.join(f"{tool['name']}: {tool['description']}" for tool in tools))
     contract={'version':'survival-role-fragments-v3','goal':c['goal'],'prompts':prompts,
+              'observation_encoding':ENTITY_OBSERVATION_VERSION,
               'tools':tools,'thinking_enabled':True,'reward':'Harness global_progress deltas only',
               'reward_source_sha256':digest(local_path(c['reward_source'])),
               'role':c['role'],'policy':c['policy'],

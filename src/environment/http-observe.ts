@@ -22,10 +22,10 @@ export function entities(bot: Bot, radius: number, types?: string[]) {
     .map(entity => ({ entity, type: category(entity), dist: entity.position.distanceTo(bot.entity.position) }))
     .filter(({ entity, type, dist }) => dist <= radius && (!types || types.includes(type) || types.includes(entity.name ?? '')))
     .sort((a, b) => a.dist - b.dist)
-    .slice(0, 40)
     .map(({ entity, type, dist }) => {
       const dropped = type === 'item' ? entity.getDroppedItem() : null
-      return { id: entity.id, type, name: entity.username ?? entity.name ?? entity.type, pos: pos(entity.position),
+      return { id: entity.id, type, name: entity.username ?? entity.name ?? entity.type,
+        pos: [entity.position.x, entity.position.y, entity.position.z],
         dist: round(dist), health: entity.health, ...(dropped ? { item: `${dropped.name}x${dropped.count}` } : {}) }
     })
 }
@@ -66,7 +66,8 @@ export function getEntities({ bot }: MineflayerGame, body: Body) {
   const radius = number(body.radius ?? 32, 'radius', 1, 128, false)
   const types = body.types
   if (types !== undefined && (!Array.isArray(types) || types.some(value => typeof value !== 'string'))) throw badArgs('types must be an array of entity names or categories')
-  return { entities: entities(bot, radius, types) }
+  return { origin: [bot.entity.position.x, bot.entity.position.y, bot.entity.position.z],
+    radius, entities: entities(bot, radius, types) }
 }
 
 export function effects(bot: Bot) {

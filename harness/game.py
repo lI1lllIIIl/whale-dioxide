@@ -102,15 +102,19 @@ class GameClient:
     async def _observe(self):
         status = await self._request('GET', '/status')
         inventory = await self._request('GET', '/inventory')
-        entities = (await self._post('/get_entities', radius=24))['entities']
+        scan = await self._post('/get_entities', radius=32)
+        entities = scan['entities']
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
                 'inventory_items': inventory['items'], 'empty_slots': inventory['empty_slots'],
                 'held_item': (inventory['held'] or {}).get('name'),
-                'nearby_entities': [{**entity, 'position': point(entity['pos']),
+                'entity_scan': dict(radius=32, origin=point(scan.get('origin', status['pos'])),
+                                    distance='3d', scope='client_tracked'),
+                'nearby_entities': [{**{key: value for key, value in entity.items() if key != 'pos'},
+                                     'position': point(entity['pos']),
                                      'category': 'Hostile mobs' if entity['type'] == 'hostile' else entity['type'],
                                      'attackable': entity['type'] in ('hostile', 'animal')}
-                                    for entity in entities[:16]]}
+                                    for entity in entities]}
 
     async def _progress(self, *, baseline=False, finalize=False):
         tracker = self.tracker
