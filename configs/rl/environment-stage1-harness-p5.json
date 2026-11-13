@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "experiment_id": "stage1-atomic-v1",
+  "status": "planned",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 25570,
+    "username": "AIMCRL",
+    "version": "1.20.4",
+    "auth": "offline"
+  },
+  "observation": {
+    "radius": 16
+  },
+  "runtime": {
+    "connect_timeout_ms": 30000,
+    "tool_timeout_ms": 120000,
+    "cancellation_grace_ms": 1000,
+    "run_timeout_ms": 600000,
+    "stop_on_damage": false
+  },
+  "agent": {
+    "goal": "Collect oak logs, craft oak planks, and produce at least one new crafting table. Do not assume materials already exist.",
+    "max_turns": 32,
+    "history_turns": 4,
+    "max_context_chars": 32000
+  },
+  "model": {
+    "endpoint_env": "AIMC_MODEL_ENDPOINT",
+    "model_env": "AIMC_MODEL",
+    "api_key_env": "AIMC_MODEL_API_KEY",
+    "timeout_ms": 120000,
+    "max_completion_tokens": 1024
+  },
+  "evaluation": {
+    "fixture_id": "rl-resources-train-v2",
+    "world_seed": 0,
+    "success": {
+      "kind": "inventory_gain",
+      "item": "crafting_table",
+      "count": 1
+    }
+  }
+}

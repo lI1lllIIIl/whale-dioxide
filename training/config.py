@@ -30,9 +30,20 @@ def read_config(path):
     keys = 'schema_version environment tasks task_ids seed max_groups group_size max_run_seconds split policy optimizer'
     # Resolved v1 configurations may contain the explicit legacy algorithm defaults.
     optional = (' algorithm' if 'algorithm' in data else '') + (' parallel_rollouts' if 'parallel_rollouts' in data else '')
+    optional += (' role task_policy task_adapter' if any(key in data for key in ['role', 'task_policy', 'task_adapter']) else '')
     object_keys(data, keys + optional, 'training')
     if 'parallel_rollouts' in data and type(data['parallel_rollouts']) is not bool:
         raise ValueError('parallel_rollouts must be a boolean')
+    if any(key in data for key in ['role', 'task_policy', 'task_adapter']) and not all(key in data for key in ['role', 'task_policy', 'task_adapter']):
+        raise ValueError('Thinking training requires role, task_policy and task_adapter')
+    if 'role' in data and data['role'] != 'thinking':
+        raise ValueError('Only role=thinking is supported')
+    if data.get('role') == 'thinking':
+        adapter = local_path(data['task_adapter'])
+        if not adapter.is_dir() or not (adapter/'adapter_model.safetensors').is_file() or not (adapter.parent/'checkpoint.json').is_file():
+            raise ValueError('Missing complete frozen Task adapter')
+        if data.get('parallel_rollouts'):
+            raise ValueError('Thinking training does not support parallel rollouts')
     if type(data['schema_version']) is not int or data['schema_version'] not in [1, 2] or data['split'] not in ['train', 'eval']:
         raise ValueError('Invalid training schema or split')
     if data['schema_version'] == 2 and 'algorithm' not in data:
@@ -53,6 +64,8 @@ def read_config(path):
     if env['server']['host'] != '127.0.0.1' or not 25565 <= env['server']['port'] <= 25569 or env['server']['username'] != 'AIMCRL':
         raise ValueError('RL controller only owns the isolated loopback server and AIMCRL player')
     data['policy'] = read_policy(data['policy'])
+    if data.get('role') == 'thinking':
+        data['task_policy'] = read_policy(data['task_policy'])
     o = data['optimizer']
     object_keys(o, 'learning_rate clip_range kl_beta epochs_per_group max_grad_norm', 'optimizer')
     for key, low, high in [('learning_rate', 1e-8, 1e-3), ('clip_range', .01, .5), ('kl_beta', 0, 1), ('max_grad_norm', .01, 10)]:

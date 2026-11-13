@@ -11,8 +11,18 @@ MAX_GENERATION_SECONDS = 110
 
 
 def instructions(specs):
-    if any(spec.get('function', spec).get('name') == 'switch_mode' for spec in specs):
-        return (ROOT/'configs/policy/stage1-system-prompt.txt').read_text().strip()
+    functions = {spec.get('function', spec)['name'] for spec in specs}
+    if 'switch_mode' in functions:
+        prompt = (ROOT/'configs/policy/stage1-system-prompt.txt').read_text().strip()
+        if 'ranged_attack_at' in functions:
+            prompt = prompt.replace(
+                'Use inventory slots, durability and item_key to identify exact stacks. Copy keys from fresh observations. Container and player slot numbers are separate.',
+                'Use current inventory and equipment observations. Equip and transfer items by name.',
+            ).replace('Inventory crafting uses table_position=null. ', '').replace(
+                'Container slots are last-observed facts', 'Container contents are last-observed facts',
+            ).replace('Known blocks and nearby entities are limited to client-loaded terrain.',
+                      'Block searches return exposed blocks in loaded terrain.')
+        return prompt
     return INSTRUCTIONS
 
 

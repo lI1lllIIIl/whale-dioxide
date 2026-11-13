@@ -15,7 +15,25 @@ def validate(config):
     stage1 = [identifier.startswith('stage1-') for identifier in config['task_ids']]
     if any(stage1) and not all(stage1): raise ValueError('Do not mix stage-one and legacy policy interfaces')
     tools = json.loads(subprocess.check_output(['node', str(ROOT / 'scripts/tool_contract.ts'), 'spec-stage1' if all(stage1) else 'spec'], cwd=ROOT, text=True))
-    return interface_manifest(config['policy'], tools)
+    task_policy = config.get('task_policy', config['policy'])
+    task_contract = interface_manifest(task_policy, tools)
+    if config.get('role') != 'thinking':
+        return task_contract
+    from .thinking_interface import interface_manifest as thinking_interface_manifest
+    checkpoint = json.loads((local_path(config['task_adapter']).parent/'checkpoint.json').read_text())
+    if checkpoint['config']['policy'] != config['task_policy']:
+        raise ValueError('Frozen Task checkpoint policy differs from configured Task policy')
+    if checkpoint['base'].get('thinking') is not False:
+        raise ValueError('Frozen Task checkpoint was not trained with thinking disabled')
+    if checkpoint.get('interface_sha256') != task_contract['sha256']:
+        raise ValueError('Frozen Task checkpoint prompt or tool interface differs')
+    return {'version': 1, 'role': 'thinking-training',
+            'thinking': thinking_interface_manifest(config['policy']),
+            'frozen_task': task_contract,
+            'frozen_task_checkpoint': {
+                'adapter': config['task_adapter'],
+                'policy_version': checkpoint['policy_version'],
+                'sha256': checkpoint['artifacts_sha256']['adapter/adapter_model.safetensors']}}
 
 
 def main():
@@ -34,6 +52,8 @@ def main():
         print('OK training configuration; no model load, game connection or weight update'); return
     if args.command == 'train' and config['split'] != 'train':
         raise ValueError('Refusing to train on evaluation fixtures')
+    if config.get('role') == 'thinking' and args.command != 'train':
+        raise ValueError('Thinking-role configuration is train-only')
     if args.output is None:
         raise ValueError('--output is required and must name a new directory under runs/')
     directory = args.output.resolve()
@@ -54,23 +74,45 @@ def main():
     save()
     environment = None
     policy = None
+    frozen_task = None
     try:
         from .policy import HFPolicy
         from .environment import MinecraftEnv
-        from .trainer import run
-        # The game is not started until reset, after all model loading succeeds.
-        policy = HFPolicy(config['policy'], config['seed'], trainable=args.command == 'train', adapter_dir=args.adapter,
-                          with_value_head=args.command == 'train' and config['algorithm']['name'] == 'ppo')
         from .interface import policy_interface
-        policy_interface(policy, contract['tools'])
-        manifest['policy'] = policy.metadata
+        # The game is not started until reset, after all model loading succeeds.
+        if config.get('role') == 'thinking':
+            policy = HFPolicy(config['policy'], config['seed'], trainable=True, enable_thinking=True,
+                              with_value_head=config['algorithm']['name'] == 'ppo')
+            frozen_task = HFPolicy(config['task_policy'], config['seed'], trainable=False,
+                                   adapter_dir=local_path(config['task_adapter']), enable_thinking=False)
+            policy_interface(frozen_task, contract['frozen_task']['tools'])
+            manifest['policy'] = policy.metadata
+            manifest['frozen_task_policy'] = frozen_task.metadata
+            manifest['gradient_boundary'] = ('thinking_lora_and_value_head' if policy.value_head is not None
+                                             else 'thinking_lora_only')
+        else:
+            policy = HFPolicy(config['policy'], config['seed'], trainable=args.command == 'train', adapter_dir=args.adapter,
+                              with_value_head=args.command == 'train' and config['algorithm']['name'] == 'ppo')
+            policy_interface(policy, contract['tools'])
+            manifest['policy'] = policy.metadata
         environment = MinecraftEnv(local_path(config['environment']), local_path(config['tasks']), directory)
-        actual = policy_interface(policy, environment.spec['tools'])
-        if actual['sha256'] != contract['sha256']: raise ValueError('Worker tool registry changed since validation')
+        if config.get('role') == 'thinking':
+            actual = policy_interface(frozen_task, environment.spec['tools'])
+            if actual['sha256'] != contract['frozen_task']['sha256']:
+                raise ValueError('Worker tool registry changed since validation')
+        else:
+            actual = policy_interface(policy, environment.spec['tools'])
+            if actual['sha256'] != contract['sha256']:
+                raise ValueError('Worker tool registry changed since validation')
         manifest['status'] = 'running'; save()
         if args.resume is not None: manifest['resumed_from'] = str(local_path(str(args.resume)).relative_to(ROOT))
-        result = run(config, policy, environment, directory, train=args.command == 'train',
-                     resume=args.resume, adapter_dir=args.adapter)
+        if config.get('role') == 'thinking':
+            from .thinking import run
+            result = run(config, policy, frozen_task, environment, directory, resume=args.resume)
+        else:
+            from .trainer import run
+            result = run(config, policy, environment, directory, train=args.command == 'train',
+                         resume=args.resume, adapter_dir=args.adapter)
         manifest.update({'status': 'completed', **result})
     except BaseException as error:
         manifest['status'] = 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed'
@@ -90,6 +132,7 @@ def main():
             manifest['finished_at_utc'] = datetime.now(timezone.utc).isoformat()
             manifest['cleanup_errors'] = (directory / 'cleanup-errors.json').exists()
             if policy is not None: manifest['policy_version_final'] = policy.version
+            if frozen_task is not None: manifest['frozen_task_policy_version_final'] = frozen_task.version
             save()
 
 

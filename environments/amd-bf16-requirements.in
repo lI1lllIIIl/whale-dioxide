@@ -1,0 +1,8 @@
+# Linux x86_64 / Python 3.12; AMD's ROCm 7.2.1 Radeon wheels.
+# Separate from the existing NVIDIA CUDA lock. No quantization dependency.
+torch @ https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1.lw.gitff65f5bc-cp312-cp312-linux_x86_64.whl
+triton @ https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.1/triton-3.5.1%2Brocm7.2.1.gita272dfa8-cp312-cp312-linux_x86_64.whl
+transformers==5.22.1
+accelerate==1.15.0
+peft==0.21.0
+httpx==0.28.1

@@ -306,6 +306,19 @@ class CpuAlgorithmTests(unittest.TestCase):
                 if name in expected:
                     self.assertTrue(p.requires_grad); self.assertTrue(torch.equal(p, expected[name]))
             for name, tensor in saved_head.items(): self.assertTrue(torch.equal(tensor, policy.value_head.state_dict()[name]))
+            # Frozen PPO collectors must restore the saved critic, not a fresh head.
+            policy.trainable=False
+            with torch.no_grad():
+                policy.value_head.weight.zero_();policy.value_head.bias.zero_()
+            policy.load_evaluation_adapter(directory/'adapter')
+            for name,tensor in saved_head.items():self.assertTrue(torch.equal(tensor,policy.value_head.state_dict()[name]))
+            self.assertFalse(any(p.requires_grad for p in policy.value_head.parameters()))
+            self.assertIn('checkpoint_critic_sha256',policy.metadata)
+            critic_path=directory/'adapter/value_head.pt'
+            original=critic_path.read_bytes();critic_path.write_bytes(original+b'corrupt')
+            with self.assertRaisesRegex(ValueError,'critic checksum'):
+                policy.load_evaluation_adapter(directory/'adapter')
+            critic_path.write_bytes(original)
             with torch.no_grad():
                 for p in trainable_parameters(policy): p.zero_()
             # Actor-only evaluation can consume a PPO checkpoint without a critic.

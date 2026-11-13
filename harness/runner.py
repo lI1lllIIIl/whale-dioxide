@@ -83,6 +83,12 @@ SWITCH_TOOL = {
 }
 
 
+def switch_tool(source):
+    tool = copy.deepcopy(SWITCH_TOOL)
+    tool['parameters']['properties']['mode']['enum'] = [mode.value for mode in Mode if mode != source]
+    return tool
+
+
 class StateMachine:
     """Every cross-mode edge is allowed; self-transitions are invalid actions."""
     def __init__(self, initial):
@@ -283,7 +289,7 @@ async def _run(options, payload, runtime):
         await checkpoint()
         mode = machine.mode
         config, session = options.modes[mode], sessions[mode]
-        tools = [*config.tools, SWITCH_TOOL]
+        tools = [*config.tools, switch_tool(mode)]
         saved = runtime.pending_request
         state = saved['observation'] if saved else await config.observe() if config.observe else None
         if options.progress and not saved:

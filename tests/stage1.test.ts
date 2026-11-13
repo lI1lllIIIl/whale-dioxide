@@ -53,10 +53,17 @@ test('only genuine blocker evidence accepts thinking; solvable instances reject 
       const attempt = r(e.tool, e.status, e.arguments, e.error_code ?? undefined)
       tracker.update(initial, 2, false, attempt.result.status !== 'succeeded', attempt.result, attempt.arguments)
     }
-    const accepted = tracker.update(initial, 3, true, false, undefined, {}, null, true)
+    const accepted = tracker.update(initial, 3, true, false, undefined, { payload: 'outcome=blocked; evidence=test; request=replan' }, null, true)
     assert.equal(accepted.thinking_accepted, true)
     assert.equal(accepted.success, false)
     assert.equal(accepted.components.thinking, 1)
+    const wrongOutcome = new RewardTracker(task, initial, 0)
+    for (const evidence of task.handoff_rule!.evidence) {
+      const e = evidence as any, attempt = r(e.tool, e.status, e.arguments, e.error_code ?? undefined)
+      wrongOutcome.update(initial, 1, false, attempt.result.status !== 'succeeded', attempt.result, attempt.arguments)
+    }
+    assert.equal(wrongOutcome.update(initial, 2, true, false, undefined,
+      { payload: 'outcome=success; evidence=wrong claim' }, null, true).thinking_accepted, false)
   }
 })
 
@@ -65,15 +72,15 @@ test('thinking switch is terminal and deduplicated without executing a thinking 
   const task = effectiveTask(sample.task, 'eval')
   const episode = new Episode(port(), task, config, () => {}, () => 0)
   try {
-    const invalid = await episode.step('interrupt', 'switch_mode', { mode: 'interrupt', payload: null })
+    const invalid = await episode.step('interrupt', 'switch_mode', { mode: 'interrupt', payload: 'outcome=blocked; evidence=test; request=replan' })
     assert.equal(invalid.terminated, false); assert.equal(invalid.tool_result.error.code, 'unsupported_mode')
     const old = await episode.step('old', 'handoff', {})
     assert.equal(old.tool_result.error.code, 'unknown_tool')
-    const end = await episode.step('switch', 'switch_mode', { mode: 'thinking', payload: null })
+    const end = await episode.step('switch', 'switch_mode', { mode: 'thinking', payload: 'outcome=blocked; evidence=unproven; request=replan' })
     assert.equal(end.reason, 'thinking_requested'); assert.equal(end.terminated, true)
     assert.equal(end.success, false); assert.equal(end.thinking_accepted, false)
-    assert.deepEqual(end.mode_switch, { kind: 'mode_switch', from: 'task', to: 'thinking', payload: null })
-    assert.deepEqual(await episode.step('switch', 'switch_mode', { mode: 'thinking', payload: null }), end)
+    assert.deepEqual(end.mode_switch, { kind: 'mode_switch', from: 'task', to: 'thinking', payload: 'outcome=blocked; evidence=unproven; request=replan' })
+    assert.deepEqual(await episode.step('switch', 'switch_mode', { mode: 'thinking', payload: 'outcome=blocked; evidence=unproven; request=replan' }), end)
     await assert.rejects(episode.step('late', 'observe', {}), /closed/)
   } finally { episode.close() }
 })
@@ -133,15 +140,22 @@ test('step exhaustion adds failure once and an already expired decision incurs n
   } finally { expired.close() }
 })
 
-test('successful task completion still pays the action cost, and invalid cost configs are rejected', async () => {
+test('successful task completion requires a second decision returning to thinking', async () => {
   const sample = cases.find((c: any) => c.spec.family === 'interaction' && c.spec.outcome === 'solvable')
   const task = effectiveTask(sample.task, sample.spec.split)
   const game = port(); game.interact = async () => ({})
   const episode = new Episode(game, task, config, () => {}, () => 0)
   try {
     const args = task.conditions![0] as any
-    const result = await episode.step('activate', 'interact', args.arguments)
+    const pending = await episode.step('activate', 'interact', args.arguments)
+    assert.equal(pending.goal_achieved, true)
+    assert.equal(pending.success, false)
+    assert.equal(pending.terminated, false)
+    assert.equal(pending.reason, 'goal_achieved_pending_switch')
+    assert.equal(pending.reward, -.01)
+    const result = await episode.step('switch', 'switch_mode', { mode: 'thinking', payload: 'outcome=success; completed_goal=test; evidence=activated; request=choose_next_subgoal' })
     assert.equal(result.success, true)
+    assert.equal(result.thinking_accepted, true)
     assert.equal(result.reward, .99)
   } finally { episode.close() }
   const bad = structuredClone(sample.task); bad.reward.step_cost = -.01

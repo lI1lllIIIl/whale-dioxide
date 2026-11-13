@@ -14,6 +14,7 @@ import inspect
 
 from .context import ContextMemory
 from .game import GameClient, ROOT
+from .game_tools import TOOLS
 from .runner import HarnessError, TransportError, validate_message
 from training.config import local_path, read_policy
 from training.interface import interface_manifest, sample_decision
@@ -35,7 +36,9 @@ def read_config(path):
     if environment['runtime']['run_timeout_ms'] < config['max_run_seconds'] * 1000:
         raise ValueError('Environment run timeout is shorter than trained harness budget')
     policy = read_policy(config['policy'])
-    specs = json.loads(subprocess.check_output(['node', str(ROOT/'scripts/tool_contract.ts'), 'spec-stage1'], cwd=ROOT, text=True))
+    stage1 = json.loads(subprocess.check_output(['node', str(ROOT/'scripts/tool_contract.ts'), 'spec-stage1'], cwd=ROOT, text=True))
+    specs = [{'type': 'function', 'function': spec} for spec in TOOLS]
+    specs.extend(spec for spec in stage1 if spec['function']['name'] == 'switch_mode')
     return config, environment_path, environment, policy, specs, interface_manifest(policy, specs)
 
 

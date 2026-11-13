@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -43,6 +44,47 @@ def rollout(game,policies):
 
 
 class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_global_cutoff_during_the_last_world_is_incomplete_but_world_timeout_completes(self):
+        for episode_seconds, remaining, expected in ((600,.05,'incomplete'),(1,5,'completed')):
+            with self.subTest(expected=expected):
+                shared=load_config(ROOT/'configs/rl/survival-alternating-9b.json')
+                c=evaluation_config(shared,{r:None for r in shared['roles']})
+                c.update(world_seeds=[11],episode_seconds=episode_seconds)
+                c['interrupts']['enabled']=False
+                game=GameDouble()
+                observation=game.observation(); observation['inventory']={}
+                progress=GameProgress().update(observation,{},[],[])
+                game.rpc=AsyncMock(return_value=dict(observation=observation))
+                game.observe=AsyncMock(return_value=observation)
+                game.progress=AsyncMock(return_value=progress)
+                game.close=AsyncMock()
+                cancelled=asyncio.Event()
+                class SlowPolicy(FrozenPolicy):
+                    async def sample_async(self,*args,**kwargs):
+                        try: await asyncio.Event().wait()
+                        finally: cancelled.set()
+                policies={m:SlowPolicy(m,game) for m in Mode}
+                with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-evaluation-cutoff-') as directory:
+                    out=Path(directory); manifest=dict(episodes=[])
+                    # Keep server setup out of the budget fixture. The actual
+                    # harness timeout, cancellation, cleanup and aggregation run.
+                    with patch('training.survival.GameClient.start',new=AsyncMock(return_value=game)), \
+                         patch('training.survival_eval.prepare_server',return_value='offline-budget-world'), \
+                         patch('training.survival.controller'), \
+                         patch('training.survival_eval.time',SimpleNamespace(monotonic=lambda:100.)):
+                        await evaluate_worlds(c,policies,out,manifest,interface(c),100.+remaining)
+                    episode=manifest['episodes'][0]
+                    reason='evaluation_time_budget' if expected=='incomplete' else 'world_time_budget'
+                    self.assertEqual(episode['ending']['reason'],reason)
+                    self.assertEqual(episode['status'],expected)
+                    self.assertEqual(manifest['status'],expected)
+                    self.assertEqual(manifest['summary']['worlds'],1)
+                    self.assertEqual(manifest['summary']['completed_worlds'],int(expected=='completed'))
+                    self.assertEqual(episode['global_progress'],progress)
+                    self.assertEqual(json.loads((out/'world-0000/result.json').read_text()),episode)
+                    self.assertTrue(cancelled.is_set())
+                    game.close.assert_awaited_once()
+
     async def test_native_evaluation_world_lifecycle_reuses_contract_and_preserves_repeat_seed_worlds(self):
         shared=load_config(ROOT/'configs/rl/survival-alternating-9b.json')
         c=evaluation_config(shared,{r:None for r in shared['roles']})

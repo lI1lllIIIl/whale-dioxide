@@ -81,7 +81,9 @@ python -B -m training.survival_eval validate \
   --set evaluation.max_turns=60
 ```
 
-每局保存实际结束原因、角色生成次数、工具结果/失败、Task 交回和 Interrupt 进入/退出记录、最后观察，以及最终环境 reward、死亡与里程碑。Task 返回次数不代表环境验证的子目标成功；`success` 仅表示环境报告 `kill_dragon`。总 manifest 保存角色版本、checkpoint/接口身份、各局结果和汇总。评估预算未覆盖全部指定世界时记录 `incomplete`，保留本轮训练 checkpoint 并停止调度；真实基础设施异常记录失败，不自动重试。
+每局保存实际结束原因、角色生成次数、工具结果/失败、Task 交回和 Interrupt 进入/退出记录、最后观察，以及最终环境 reward、死亡与里程碑。Task 返回次数不代表环境验证的子目标成功；`success` 仅表示环境报告 `kill_dragon`。总 manifest 保存角色版本、checkpoint/接口身份、各局结果和汇总。
+
+单局达到配置时限时记录 `world_time_budget`，视为完成该局评估；整轮剩余预算先到期时记录 `evaluation_time_budget`，该局与整轮均为 `incomplete`，包括最后一局已经启动的情况。汇总的 `worlds` 包含部分局，`completed_worlds` 只统计完整结束的局。部分结果与本轮训练 checkpoint 保留，调度在此停止。评估 CLI 对 `incomplete` 仍返回非零退出码；父调度器读取已保存的 manifest 后保留该状态。真实进程或基础设施异常记录失败，不自动重试。
 
 离线检查使用显式 CPU 策略/游戏替身验证冻结执行、Task 预算与生成期自动抢占，以及每轮组合的文件交接。它们不代表真实 9B/GPU/Minecraft 执行或学习效果验收。
 

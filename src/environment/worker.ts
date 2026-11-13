@@ -27,7 +27,12 @@ async function request(message: any) {
     case 'observe':
       if (!game) throw new Error('No active game session')
       game.signal.throwIfAborted()
+      if (game.waitUntilReady) await game.waitUntilReady(AbortSignal.any([
+        shutdown.signal, game.signal, AbortSignal.timeout(config.runtime.connect_timeout_ms)]))
       return game.observe()
+    case 'progress':
+      if (!game?.globalProgress) throw new Error('Global progress is unavailable')
+      return game.globalProgress(message.finalize === true)
     case 'navigation_probe':
       if (!game?.navigationProbe) throw new Error('Navigation probe is unavailable')
       game.signal.throwIfAborted()
@@ -47,8 +52,12 @@ async function request(message: any) {
       if (!game || !scheduler) throw new Error('No active game session')
       if (typeof message.call_id !== 'string' || !message.call_id) throw new Error('Missing call ID')
       game.signal.throwIfAborted()
+      const actionSignals = [shutdown.signal, game.signal]
+      if (game.actionSignal) actionSignals.push(game.actionSignal())
       const result = await callTool(game, scheduler, message.call_id, message.tool, message.args,
-        config.runtime.tool_timeout_ms, AbortSignal.any([shutdown.signal, game.signal]))
+        config.runtime.tool_timeout_ms, AbortSignal.any(actionSignals))
+      if (game.waitUntilReady && !game.signal.aborted) await game.waitUntilReady(AbortSignal.any([
+        shutdown.signal, game.signal, AbortSignal.timeout(config.runtime.connect_timeout_ms)]))
       log('game_tool_result', result)
       if (scheduler.poisoned || game.signal.aborted) throw new ActionError('session_invalid', 'Game session disconnected; no further actions permitted', result)
       return result

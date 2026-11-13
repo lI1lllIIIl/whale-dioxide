@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "environment": "configs/rl/environment.json",
+  "tasks": "configs/rl/tasks.json",
+  "task_ids": [
+    "wooden-pickaxe",
+    "stone-pickaxe",
+    "iron-ingots",
+    "iron-pickaxe"
+  ],
+  "seed": 20261101,
+  "max_groups": 1,
+  "group_size": 4,
+  "max_run_seconds": 3600,
+  "split": "train",
+  "policy": "configs/policy/qwen35-bf16.json",
+  "optimizer": {
+    "learning_rate": 1e-05,
+    "clip_range": 0.2,
+    "kl_beta": 0.0,
+    "epochs_per_group": 1,
+    "max_grad_norm": 1.0
+  }
+}

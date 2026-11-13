@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "environment": "configs/rl/environment-stage1.json",
+  "tasks": "configs/rl/tasks-stage1.json",
+  "task_ids": [
+    "stage1-navigation",
+    "stage1-gathering",
+    "stage1-inventory"
+  ],
+  "seed": 20261108,
+  "max_groups": 6,
+  "group_size": 3,
+  "max_run_seconds": 10800,
+  "split": "train",
+  "policy": "configs/policy/qwen35-thinking.json",
+  "optimizer": {
+    "learning_rate": 0.00001,
+    "clip_range": 0.2,
+    "kl_beta": 0.0,
+    "epochs_per_group": 1,
+    "max_grad_norm": 1.0
+  },
+  "algorithm": {
+    "name": "ppo",
+    "minibatch_episodes": 1,
+    "gamma": 1.0,
+    "gae_lambda": 0.95,
+    "value_coefficient": 0.5,
+    "value_clip_range": 0.2,
+    "normalize_advantages": true
+  },
+  "parallel_rollouts": false,
+  "role": "thinking",
+  "task_policy": "configs/policy/qwen35.json",
+  "task_adapter": "runs/stage1-harness-switch-grpo-20261108-v2/group-0005/adapter"
+}

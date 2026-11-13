@@ -109,88 +109,15 @@ class OverworldTests(unittest.TestCase):
 
 
 class ExplorationLoopTests(unittest.IsolatedAsyncioTestCase):
-    async def test_water_during_a_waypoint_triggers_recovery(self):
-        class WaterGame(MutableGame):
-            def __init__(self):
-                super().__init__(state())
-                self.in_water = False
-                self.recovered = False
-
-            async def probe(self):
-                return {'in_water': self.in_water, 'directions': {}}
-
-            async def recover(self, mode, target=None):
-                self.assert_mode = mode
-                self.in_water = False
-                self.recovered = True
-                return {'status': 'succeeded'}
-        game = WaterGame()
+    async def test_water_during_a_waypoint_stops_exploration(self):
+        game = MutableGame(state())
         async def task_runner(_policy, _game, _goal, _specs, **_kwargs):
-            game.in_water = True
-            return {'reason': 'safety_in_water', 'final_observation': game.observation}
+            game.observation['in_water'] = True
+            return {'reason': 'model_finished', 'final_observation': game.observation}
         result = await run_exploration(None, game, [], seed=1, max_turns=2,
             deadline=time.monotonic()+10, max_waypoints=1, log=lambda *_: None, task_runner=task_runner)
-        self.assertEqual(result['reason'], 'waypoint_budget')
-        self.assertTrue(game.recovered)
-        self.assertEqual(game.assert_mode, 'shore')
-        self.assertEqual(result['waypoints'][-1]['reason'], 'seek_dry_shore')
-
-    async def test_stop_reason_detects_water_from_private_probe(self):
-        game = MutableGame(state(), {'in_water': True, 'directions': {}})
+        self.assertEqual(result['reason'], 'safety_in_water')
         self.assertEqual(await exploration_stop_reason(game, game.observation), 'in_water')
-        self.assertEqual(await exploration_stop_reason(game, state(health=5)), 'in_water')
-
-    async def test_water_recovery_runs_without_model_and_records_result(self):
-        class WaterGame(MutableGame):
-            def __init__(self, succeeds):
-                super().__init__(state())
-                self.in_water = True
-                self.succeeds = succeeds
-                self.calls = []
-
-            async def probe(self):
-                return {'in_water': self.in_water, 'directions': {}}
-
-            async def recover(self, mode, target=None):
-                self.calls.append((mode, target))
-                if self.succeeds:
-                    self.in_water = False
-                    self.observation = state(3, 0)
-                return {'status': 'succeeded' if self.succeeds else 'failed'}
-        async def forbidden(*_args, **_kwargs):
-            self.fail('Recovery must not ask the model to act')
-        success = WaterGame(True)
-        result = await run_exploration(None, success, [], seed=1, max_turns=2,
-            deadline=time.monotonic()+10, max_waypoints=1, log=lambda *_: None, task_runner=forbidden)
-        self.assertEqual(result['reason'], 'waypoint_budget')
-        self.assertEqual(result['waypoints'][0]['reason'], 'seek_dry_shore')
-        self.assertEqual(success.calls, [('shore', None)])
-        failure = WaterGame(False)
-        result = await run_exploration(None, failure, [], seed=1, max_turns=2,
-            deadline=time.monotonic()+10, max_waypoints=1, log=lambda *_: None, task_runner=forbidden)
-        self.assertEqual(result['reason'], 'water_escape_unavailable')
-
-    async def test_low_health_in_water_recovers_then_stops_exploration(self):
-        class WaterGame(MutableGame):
-            def __init__(self):
-                super().__init__(state(health=5))
-                self.in_water = True
-                self.recoveries = 0
-
-            async def probe(self):
-                return {'in_water': self.in_water, 'directions': {}}
-
-            async def recover(self, mode, target=None):
-                self.recoveries += 1
-                self.in_water = False
-                return {'status': 'succeeded'}
-        game = WaterGame()
-        async def forbidden(*_args, **_kwargs):
-            self.fail('Low health must stop exploration after shore recovery')
-        result = await run_exploration(None, game, [], seed=1, max_turns=2,
-            deadline=time.monotonic()+10, max_waypoints=1, log=lambda *_: None, task_runner=forbidden)
-        self.assertEqual(game.recoveries, 1)
-        self.assertEqual(result['reason'], 'safety_low_health')
 
     async def test_repeated_navigation_failure_uses_body_backtrack(self):
         class BacktrackGame(MutableGame):
@@ -198,8 +125,9 @@ class ExplorationLoopTests(unittest.IsolatedAsyncioTestCase):
                 super().__init__(state())
                 self.calls = []
 
-            async def recover(self, mode, target=None):
-                self.calls.append((mode, target))
+            async def execute(self, call, arguments):
+                self.calls.append((call, arguments))
+                target = arguments['position']
                 self.observation = state(target['x'], target['z'])
                 return {'status': 'succeeded'}
         game = BacktrackGame()
@@ -213,7 +141,7 @@ class ExplorationLoopTests(unittest.IsolatedAsyncioTestCase):
             deadline=time.monotonic()+10, max_waypoints=4, log=lambda *_: None, task_runner=task_runner)
         self.assertEqual(result['reason'], 'waypoint_budget')
         self.assertEqual(len(goals), 3)
-        self.assertEqual(game.calls[0][0], 'backtrack')
+        self.assertEqual(game.calls[0][0]['function']['name'], 'navigate')
         self.assertTrue(result['waypoints'][-1]['recovery_succeeded'])
 
     async def test_thinking_request_replans_bounded_navigation_without_thinking_model(self):
@@ -233,13 +161,13 @@ class ExplorationLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([data['payload'] for kind, data in events if kind == 'exploration_handoff'],
                          ['path blocked', 'path blocked'])
 
-    async def test_guard_rejects_unrelated_actions_and_observed_water(self):
+    async def test_guard_rejects_unrelated_actions_and_distant_targets(self):
         game = MutableGame(state(), {'directions': {'N': {'status': 'water'}}})
         with self.assertRaisesRegex(HarnessError, 'Only observation and navigation'):
             await exploration_guard(game, {'function': {'name': 'collect_blocks'}}, {}, state())
-        with self.assertRaisesRegex(HarnessError, 'water ahead'):
+        with self.assertRaisesRegex(HarnessError, 'no farther than 24 blocks'):
             await exploration_guard(game, {'function': {'name': 'navigate'}},
-                                    {'position': {'x': 0, 'y': 70, 'z': -12}}, state())
+                                    {'position': {'x': 0, 'y': 70, 'z': -30}}, state())
         await exploration_guard(game, {'function': {'name': 'observe'}}, {}, state())
 
     async def test_two_waypoints_produce_actual_progress_records(self):

@@ -5,6 +5,7 @@ tool interface remain unchanged. Direction changes are deliberate and logged.
 """
 import math
 import time
+import uuid
 from .runner import HarnessError
 
 
@@ -74,27 +75,10 @@ async def exploration_guard(game, call, arguments, state):
     dx, dz = target['x']-here['x'], target['z']-here['z']
     if math.hypot(dx, dz) > 24:
         raise HarnessError('exploration_target_too_far', 'Explore in waypoints no farther than 24 blocks')
-    if not callable(getattr(game, 'probe', None)) or abs(dx)+abs(dz) < 1:
-        return
-    probe = await game.probe()
-    if not isinstance(probe, dict):
-        return
-    angle = math.atan2(dx, -dz)
-    heading = NAMES[round(angle/(math.pi/4)) % 8]
-    reading = probe.get('directions', {}).get(heading, {})
-    if isinstance(reading, dict) and reading.get('status') in ('water', 'lava', 'blocked', 'drop'):
-        raise HarnessError('exploration_route_hazard', f'Observed {reading["status"]} ahead in {heading}; choose another route')
 
 
 async def exploration_stop_reason(game, state):
-    reason = safety_reason(state)
-    if reason and reason not in ('low_health', 'low_food'):
-        return reason
-    if callable(getattr(game, 'probe', None)):
-        probe = await game.probe()
-        if isinstance(probe, dict) and probe.get('in_water') is True:
-            return 'in_water'
-    return reason
+    return 'in_water' if state.get('in_water') else safety_reason(state)
 
 
 class Explorer:
@@ -219,36 +203,21 @@ async def run_exploration(policy, game, specs, *, seed, max_turns, deadline, max
     records = []
     for index in range(max_waypoints):
         state = await game.observe()
-        reason = safety_reason(state)
-        if reason and reason not in ('low_health', 'low_food'):
-            return {'reason': reason, 'waypoints': records, 'final_observation': state,
-                    'portal_readiness': portal_readiness(state)}
+        reason = await exploration_stop_reason(game, state)
         if time.monotonic() >= deadline:
             return {'reason': 'wall_budget', 'waypoints': records, 'final_observation': state,
                     'portal_readiness': portal_readiness(state)}
-        probe = await game.probe() if callable(getattr(game, 'probe', None)) else None
-        if probe is not None:
-            log('navigation_probe', {'index': index, 'probe': probe})
-        if isinstance(probe, dict) and probe.get('in_water') is True and callable(getattr(game, 'recover', None)):
-            recovery = await game.recover('shore')
-            state = await game.observe()
-            log('navigation_recovery', {'index': index, 'result': recovery, 'observation': state})
-            if recovery.get('status') != 'succeeded':
-                return {'reason': 'water_escape_unavailable', 'waypoints': records,
-                        'recovery': recovery, 'final_observation': state,
-                        'portal_readiness': portal_readiness(state)}
-            records.append({'purpose': 'recovery', 'reason': 'seek_dry_shore', 'result': recovery})
-            continue
         if reason:
             return {'reason': reason, 'waypoints': records, 'final_observation': state,
                     'portal_readiness': portal_readiness(state)}
-        waypoint = explorer.propose(state, probe)
+        waypoint = explorer.propose(state)
         if waypoint is None:
             return {'reason': explorer.stall_reason, 'waypoints': records, 'final_observation': state,
                     'portal_readiness': portal_readiness(state)}
         log('exploration_waypoint', {'index': index, **waypoint})
-        if waypoint['purpose'] == 'recovery' and callable(getattr(game, 'recover', None)):
-            recovery = await game.recover('backtrack', waypoint['target'])
+        if waypoint['purpose'] == 'recovery':
+            call = {'id': uuid.uuid4().hex, 'function': {'name': 'navigate'}}
+            recovery = await game.execute(call, {'position': waypoint['target'], 'range': 2})
             state = await game.observe()
             record = explorer.record(state, 'recovery_succeeded' if recovery.get('status') == 'succeeded' else 'recovery_failed')
             records.append({**record, 'result': recovery})
@@ -267,7 +236,7 @@ async def run_exploration(policy, game, specs, *, seed, max_turns, deadline, max
         # The model may have spent time thinking after its last tool result;
         # progress must use a fresh world observation, not its cached snapshot.
         state = await game.observe()
-        post_reason = safety_reason(state)
+        post_reason = await exploration_stop_reason(game, state)
         if post_reason and not task['reason'].startswith('safety_'):
             task = {**task, 'reason': 'safety_' + post_reason}
         record = explorer.record(state, task['reason'])
@@ -276,16 +245,6 @@ async def run_exploration(policy, game, specs, *, seed, max_turns, deadline, max
         if task['reason'] == 'thinking_requested':
             log('exploration_handoff', {'index': index, 'payload': task.get('payload'),
                                         'handling': 'bounded_waypoint_replan'})
-            continue
-        if task['reason'] == 'safety_in_water':
-            recovery = await game.recover('shore') if callable(getattr(game, 'recover', None)) else None
-            state = await game.observe()
-            log('navigation_recovery', {'index': index, 'result': recovery, 'observation': state})
-            if not isinstance(recovery, dict) or recovery.get('status') != 'succeeded':
-                return {'reason': 'water_escape_unavailable', 'waypoints': records,
-                        'recovery': recovery, 'final_observation': state,
-                        'portal_readiness': portal_readiness(state)}
-            records.append({'purpose': 'recovery', 'reason': 'seek_dry_shore', 'result': recovery})
             continue
         if task['reason'] == 'wall_budget' or task['reason'].startswith('safety_'):
             return {'reason': task['reason'], 'waypoints': records, 'final_observation': state,

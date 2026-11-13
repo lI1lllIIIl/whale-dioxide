@@ -61,8 +61,12 @@ def witness(spec, initial, step):
         else: raise ValueError('Unknown witness action')
         if final['terminated'] or final['truncated']: break
     if spec['outcome']=='blocked':
-        execute('switch_mode', dict(mode='thinking', payload='The observed blocker prevents completing the assigned task with the available actions.'))
+        execute('switch_mode', dict(mode='thinking', payload='outcome=blocked; goal=assigned atomic goal; evidence=the witnessed tool failure proves the generated blocker; request=replan'))
         if not final['thinking_accepted'] or final['success']: raise RuntimeError('Thinking transition was not independently accepted')
-    elif not final['success']:
-        raise RuntimeError('Witness did not satisfy the world-state goal')
+    else:
+        if not final or not final['goal_achieved'] or final['terminated'] or final['truncated']:
+            raise RuntimeError('Witness did not reach the pending-switch state')
+        execute('switch_mode', dict(mode='thinking', payload='outcome=success; completed_goal=assigned atomic goal; evidence=the final observation satisfies the evaluator; request=choose_next_subgoal'))
+        if not final['success'] or not final['thinking_accepted']:
+            raise RuntimeError('Completed witness did not return control to thinking')
     return final

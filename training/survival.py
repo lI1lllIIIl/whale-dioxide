@@ -16,7 +16,7 @@ from harness.game import GameClient
 from harness.game_tools import TOOLS
 from harness.entity_observation import ENTITY_OBSERVATION_VERSION
 from harness.local_map import LOCAL_MAP_VERSION, settings as map_settings
-from harness.runner import HarnessOptions, Mode, ModeOptions
+from harness.runner import HarnessOptions, Mode, ModeOptions, switch_tool
 from training.algorithms import trainable_parameters, update_group
 from training.checkpoint import digest, save_checkpoint
 from training.config import ROOT, local_path, read_policy, read_algorithm
@@ -122,7 +122,8 @@ def interface(c):
     contract={'version':'survival-role-fragments-v3','goal':c['goal'],'prompts':prompts,
               'observation_encoding':ENTITY_OBSERVATION_VERSION,
               'local_map':map_settings(c.get('local_map')), 'local_map_format':LOCAL_MAP_VERSION,
-              'tools':tools,'thinking_enabled':True,'reward':'Harness global_progress deltas only',
+              'tools':tools,'switch_tools':{m.value:switch_tool(m) for m in Mode},
+              'thinking_enabled':True,'reward':'Harness global_progress deltas only',
               'reward_source_sha256':digest(local_path(c['reward_source'])),
               'role':c['role'],'policy':c['policy'],
               'peers':{k:c[k] for k in ('task_policy','thinking_policy','interrupt_policy') if k in c},

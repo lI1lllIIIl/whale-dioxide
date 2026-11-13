@@ -131,7 +131,11 @@ class FrozenRollout:
                         turns=self.runtime.turns,switches=self.runtime.switches)
         except HarnessError as error:
             if error.code != 'run_budget': raise
-            return dict(reason='time_budget',mode=self.runtime.mode.value,
+            # Remember which budget limited this run, even if cancellation
+            # cleanup finishes after both deadlines have passed.
+            reason = ('evaluation_time_budget' if self.options.run_timeout_seconds < self.c['episode_seconds']
+                      else 'world_time_budget')
+            return dict(reason=reason,mode=self.runtime.mode.value,
                         turns=self.runtime.turns,switches=self.runtime.switches)
         finally:
             self.world_done = True
@@ -186,17 +190,19 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
             finally:
                 episode['global_progress'] = world.final_progress
                 save()
-        episode['status'] = 'completed'
+        episode['status'] = ('incomplete' if episode['ending']['reason']=='evaluation_time_budget' else 'completed')
         episode['success'] = 'kill_dragon' in (world.final_progress or {}).get('completed',[])
         (world.directory/'result.json').write_text(json.dumps(episode,indent=2,ensure_ascii=False)+'\n')
         save()
+        if episode['status']=='incomplete': break
     episodes = manifest['episodes']
-    manifest['summary'] = dict(worlds=len(episodes),
+    completed = sum(e['status']=='completed' for e in episodes)
+    manifest['summary'] = dict(worlds=len(episodes),completed_worlds=completed,
         reward=sum((e['global_progress'] or {}).get('total_reward',0.) for e in episodes),
         deaths=sum((e['global_progress'] or {}).get('deaths',0) for e in episodes),
         successes=sum(e['success'] for e in episodes),
         game_seconds=sum(e['metrics']['game_seconds'] for e in episodes))
-    manifest['status'] = 'completed' if len(episodes)==len(c['world_seeds']) else 'incomplete'
+    manifest['status'] = 'completed' if completed==len(c['world_seeds']) else 'incomplete'
 
 
 def run(c, out):

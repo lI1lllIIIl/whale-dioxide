@@ -121,12 +121,15 @@ class TrainedHarnessTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TrainedConfigTests(unittest.TestCase):
-    def test_config_uses_the_stage_one_training_interface(self):
+    def test_standard_http_tools_have_a_distinct_checkpoint_interface(self):
         config, _, _, policy, specs, contract = read_config(ROOT/'configs/harness/trained-task.json')
         self.assertEqual(policy['model'], 'Qwen/Qwen3.5-4B')
         self.assertEqual(config['max_turns'], 24)
         training = read_training_config(ROOT/'configs/rl/eval-stage1-qwen35.json')
-        self.assertEqual(contract['sha256'], validate_training(training)['sha256'])
+        self.assertNotEqual(contract['sha256'], validate_training(training)['sha256'])
+        tools = {spec['function']['name']: spec['function'] for spec in specs}
+        self.assertNotIn('equip_inventory_item', tools)
+        self.assertEqual(tools['attack_entity']['parameters']['required'], ['entity_id'])
         self.assertEqual(specs[-1]['function']['name'], 'switch_mode')
 
 

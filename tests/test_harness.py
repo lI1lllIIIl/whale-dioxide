@@ -63,6 +63,14 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     machine.switch(target)
                     self.assertEqual(machine.mode, target)
+            async def model(messages, tools):
+                schema = next(tool for tool in tools if tool['name'] == 'switch_mode')
+                self.assertEqual(schema['parameters']['properties']['mode']['enum'],
+                                 [target.value for target in Mode if target != source])
+                return reply()
+            config = options(**{source.value: ModelDouble(model)})
+            config.initial_mode = source
+            await run_harness(config)
 
     async def test_private_contexts_and_return_to_own_history(self):
         count = 0

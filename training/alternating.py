@@ -152,11 +152,18 @@ def run(c, out, *, launch=launch_stage):
                          initial_checkpoint=stage.get('initial_checkpoint'),
                          frozen_checkpoints={r:p for r,p in manifest['checkpoints'].items() if r != role})
             manifest['stages'].append(entry); save()
-            launch([sys.executable,'-B','-m',
-                    'training.survival_eval' if evaluating else 'training.survival',
-                    'evaluate' if evaluating else 'train','--config',str(config_path),
-                    '--output',str(directory)],cwd=ROOT,check=True)
-            result = json.loads((directory/'manifest.json').read_text())
+            result_path = directory/'manifest.json'
+            try:
+                launch([sys.executable,'-B','-m',
+                        'training.survival_eval' if evaluating else 'training.survival',
+                        'evaluate' if evaluating else 'train','--config',str(config_path),
+                        '--output',str(directory)],cwd=ROOT,check=True)
+            except subprocess.CalledProcessError:
+                if not evaluating or not result_path.is_file(): raise
+                result = json.loads(result_path.read_text())
+                if result['status']!='incomplete': raise
+            else:
+                result = json.loads(result_path.read_text())
             if evaluating and result['status']=='incomplete':
                 entry.update(status='incomplete',summary=result['summary'])
                 manifest['status']='incomplete'

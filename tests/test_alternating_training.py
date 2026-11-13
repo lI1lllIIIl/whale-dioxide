@@ -3,10 +3,11 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
-from training.alternating import load_config, run, stage_config, stage_plan
+from training.alternating import launch_stage, load_config, run, stage_config, stage_plan
 from training.survival_eval import evaluation_config
 from training.checkpoint import digest, save_checkpoint
 from training.config import ROOT
@@ -37,7 +38,7 @@ class AlternatingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Unknown configuration field'):
             load_config(PRESET,['stages.task.max_group=12'])
 
-    def schedule(self, *, incomplete=False, incomplete_evaluation=False):
+    def schedule(self, *, incomplete=False, incomplete_evaluation=False, failed_evaluation=False):
         c = load_config(PRESET)
         requests = []
         # Only the child training process is replaced. The scheduler, JSON
@@ -53,8 +54,20 @@ class AlternatingTests(unittest.TestCase):
                 versions = {r:json.loads((ROOT/p/'checkpoint.json').read_text())['policy_version']
                             if p else 0 for r,p in stage['checkpoints'].items()}
                 (directory/'manifest.json').write_text(json.dumps(dict(
-                    status='incomplete' if incomplete_evaluation else 'completed',
+                    status='failed' if failed_evaluation else 'incomplete' if incomplete_evaluation else 'completed',
                     summary=dict(worlds=len(stage['world_seeds'])),policy_versions=versions)))
+                if incomplete_evaluation or failed_evaluation:
+                    # Use the real evaluation CLI and process launcher. Only
+                    # GPU/game execution is replaced by the saved fixture result.
+                    entry='''import json,sys
+from pathlib import Path
+from unittest.mock import patch
+from training.survival_eval import main
+output=Path(sys.argv[sys.argv.index('--output')+1])
+result=json.loads((output/'manifest.json').read_text())
+with patch('training.survival_eval.run',return_value=result): main()
+'''
+                    launch_stage([*command[:2],'-c',entry,*command[4:]],**kwargs)
                 return
             version = 1 if not stage['initial_checkpoint'] else 2
             count = 0 if incomplete else stage['max_groups']
@@ -116,6 +129,10 @@ class AlternatingTests(unittest.TestCase):
         self.assertEqual(result['status'],'incomplete')
         self.assertIsNotNone(result['checkpoints']['task'])
         self.assertIsNotNone(result['checkpoints']['thinking'])
+
+    def test_evaluation_process_failure_is_not_treated_as_budget_exhaustion(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.schedule(failed_evaluation=True)
 
 
 @unittest.skipUnless(importlib.util.find_spec('torch'),'PyTorch required for real CPU training-state restore')
