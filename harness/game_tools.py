@@ -25,8 +25,8 @@ AIM_POSITION = obj(**{axis: {**schema, 'type': 'number'} for axis, schema in POS
 NAV_POSITION = {**AIM_POSITION, 'required': ['x', 'z']}
 ACTION_OPTIONS = {
     'stop_on': dict(type='array', items=choices('hurt', 'death'),
-                    description='Events that interrupt this action. Omit to use the Agent API default.'),
-    'timeout': {**integer(1, 300_000), 'description': 'Maximum action duration in milliseconds.'},
+                    description='Stop events; omit for API defaults.'),
+    'timeout': {**integer(1, 300_000), 'description': 'Action time limit (ms).'},
 }
 FACES = dict(up=(0, 1, 0), down=(0, -1, 0), north=(0, 0, -1), south=(0, 0, 1), east=(1, 0, 0), west=(-1, 0, 0))
 
@@ -42,36 +42,57 @@ TOOLS = [
     tool('observe', 'Read status, inventory and nearby entities.'),
     tool('inspect_inventory', 'Read inventory stacks, equipment, durability and available space.'),
     tool('find_blocks', 'Find exposed blocks of one type in loaded terrain.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
-    tool('navigate', 'Move within range of a coordinate. Fractional observed coordinates are accepted; y is optional for horizontal movement. Range defaults to 1.',
+    tool('navigate', 'Move within range (default 1) of a position; omit y for horizontal movement.',
          required=['position'], position=NAV_POSITION, range=dict(type='number', minimum=0, maximum=128, default=1), **ACTION_OPTIONS),
-    tool('collect_blocks', 'Search exposed blocks of one type and dig until count matching drop items have been gained or the candidate budget is exhausted.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
-    tool('dig_block', 'Dig one block at an exact coordinate. Collect drops by default; gained reports the actual items received and warning may report an unsuitable tool.',
+    tool('collect_blocks', 'Find and dig exposed blocks until count matching drops are gained or candidates run out.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
+    tool('dig_block', 'Dig one block; collect drops by default. Returns actual gains and tool warnings.',
          required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
-    tool('craft', 'Craft at least count new items. The game service locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
-    tool('place_block', 'Place at the cell adjacent to the given reference position and face. The game service chooses a valid support.', item=ITEM, reference_position=POSITION, face=choices(*FACES)),
+    tool('craft', 'Craft at least count new items; locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
+    tool('place_block', 'Place in the cell at reference_position + face; selects valid support.', item=ITEM, reference_position=POSITION, face=choices(*FACES)),
     tool('place_nearby', 'Automatically place an owned crafting table or furnace nearby.', item=choices('crafting_table', 'furnace')),
     tool('equip', 'Equip an item by name in the given equipment position.', item=ITEM, slot=choices('hand', 'off-hand', 'head', 'torso', 'legs', 'feet')),
-    tool('use_item', 'Use an owned item: eat or drink, hold a shield, throw, fish or place a vehicle. Equips it automatically. Optionally aim using entity_id or position, never both; spyglass, splash/lingering potions, ender eye and fishing require a target. Items requiring a block target belong to interact. A thrown projectile does not confirm a hit or teleportation.',
+    tool('use_item', 'Equip and use: eat, drink, shield, throw, fish or place a vehicle. Aim with entity_id OR position; required for spyglass, splash/lingering potions, ender eye and fishing. For block targets use interact. Throwing does not confirm a hit or teleport.',
          required=['item'], item=ITEM, entity_id=ENTITY, position=AIM_POSITION,
          source=choices('hand', 'off-hand'),
-         ms={**integer(1, 10_000), 'description': 'Hold duration in milliseconds for shield, spyglass or goat horn.'},
+         ms={**integer(1, 10_000), 'description': 'Hold time (ms): shield, spyglass, goat horn.'},
          **ACTION_OPTIONS),
     tool('interact', 'Interact with a block at a coordinate. Use container tools for storage windows.', position=POSITION),
-    tool('inspect_container', 'Read chest/barrel storage or furnace input, fuel, output and cooking progress. Reinspect a working furnace for current contents.', position=POSITION),
-    tool('transfer_container_item', 'Deposit or withdraw items by name. Section defaults to storage for chests/barrels; use input, fuel or output for a furnace. Inspect first to continue a nonempty furnace, add fuel or take existing output. Output only permits withdrawal.',
+    tool('inspect_container', 'Approach and open a chest, barrel or furnace; read contents and furnace progress.', position=POSITION),
+    tool('transfer_container_item', 'Deposit/withdraw named items. Section defaults to storage; furnaces use input/fuel/output. Inspect first; output allows withdrawal only.',
          required=['position', 'direction', 'item', 'count'], position=POSITION, direction=choices('deposit', 'withdraw'),
          item=ITEM, count=integer(1, 64), section=choices('storage', 'input', 'fuel', 'output')),
-    tool('smelt', 'Put a small batch of raw material and fuel in an empty furnace, wait for and take its actual output. Supports ores, food, logs and other furnace recipes. fuel_count defaults to 1; supply enough fuel for the batch. Use inspect_container and transfer_container_item for a nonempty furnace.',
+    tool('smelt', 'Load an empty furnace, wait and take its output. Supply enough fuel; fuel_count defaults to 1. For a nonempty furnace use inspect_container and transfer_container_item.',
          required=['item', 'fuel', 'count', 'furnace_position'], item=ITEM, fuel=ITEM, count=integer(1, 8),
          furnace_position=POSITION, fuel_count=integer(1, 64)),
-    tool('attack_entity', 'Use standard melee attack, following the target until killed or timed out and collecting drops. Default timeout is 20000 ms and only death interrupts. Set stop_on to ["hurt", "death"] to regain control when damaged and decide whether to retreat.',
+    tool('attack_entity', 'Follow, melee and collect drops. Default timeout: 20000 ms; stop_on: ["death"]. Add "hurt" to regain control on damage.',
          required=['entity_id'], entity_id=ENTITY, **ACTION_OPTIONS),
-    tool('ranged_attack', 'Fire one shot at an entity. A fired projectile does not confirm a hit. By default only death interrupts; stop_on and timeout are optional.',
+    tool('ranged_attack', 'Fire once at an entity; firing does not confirm a hit. Default stop_on: ["death"].',
          required=['entity_id', 'weapon'], entity_id=ENTITY, weapon=choices('bow', 'crossbow', 'trident'), **ACTION_OPTIONS),
-    tool('ranged_attack_at', 'Fire one shot at a coordinate. A fired projectile does not confirm a hit. By default only death interrupts; stop_on and timeout are optional.',
+    tool('ranged_attack_at', 'Fire once at a position; firing does not confirm a hit. Default stop_on: ["death"].',
          required=['position', 'weapon'], position=AIM_POSITION, weapon=choices('bow', 'crossbow', 'trident'), **ACTION_OPTIONS),
 ]
 BY_NAME = {spec['name']: spec for spec in TOOLS}
+
+
+def _model_schema(schema):
+    """Omit storage/coordinate bounds from model input, retaining action limits."""
+    if schema == ITEM:
+        return dict(type='string')
+    if schema == ENTITY:
+        return dict(type='integer', minimum=0)
+    if schema in (POSITION, AIM_POSITION, NAV_POSITION):
+        return {**schema, 'properties': {axis: {'type': value['type']}
+                                       for axis, value in schema['properties'].items()}}
+    if schema['type'] == 'object':
+        return {**schema, 'properties': {key: _model_schema(value)
+                                       for key, value in schema['properties'].items()}}
+    if schema['type'] == 'array':
+        return {**schema, 'items': _model_schema(schema['items'])}
+    return dict(schema)
+
+
+# All model entrypoints use TOOLS; execute() keeps the full validation schemas.
+TOOLS = [{**spec, 'parameters': _model_schema(spec['parameters'])} for spec in TOOLS]
 
 
 def validate(schema, value):

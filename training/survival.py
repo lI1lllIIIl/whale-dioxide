@@ -112,8 +112,8 @@ def prepare_server(seed, *, level_name=None):
 def interface(c):
     prompts={m.value:(ROOT/f'configs/harness/prompts/{m.value}.txt').read_text().strip() for m in Mode}
     tools = TOOLS
-    prompts['thinking'] += ('\n\nAvailable Task action schemas (execute only through a Task contract):\n'
-                            +json.dumps(tools,ensure_ascii=False,separators=(',',':')))
+    prompts['thinking'] += ('\n\nTask capabilities (delegate through a Task contract):\n'
+                            +'\n'.join(f"{tool['name']}: {tool['description']}" for tool in tools))
     contract={'version':'survival-role-fragments-v3','goal':c['goal'],'prompts':prompts,
               'tools':tools,'thinking_enabled':True,'reward':'Harness global_progress deltas only',
               'reward_source_sha256':digest(local_path(c['reward_source'])),

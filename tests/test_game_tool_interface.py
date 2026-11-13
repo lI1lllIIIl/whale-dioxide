@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from harness.game_tools import BY_NAME, TOOLS, execute, validate
+from harness.game_tools import TOOLS, execute
 from harness.model import ChatModel
 from harness.runner import HarnessError
 from scripts.local_model_server import parse_tools
@@ -116,6 +116,7 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         game=RecordingAPI()
         bad=[('navigate',dict(position=dict(x=.5))),
              ('navigate',dict(position=dict(x=True,z=1))),
+             ('navigate',dict(position=dict(x=30_000_001,z=1))),
              ('navigate',dict(position=dict(x=float('nan'),z=1))),
              ('navigate',dict(position=dict(x=1,z=1),range=float('inf'))),
              ('navigate',dict(position=dict(x=1,z=1),range=129)),
@@ -125,6 +126,9 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
              ('attack_entity',dict(entity_id=7,stop_on='hurt')),
              ('attack_entity',dict(entity_id=7,stop_on=['unknown'])),
              ('attack_entity',dict(entity_id=7,min_health=5)),
+             ('attack_entity',dict(entity_id=2_147_483_648)),
+             ('use_item',dict(item='')),
+             ('use_item',dict(item='x'*81)),
              ('use_item',dict(item='spyglass',entity_id=7,position=dict(x=1,y=65,z=2))),
              ('interact',dict(position=dict(x=.5,y=100,z=.5)))]
         for name,args in bad:
@@ -142,7 +146,7 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
             client=ChatModel(dict(endpoint_env='E',model_env='M',api_key_env='K',timeout_ms=1000,max_completion_tokens=50),
                              env=dict(E='https://model.test/v1/chat/completions',M='test'),client=transport)
-            await client.complete([dict(role='user',content='test')],[BY_NAME['observe'],BY_NAME['navigate'],BY_NAME['attack_entity'],BY_NAME['use_item']])
+            await client.complete([dict(role='user',content='test')],TOOLS)
         tools={tool['function']['name']:tool['function'] for tool in requests[0]['tools']}
         self.assertTrue(tools['observe']['strict'])
         self.assertFalse(tools['navigate']['strict'])
@@ -150,6 +154,14 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tools['attack_entity']['parameters']['required'],['entity_id'])
         self.assertFalse(tools['use_item']['strict'])
         self.assertEqual(tools['use_item']['parameters']['required'],['item'])
+        # The outgoing schema is compact, while execute() above still rejects
+        # coordinates, IDs and item names outside the original API bounds.
+        self.assertEqual(tools['use_item']['parameters']['properties']['item'],dict(type='string'))
+        position=tools['navigate']['parameters']['properties']['position']
+        self.assertEqual(position['required'],['x','z'])
+        self.assertEqual(position['properties']['x'],dict(type='number'))
+        self.assertEqual(tools['dig_block']['parameters']['properties']['position']['properties']['x'],dict(type='integer'))
+        self.assertEqual(tools['navigate']['parameters']['properties']['range']['maximum'],128)
 
 
 if __name__=='__main__':unittest.main()

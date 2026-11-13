@@ -75,14 +75,10 @@ class HarnessOptions:
 
 SWITCH_TOOL = {
     'name': 'switch_mode',
-    'description': ('Switch modes. Only the explicit payload is delivered; histories remain private. '
-                    'When entering task, payload should be a self-contained short-task contract with the overall goal, '
-                    'one bounded subgoal, observable success and failure conditions, confirmed facts, next action and fallback. '
-                    'This does not claim task completion.'),
+    'description': 'Hand off with a self-contained payload; mode histories are private. Follow the target contract described in your instructions.',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['mode', 'payload'], 'properties': {
         'mode': {'type': 'string', 'enum': [mode.value for mode in Mode]},
-        'payload': {'type': ['string', 'null'], 'maxLength': 8192,
-                    'description': 'Self-contained handoff for the target mode; target histories are private.'},
+        'payload': {'type': ['string', 'null'], 'maxLength': 8192},
     }},
 }
 
