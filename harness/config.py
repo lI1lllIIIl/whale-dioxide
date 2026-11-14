@@ -7,6 +7,7 @@ from .game_tools import TOOLS
 from .runner import Mode
 from .interrupts import settings
 from .local_map import settings as map_settings
+from .local_coordinates import coordinate_prompt
 
 
 def exact(value, keys, name):
@@ -57,8 +58,8 @@ def read_config(path):
             text(entry['model'][name], name)
         integer(entry['model']['timeout_ms'], 100, 300000, 'model timeout')
         integer(entry['model']['max_completion_tokens'], 64, 8192, 'completion budget')
-        if type(entry['observe']) is not bool:
-            raise ValueError('observe must be boolean')
+        if entry['observe'] is not True:
+            raise ValueError('Local-coordinate modes require automatic observations')
         selected = entry['tools']
         if not isinstance(selected, list) or any(not isinstance(name, str) or name not in names for name in selected) or len(set(selected)) != len(selected):
             raise ValueError('Invalid or duplicate game tool in mode ' + mode.value)
@@ -66,6 +67,7 @@ def read_config(path):
         prompts[mode] = (path.parent/entry['prompt_file']).read_text().strip()
         if not prompts[mode]:
             raise ValueError('Empty mode prompt')
+        prompts[mode] = coordinate_prompt(prompts[mode])
     if config.get('interrupts', {}).get('enabled') and not config['modes']['interrupt']['observe']:
         raise ValueError('Event interrupts require automatic interrupt observations')
     return config, environment_path, environment, prompts, tools

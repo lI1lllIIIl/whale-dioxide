@@ -1,0 +1,239 @@
+"""Local model I/O over canonical world-coordinate harness messages."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+
+from .coordinates import AXES, COORDINATE_VERSION, CoordinateFrame, _coordinates
+
+
+# These are spatial fields in the harness/Agent API, not arbitrary xyz objects.
+POSITION_FIELDS = {'position', 'pos', 'origin', 'reference_position', 'furnace_position',
+                   'target_position', 'death_position', 'landed_at', 'dropped_items_at'}
+JSON_FIELDS = {'payload', 'contract', 'request', 'report', 'return_payload'}
+TOOL_POSITIONS = {
+    'navigate': ('position', True), 'dig_block': ('position', True),
+    'inspect_block': ('position', True),
+    'place_block': ('reference_position', True), 'interact': ('position', True),
+    'inspect_container': ('position', True), 'transfer_container_item': ('position', True),
+    'smelt': ('furnace_position', True), 'use_item': ('position', False),
+    'ranged_attack_at': ('position', False),
+}
+
+
+def coordinate_prompt(prompt):
+    fragment = (Path(__file__).resolve().parents[1] / 'configs/harness/prompts/local-coordinates.txt').read_text().strip()
+    return prompt.rstrip() + '\n\n' + fragment
+
+
+def _point(value):
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        value = dict(zip(AXES, value))
+    _coordinates(value, block=False)
+    return value
+
+
+def _dimension_key(field):
+    return 'death_dimension' if field == 'death_position' else 'dimension'
+
+
+class DecisionCoordinates:
+    """One decision's frame and references, reconstructed from its raw messages.
+
+    Canonical history and pending requests remain in world coordinates. Only
+    the messages passed to a model and its native response use local positions.
+    Foreign locations remain private world positions and have opaque references
+    in model input; references can be copied into structured handoffs.
+    """
+    def __init__(self, messages):
+        self.raw_messages = messages
+        self.observation = None
+        for message in reversed(messages):
+            if message.get('role') != 'user':
+                continue
+            try:
+                value = json.loads(message.get('content') or '')
+            except (ValueError, TypeError):
+                continue
+            if isinstance(value, dict) and value.get('kind') == 'observation' and 'state' in value:
+                self.observation = value['state']
+                break
+        if self.observation is None:
+            raise ValueError('Local coordinates require a current observation in every mode')
+        self.frame = CoordinateFrame.from_observation(self.observation)
+        self.references = {}
+
+    def _reference(self, dimension, point):
+        canonical = dict(dimension=dimension, position=dict(point))
+        key = 'location_' + hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()[:24]
+        self.references[key] = canonical
+        return key
+
+    def project(self, value, dimension=None):
+        """Project registered position fields, including JSON handoff strings."""
+        dimension = dimension or self.frame.dimension
+        if isinstance(value, list):
+            return [self.project(item, dimension) for item in value]
+        if not isinstance(value, dict):
+            return copy.deepcopy(value)
+        binding = value.get('_coordinate_frame') or {}
+        dimension = value.get('_coordinate_dimension', value.get('dimension', binding.get('dimension', dimension)))
+        changed = value.get('dimension_changed')
+        if isinstance(changed, dict):
+            dimension = changed.get('to', dimension)
+        result = {}
+        for key, item in value.items():
+            if key in ('_coordinate_frame', '_coordinate_dimension'):
+                continue
+            if key == 'pos' and 'position' in value:
+                # /status and some adapters provide both aliases of one point.
+                if _point(item) == _point(value['position']):
+                    continue
+            if key in POSITION_FIELDS and item is not None:
+                horizontal = isinstance(item, dict) and set(item) == {'x', 'z'}
+                point = _point({**item, 'y': 0} if horizontal else item)
+                stored = {axis: point[axis] for axis in ('x', 'z')} if horizontal else point
+                location_dimension = value.get(_dimension_key(key), dimension)
+                if location_dimension != self.frame.dimension:
+                    result[key + '_ref'] = self._reference(location_dimension, stored)
+                    result[_dimension_key(key)] = location_dimension
+                else:
+                    local = self.frame.to_local(point)
+                    result[key] = ({axis: local[axis] for axis in ('x', 'z')} if horizontal else
+                                   list(local.values()) if isinstance(item, (list, tuple)) else local)
+            elif key in JSON_FIELDS and isinstance(item, str):
+                try:
+                    decoded = json.loads(item)
+                except ValueError:
+                    result[key] = item
+                else:
+                    result[key] = json.dumps(self.project(decoded, dimension), ensure_ascii=False, separators=(',', ':'))
+            else:
+                result[key] = self.project(item, dimension)
+        return result
+
+    def messages(self):
+        messages = []
+        for original in self.raw_messages:
+            message = copy.deepcopy(original)
+            dimension = message.pop('_coordinate_dimension', self.frame.dimension)
+            for call in message.get('tool_calls', []):
+                binding = call.pop('_coordinate_frame', {})
+                args = json.loads(call['function']['arguments'])
+                call['function']['arguments'] = json.dumps(self.project(args, binding.get('dimension', dimension)),
+                                                         ensure_ascii=False, separators=(',', ':'))
+            if message.get('role') in ('user', 'tool'):
+                try:
+                    content = json.loads(message.get('content') or '')
+                except (ValueError, TypeError):
+                    pass
+                else:
+                    message['content'] = json.dumps(self.project(content, dimension), ensure_ascii=False, separators=(',', ':'))
+            messages.append(message)
+        return messages
+
+    def _handoff(self, value, dimension=None):
+        """Restore structured local positions/references to canonical locations."""
+        dimension = dimension or self.frame.dimension
+        if isinstance(value, list):
+            return [self._handoff(item, dimension) for item in value]
+        if not isinstance(value, dict):
+            return copy.deepcopy(value)
+        result = {}
+        dimension = value.get('dimension', dimension)
+        for key, item in value.items():
+            if key in ('_coordinate_frame', '_coordinate_dimension'):
+                raise ValueError('Coordinate metadata is owned by the harness')
+            if key.endswith('_ref') and key[:-4] in POSITION_FIELDS:
+                location = self.references.get(item) if isinstance(item, str) else None
+                if location is None:
+                    raise ValueError('Use a location reference from the current observation')
+                field = key[:-4]
+                if field in value:
+                    raise ValueError('Choose a position or its reference, not both')
+                if _dimension_key(field) in value and value[_dimension_key(field)] != location['dimension']:
+                    raise ValueError('Location reference and declared dimension differ')
+                result[field] = copy.deepcopy(location['position'])
+                result[_dimension_key(field)] = location['dimension']
+            elif key in POSITION_FIELDS and item is not None:
+                if value.get(_dimension_key(key), dimension) != self.frame.dimension:
+                    raise ValueError('Use a location reference for a different dimension')
+                point = self.frame.to_world(_point(item))
+                result[key] = list(point.values()) if isinstance(item, (list, tuple)) else point
+            elif key in JSON_FIELDS and isinstance(item, str):
+                try:
+                    decoded = json.loads(item)
+                except ValueError:
+                    result[key] = item
+                else:
+                    result[key] = json.dumps(self._handoff(decoded, dimension), ensure_ascii=False, separators=(',', ':'))
+            else:
+                result[key] = self._handoff(item, dimension)
+        return result
+
+    def resolve_message(self, message):
+        """Keep the sampled message unchanged; resolve a dispatch-only copy."""
+        resolved = copy.deepcopy(message)
+        for call in resolved.get('tool_calls', []):
+            args = json.loads(call['function']['arguments'])
+            if not isinstance(args, dict):
+                raise ValueError('Tool arguments must be an object')
+            name = call['function']['name']
+            payload_chars = len(args['payload']) if name == 'switch_mode' and isinstance(args.get('payload'), str) else None
+            if name == 'switch_mode' and args.get('payload') is not None:
+                try:
+                    payload = json.loads(args['payload'])
+                except (TypeError, ValueError) as error:
+                    raise ValueError('Handoff payload must be a JSON object with structured locations') from error
+                if not isinstance(payload, dict):
+                    raise ValueError('Handoff payload must be a JSON object')
+                payload = self._handoff(payload)
+                payload['_coordinate_dimension'] = payload.get('dimension', self.frame.dimension)
+                args['payload'] = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+            elif name in TOOL_POSITIONS:
+                key, block = TOOL_POSITIONS[name]
+                if key in args:
+                    point = args[key]
+                    args[key] = self.frame.to_world(point, block=block)
+            call['function']['arguments'] = json.dumps(args, ensure_ascii=False, separators=(',', ':'))
+            call['_coordinate_frame'] = dict(version=COORDINATE_VERSION, dimension=self.frame.dimension,
+                origin=list(self.frame.origin), last_death=copy.deepcopy(self.observation.get('last_death')))
+            if name == 'navigate':
+                local_map = self.observation.get('local_map')
+                call['_coordinate_frame']['navigation_map'] = (dict(radius=local_map['radius'],
+                    y_offsets=[layer['dy'] for layer in local_map['layers']]) if local_map is not None else None)
+            if payload_chars is not None:
+                call['_coordinate_frame']['payload_chars'] = payload_chars
+        return resolved
+
+
+def model_request(messages, *, log, mode, turn):
+    decision = DecisionCoordinates(messages)
+    local = decision.messages()
+    log('harness_model_request_local', dict(mode=mode, turn=turn, messages=copy.deepcopy(local),
+        coordinate_version=COORDINATE_VERSION))
+    return decision, local
+
+
+def resolve_model_message(decision, message):
+    from .runner import HarnessError
+    try:
+        return decision.resolve_message(message)
+    except (TypeError, ValueError) as error:
+        raise HarnessError('invalid_model_output', str(error) + '; no action was executed') from error
+
+
+class LocalCoordinateModel:
+    """Coordinate boundary for the ordinary ChatModel three-mode entrypoint."""
+    def __init__(self, model, *, mode, log):
+        self.model, self.mode, self.log = model, mode, log
+
+    def __getattr__(self, name):
+        return getattr(self.model, name)
+
+    async def complete(self, messages, tools):
+        decision, local = model_request(messages, log=self.log, mode=self.mode, turn=None)
+        reply = await self.model.complete(local, tools)
+        self.log('harness_model_response_local', dict(mode=self.mode, reply=copy.deepcopy(reply),
+            coordinate_version=COORDINATE_VERSION))
+        return {**reply, 'message': resolve_model_message(decision, reply['message'])}

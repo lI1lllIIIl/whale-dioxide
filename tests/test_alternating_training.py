@@ -20,10 +20,15 @@ PRESET = ROOT/'configs/rl/survival-alternating-9b.json'
 class AlternatingTests(unittest.TestCase):
     def test_preset_overrides_expand_both_9b_roles_and_stage_budgets_offline(self):
         c = load_config(PRESET,['rounds=3','stages.task.max_groups=12',
-                               'stages.task.max_worlds=12','max_run_seconds=36000'])
+                               'stages.task.max_worlds=12','max_run_seconds=36000',
+                               'evaluation.inference.backend=vllm',
+                               'evaluation.inference.gpu_memory_utilization.task=0.55'])
         self.assertEqual(len(stage_plan(c)),9)
         self.assertEqual(stage_plan(c)[0]['max_groups'],12)
         checkpoints = {r:None for r in c['roles']}
+        evaluation = evaluation_config(c,checkpoints)
+        self.assertEqual(evaluation['inference']['backend'],'vllm')
+        self.assertEqual(evaluation['inference']['gpu_memory_utilization']['task'],0.55)
         for role in ('task','thinking'):
             stage = validate_config(stage_config(c,role,checkpoints,0,c['world_seed_start']))
             self.assertEqual(stage['policy']['model'],'Qwen/Qwen3.5-9B')

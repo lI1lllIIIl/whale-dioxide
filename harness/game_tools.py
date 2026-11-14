@@ -22,7 +22,6 @@ ITEM = dict(type='string', minLength=1, maxLength=80)
 POSITION = obj(x=integer(-30_000_000, 30_000_000), y=integer(-2048, 2048), z=integer(-30_000_000, 30_000_000))
 ENTITY = integer(0, 2_147_483_647)
 AIM_POSITION = obj(**{axis: {**schema, 'type': 'number'} for axis, schema in POSITION['properties'].items()})
-NAV_POSITION = {**AIM_POSITION, 'required': ['x', 'z']}
 ACTION_OPTIONS = {
     'stop_on': dict(type='array', items=choices('hurt', 'death'),
                     description='Stop events; omit for API defaults.'),
@@ -41,10 +40,11 @@ def tool(name, description, *, required=None, **parameters):
 TOOLS = [
     tool('observe', 'Read status, inventory and nearby entities.'),
     tool('inspect_inventory', 'Read inventory stacks, equipment, durability and available space.'),
-    tool('find_blocks', 'Find exposed blocks of one type in loaded terrain.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
-    tool('navigate', 'Move within range (default 1) of a position; omit y for horizontal movement.',
-         required=['position'], position=NAV_POSITION, range=dict(type='number', minimum=0, maximum=128, default=1), **ACTION_OPTIONS),
-    tool('collect_blocks', 'Find and dig exposed blocks until count matching drops are gained or candidates run out.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
+    tool('inspect_block', 'Read the actual registry name and properties of one block at a local grid position.', position=POSITION),
+    tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
+    tool('navigate', 'Move within distance 1 of an integer xyz target cell inside the current observation map, including its height layers.',
+         required=['position'], position=POSITION, **ACTION_OPTIONS),
+    tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or candidates run out.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
     tool('dig_block', 'Dig one block; collect drops by default. Returns actual gains and tool warnings.',
          required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
     tool('craft', 'Craft at least count new items; locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
@@ -80,7 +80,7 @@ def _model_schema(schema):
         return dict(type='string')
     if schema == ENTITY:
         return dict(type='integer', minimum=0)
-    if schema in (POSITION, AIM_POSITION, NAV_POSITION):
+    if schema in (POSITION, AIM_POSITION):
         return {**schema, 'properties': {axis: {'type': value['type']}
                                        for axis, value in schema['properties'].items()}}
     if schema['type'] == 'object':
@@ -144,12 +144,15 @@ async def execute(game, name, args):
         return await game._observe()
     if name == 'inspect_inventory':
         return await game._request('GET', '/inventory')
+    if name == 'inspect_block':
+        result = await post('/get_block', pos=coords(args['position']))
+        return {**result, 'position': point(result['pos'])}
     if name == 'find_blocks':
         found = await post('/find_blocks', types=[args['block']], radius=args['radius'], limit=args['limit'])
         return [{**block, 'position': point(block['pos'])} for block in found['blocks']]
     if name == 'navigate':
         options = {key: value for key, value in args.items() if key != 'position'}
-        result = await post('/move_to', **args['position'], **options)
+        result = await post('/move_to', **args['position'], range=1, **options)
         return {**result, 'position': point(result['pos'])}
     if name == 'collect_blocks':
         return await collect(post, args)
@@ -212,13 +215,26 @@ DROP_ITEMS = {
 async def collect(post, args):
     block = args['block']
     drops = DROP_ITEMS.get(block, (block,))
-    found = await post('/find_blocks', types=[block], radius=args['radius'], limit=32)
     gained, dug = {}, 0
+    try:
+        found = await post('/find_blocks', types=[block], radius=args['radius'], limit=32)
+    except HarnessError as error:
+        error.details = {**getattr(error, 'details', {}), 'gained': gained, 'blocks_dug': dug}
+        raise
+    if not found['blocks']:
+        error = HarnessError('no_candidates', 'No exposed candidates found for this registry block name in the search radius')
+        error.details = {'gained': gained, 'blocks_dug': dug}
+        raise error
     for candidate in found['blocks']:
         try:
             result = await post('/dig', pos=candidate['pos'], collect=True)
         except HarnessError as error:
-            error.details = {**getattr(error, 'details', {}), 'gained': gained, 'blocks_dug': dug}
+            partial = getattr(error, 'details', {})
+            if partial.get('dug') == block:
+                dug += 1
+                for item, amount in partial.get('gained', {}).items():
+                    gained[item] = gained.get(item, 0) + amount
+            error.details = {**partial, 'gained': gained, 'blocks_dug': dug}
             raise
         dug += 1
         for item, count in result['gained'].items():

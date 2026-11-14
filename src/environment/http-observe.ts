@@ -79,6 +79,7 @@ function effectData(bot: Bot, effect: { id: number; amplifier: number; duration:
 }
 
 export class AgentEvents {
+  private dimension?: () => string | undefined
   private events: Event[] = []
   private seq = 0
   lastDeath?: Body
@@ -86,11 +87,12 @@ export class AgentEvents {
   private deaths: number[] = []
 
   add(type: string, fields: Body = {}) {
-    this.events.push({ ...fields, seq: ++this.seq, t: Date.now(), type })
+    this.events.push({ ...(this.dimension ? { dimension: this.dimension() } : {}), ...fields, seq: ++this.seq, t: Date.now(), type })
     if (this.events.length > 5000) this.events.shift()
   }
 
   attach(bot: Bot, onDeathLoop: () => void) {
+    this.dimension = () => bot.game?.dimension
     let health = bot.health
     let damageSources: Body[] = []
     // The packet identifies the responsible entity (including a projectile's
@@ -125,7 +127,7 @@ export class AgentEvents {
     bot.on('spawn', () => { damageSources = []; this.add('spawn', { pos: pos(bot.entity.position) }) })
     bot.on('death', () => {
       const t = Date.now(), point = pos(bot.entity.position)
-      this.lastDeath = { pos: point, t }
+      this.lastDeath = { pos: point, t, dimension: bot.game?.dimension }
       this.add('death', { pos: point, dropped_items_at: point })
       this.deaths = this.deaths.filter(time => t - time < 60_000)
       this.deaths.push(t)

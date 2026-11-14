@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from harness.game_tools import TOOLS, execute
+from harness.game import GameClient
+from harness.context import compact_turn
 from harness.model import ChatModel
 from harness.runner import HarnessError
 from scripts.local_model_server import parse_tools
@@ -22,19 +24,20 @@ class RecordingAPI:
 
 
 class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_observed_fractional_coordinates_reach_http_unchanged(self):
+    async def test_navigation_uses_integer_grid_and_harness_fixes_range(self):
         game=RecordingAPI()
-        position=dict(x=.5,y=100,z=.5)
-        result=await execute(game,'navigate',dict(position=position,range=1))
-        self.assertEqual(game.requests,[('/move_to',dict(x=.5,y=100,z=.5,range=1))])
+        position=dict(x=2,y=100,z=-3)
+        result=await execute(game,'navigate',dict(position=position))
+        self.assertEqual(game.requests,[('/move_to',dict(x=2,y=100,z=-3,range=1))])
         self.assertEqual(result['position'],position)
-        await execute(game,'navigate',dict(position=dict(x=8.4,y=100,z=7.6),range=10))
-        self.assertEqual(game.requests[-1],('/move_to',dict(x=8.4,y=100,z=7.6,range=10)))
+        for args in (dict(position=position,range=10),dict(position=position,range=1),
+                     dict(position=dict(x=2,z=-3)),dict(position=dict(x=2.5,y=100,z=-3))):
+            with self.assertRaises(HarnessError):
+                await execute(game,'navigate',args)
+        self.assertEqual(len(game.requests),1)
 
-    async def test_horizontal_navigation_and_api_defaults_are_not_filled_or_truncated(self):
+    async def test_combat_api_defaults_are_not_filled(self):
         game=RecordingAPI()
-        await execute(game,'navigate',dict(position=dict(x=-2.7,z=8.4)))
-        self.assertEqual(game.requests,[('/move_to',dict(x=-2.7,z=8.4))])
         await execute(game,'attack_entity',dict(entity_id=7))
         self.assertEqual(game.requests[-1],('/attack',dict(entity_id=7)))
 
@@ -46,8 +49,8 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(game.requests[-1],('/attack',dict(entity_id=7,stop_on=['hurt','death'],timeout=2500)))
         await execute(game,'ranged_attack_at',dict(position=dict(x=1.5,y=65.5,z=-3.7),weapon='bow',stop_on=['hurt','death'],timeout=3000))
         self.assertEqual(game.requests[-1],('/shoot',dict(pos=[1.5,65.5,-3.7],weapon='bow',stop_on=['hurt','death'],timeout=3000)))
-        await execute(game,'navigate',dict(position=dict(x=2.5,z=3.5),stop_on=['death'],timeout=5000))
-        self.assertEqual(game.requests[-1],('/move_to',dict(x=2.5,z=3.5,stop_on=['death'],timeout=5000)))
+        await execute(game,'navigate',dict(position=dict(x=2,y=64,z=3),stop_on=['death'],timeout=5000))
+        self.assertEqual(game.requests[-1],('/move_to',dict(x=2,y=64,z=3,range=1,stop_on=['death'],timeout=5000)))
 
     async def test_use_item_preserves_defaults_and_maps_native_aim_and_controls(self):
         game=RecordingAPI(); native=[dict(type='function',function=tool) for tool in TOOLS]
@@ -158,10 +161,59 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         # coordinates, IDs and item names outside the original API bounds.
         self.assertEqual(tools['use_item']['parameters']['properties']['item'],dict(type='string'))
         position=tools['navigate']['parameters']['properties']['position']
-        self.assertEqual(position['required'],['x','z'])
-        self.assertEqual(position['properties']['x'],dict(type='number'))
+        self.assertEqual(position['required'],['x','y','z'])
+        self.assertEqual(position['properties']['x'],dict(type='integer'))
         self.assertEqual(tools['dig_block']['parameters']['properties']['position']['properties']['x'],dict(type='integer'))
-        self.assertEqual(tools['navigate']['parameters']['properties']['range']['maximum'],128)
+        self.assertNotIn('range',tools['navigate']['parameters']['properties'])
+
+    async def test_collection_distinguishes_search_dig_and_drop_failures_and_preserves_gains(self):
+        args=dict(block='oak_log',count=2,radius=16)
+        candidates=dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])])
+        unknown=HarnessError('unknown_block','Unknown registry name')
+        blocked=HarnessError('path_not_found','No route to the second candidate')
+        pickup=HarnessError('goal_not_reached','Pickup path ended early')
+        pickup.details=dict(dug='oak_log',gained={},incomplete_stage='pickup')
+        for responses,code,gains,dug in [
+                ([unknown],'unknown_block',{},0),
+                ([dict(blocks=[])],'no_candidates',{},0),
+                ([candidates,dict(gained=dict(oak_log=1)),blocked],'path_not_found',dict(oak_log=1),1),
+                ([candidates,pickup],'goal_not_reached',{},1),
+                ([candidates,HarnessError('undiggable','Cannot dig')],'undiggable',{},0),
+                ([candidates,dict(gained={}),dict(gained={})],'insufficient_drops',{},2)]:
+            game=SimpleNamespace(_post=AsyncMock(side_effect=responses))
+            with self.subTest(code=code),self.assertRaises(HarnessError) as caught:
+                await execute(game,'collect_blocks',args)
+            self.assertEqual(caught.exception.code,code)
+            self.assertEqual(caught.exception.details['gained'],gains)
+            self.assertEqual(caught.exception.details['blocks_dug'],dug)
+
+    async def test_collection_merges_the_failed_candidates_confirmed_effects_once_from_http_errors(self):
+        for prior,partial,expected in [({}, {}, {}), ({'oak_log':1}, {}, {'oak_log':1}),
+                                       ({'oak_log':1}, {'oak_log':2,'stick':1}, {'oak_log':3,'stick':1})]:
+            with self.subTest(prior=prior,partial=partial):
+                payloads = [dict(ok=True,result=dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])])),
+                            dict(ok=True,result=dict(dug='oak_log',gained=prior)),
+                            dict(ok=False,error=dict(code='goal_not_reached',message='Pickup path ended early',
+                                 dug='oak_log',gained=partial,incomplete_stage='pickup'))]
+                responses = [SimpleNamespace(status_code=200,json=lambda p=p:p) for p in payloads]
+                transport = SimpleNamespace(request=AsyncMock(side_effect=responses))
+                game = GameClient(None,None,transport,'http://127.0.0.1:8080/api/v1')
+                result=await game._step('collect','collect_blocks',dict(block='oak_log',count=4,radius=4))
+                self.assertEqual(result['status'],'failed')
+                self.assertEqual(result['error']['code'],'goal_not_reached')
+                self.assertEqual(result['error']['details']['gained'],expected)
+                self.assertEqual(result['error']['details']['blocks_dug'],2)
+                self.assertEqual(result['error']['details']['incomplete_stage'],'pickup')
+                retained=compact_turn([dict(role='tool',tool_call_id='collect',content=json.dumps(result))])
+                self.assertEqual(json.loads(retained[0]['content'])['error']['details'],result['error']['details'])
+                self.assertEqual(transport.request.await_count,3)
+
+    async def test_collection_stops_when_confirmed_gains_meet_the_requested_count(self):
+        game=SimpleNamespace(_post=AsyncMock(side_effect=[
+            dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])]), dict(dug='oak_log',gained=dict(oak_log=2))]))
+        result=await execute(game,'collect_blocks',dict(block='oak_log',count=2,radius=4))
+        self.assertEqual(result,dict(block='oak_log',gained=dict(oak_log=2),blocks_dug=1))
+        self.assertEqual(game._post.await_count,2)
 
 
 if __name__=='__main__':unittest.main()

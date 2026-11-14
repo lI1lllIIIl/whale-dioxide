@@ -15,9 +15,12 @@ from training.interface import model_tools
 from training.policy import HFPolicy
 from training.survival import SurvivalWorld, interface, prepare_server
 from harness.local_map import settings as map_settings
+from harness.local_coordinates import model_request, resolve_model_message
+from training.vllm_policy import inference_policy, inference_settings
 
 
 def validate_evaluation(c):
+    c['inference'] = inference_settings(c.get('inference'))
     for key in ('max_run_seconds', 'episode_seconds', 'max_turns'):
         if type(c[key]) is not int or c[key] < 1:
             raise ValueError('evaluation.'+key+' must be a positive integer')
@@ -88,12 +91,18 @@ class FrozenRollout:
         self.progress = await self.base_progress()
         return self.progress
 
+    def check_time_budget(self):
+        if time.monotonic() >= getattr(self, 'run_deadline', float('inf')):
+            raise EvaluationBoundary('evaluation_time_budget' if self.options.run_timeout_seconds < self.c['episode_seconds']
+                                     else 'world_time_budget')
+        if self.clock.now() >= self.c['episode_seconds']:
+            raise EvaluationBoundary('world_time_budget')
+
     async def complete(self, mode, messages, tools):
         self.task_decision = None
         if self.progress and 'kill_dragon' in self.progress.get('completed',[]):
             raise EvaluationBoundary('kill_dragon')
-        if self.clock.now() >= self.c['episode_seconds']:
-            raise EvaluationBoundary('world_time_budget')
+        self.check_time_budget()
         if self.runtime.turns >= self.c['max_turns']:
             raise EvaluationBoundary('world_turn_budget')
         task = self.tasks.current
@@ -104,26 +113,42 @@ class FrozenRollout:
             raise ControllerTransition(Mode.THINKING,payload,'task_budget_expired')
         messages = self.tasks.context(messages)
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
+        decision, model_messages = None, messages
+        if self.options.local_coordinates:
+            decision, model_messages = model_request(messages, log=self.base_log,
+                mode=mode.value, turn=self.runtime.turns)
         policy = self.policies[mode]
         sample_seed = self.c['seed']+self.sample_index
         self.sample_index += 1
-        sample = await policy.sample_async(policy.encode(messages,model_tools(tools)),model_tools(tools),
+        sample = await policy.sample_async(policy.encode(model_messages,model_tools(tools)),model_tools(tools),
             sample_seed,reference=False,defer_scoring=True,
             max_time=min(110,max(.001,self.c['episode_seconds']-self.clock.now())))
         self.generations[mode.value] += 1
         if mode == Mode.TASK and task:
             self.task_decision = task
             observation = self.runtime.pending_request['observation']
-            task['progress'] = {k:copy.deepcopy(observation[k]) for k in ('inventory','position','health')
+            task['progress'] = {k:copy.deepcopy(observation[k]) for k in ('inventory','position','health','dimension')
                                 if k in observation}
         self.base_log('generation',dict(mode=mode.value,sample=sample,eligible_for_update=False,
             task_id=task['task_id'] if task else None))
+        self.check_time_budget()
         if sample['parse_error'] or not sample['message'].get('tool_calls'):
-            raise HarnessError('invalid_model_output','Emit one complete function call. No action was executed; '+
-                (sample['parse_error'] or 'Generation ended without a function call.'))
-        return dict(message=sample['message'])
+            reason = sample.get('finish_reason')
+            code = {'length':'generation_token_limit', 'time_limit':'generation_time_limit'}.get(
+                reason, 'invalid_model_output')
+            message = ('Generation stopped at the output token limit. No action was executed.' if code == 'generation_token_limit' else
+                       'Generation reached its time limit. No action was executed.' if code == 'generation_time_limit' else
+                       'Emit one complete function call. No action was executed; '+
+                       (sample['parse_error'] or 'Generation ended without a function call.'))
+            error = HarnessError(code, message)
+            error.details = dict(finish_reason=reason, engine_finish_reason=sample.get('engine_finish_reason'),
+                                 parse_error=sample['parse_error'], completion_tokens=len(sample.get('completion_ids', [])),
+                                 generation_seconds=sample.get('generation_seconds'))
+            raise error
+        return dict(message=resolve_model_message(decision, sample['message']) if decision else sample['message'])
 
     async def evaluate(self):
+        self.run_deadline = time.monotonic()+self.options.run_timeout_seconds
         try:
             return await run_harness(self.options,self.c['goal'],state=self.runtime)
         except EvaluationBoundary as boundary:
@@ -221,15 +246,34 @@ def run(c, out):
     try:
         from scripts.server_control import server_lock
         with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock') as lock_fd:
-            policies = {mode:HFPolicy(c['policy' if mode==Mode.TASK else mode.value+'_policy'],c['seed'],
-                trainable=False,enable_thinking=mode==Mode.THINKING,
-                adapter_dir=local_path(c[mode.value+'_adapter']) if c[mode.value+'_adapter'] else None)
-                for mode in Mode}
-            if any(p.requires_grad for policy in policies.values() for p in policy.model.parameters()):
-                raise ValueError('Evaluation policies must have no gradients')
-            manifest.update(status='running',policies={m.value:p.metadata for m,p in policies.items()},
-                            policy_versions={m.value:p.version for m,p in policies.items()}); save()
-            asyncio.run(evaluate_worlds(c,policies,out,manifest,contract,deadline,lock_fd=lock_fd))
+            async def evaluate():
+                runtime = None
+                try:
+                    settings = inference_settings(c.get('inference'))
+                    manifest['inference'] = settings; save()
+                    if settings['backend']=='vllm':
+                        from training.vllm_policy import VLLMPolicies
+                        def log(kind,data):
+                            manifest.setdefault('inference_events',[]).append(
+                                dict(kind=kind,elapsed_seconds=time.monotonic()-started,**data)); save()
+                        runtime = VLLMPolicies(settings,log)
+                        policies = await runtime.load(c)
+                    else:
+                        policies = {mode:HFPolicy(c['policy' if mode==Mode.TASK else mode.value+'_policy'],c['seed'],
+                            trainable=False,enable_thinking=mode==Mode.THINKING,
+                            adapter_dir=local_path(c[mode.value+'_adapter']) if c[mode.value+'_adapter'] else None)
+                            for mode in Mode}
+                        for policy in policies.values():
+                            policy.config = inference_policy(policy.config, settings)
+                            policy.metadata['max_context_tokens'] = policy.config['max_context_tokens']
+                        if any(p.requires_grad for policy in policies.values() for p in policy.model.parameters()):
+                            raise ValueError('Evaluation policies must have no gradients')
+                    manifest.update(status='running',policies={m.value:p.metadata for m,p in policies.items()},
+                                    policy_versions={m.value:p.version for m,p in policies.items()}); save()
+                    await evaluate_worlds(c,policies,out,manifest,contract,deadline,lock_fd=lock_fd)
+                finally:
+                    if runtime: runtime.close()
+            asyncio.run(evaluate())
     except BaseException as error:
         manifest.update(status='interrupted' if isinstance(error,(KeyboardInterrupt,asyncio.CancelledError)) else 'failed',
                         error=repr(error))

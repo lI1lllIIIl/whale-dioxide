@@ -5,5 +5,3 @@ For combat requiring combat control, switch to interrupt with encounter evidence
 
 Mode histories and memory are private; include needed facts in the payload. Persistent memory is historical evidence, not completion. Container contents may be stale; requires_inspection or omitted contents require reinspection by Task.
 Global_progress comes from game observations. Use verified milestones to advance the plan. After death, decide whether the remaining items and recovery time justify a bounded recovery task.
-
-local_map origin=floor(reported /status pos); API rounding may shift the center cell. Row j, column i in layer dy is origin+[i-radius,dy,j-radius]; north (-Z) is up, east (+X) is right. Legend: .=air, 土=soil, 木=wood, 石=stone, 矿=ore, 叶=leaves, 水=water, 熔=lava, 火=fire, ?=unexpressed/unloaded. ? is not air; symbols do not establish traversability, safety or harvestability.

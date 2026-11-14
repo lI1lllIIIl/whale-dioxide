@@ -17,6 +17,8 @@ from training.config import ROOT
 from training.fragments import GameClock
 from training.survival import interface
 from training.survival_eval import FrozenRollout, evaluation_config, evaluate_worlds
+from training.vllm_policy import VLLMPolicy, inference_policy, inference_settings
+from training.policy import ContextBudgetError, HFPolicy
 from tests.test_survival_fragments import GameDouble, PolicyDouble, TOOLS
 
 
@@ -44,6 +46,129 @@ def rollout(game,policies):
 
 
 class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generation_limits_have_distinct_feedback_and_use_the_existing_turn_budget(self):
+        for reason,parse_error,expected in [('stop','Incomplete native tool call','invalid_model_output'),
+                                           ('length','Incomplete native tool call','generation_token_limit'),
+                                           ('time_limit',None,'generation_time_limit')]:
+            with self.subTest(reason=reason):
+                game=GameDouble()
+                class IncompletePolicy(FrozenPolicy):
+                    def sample(self,*args,**kwargs):
+                        sample=super().sample(*args,**kwargs)
+                        sample.update(message=dict(role='assistant',content='<tool_call>'),raw='<tool_call>',
+                                      parse_error=parse_error,finish_reason=reason,engine_finish_reason=reason,
+                                      generation_seconds=1.)
+                        return sample
+                policies={m:IncompletePolicy(m,game) for m in Mode}
+                session=rollout(game,policies)
+                session.c['max_turns']=2; session.options.max_turns=3
+                ending=await session.evaluate()
+                self.assertEqual(ending['reason'],'world_turn_budget')
+                event='harness_model_output_error' if expected=='invalid_model_output' else 'harness_generation_limit'
+                errors=[d['error'] for k,d in game.events if k==event]
+                self.assertEqual([e['code'] for e in errors],[expected]*2)
+                self.assertTrue(all(e['finish_reason']==reason and e['parse_error']==parse_error for e in errors))
+                if expected!='invalid_model_output':
+                    self.assertFalse(any(k=='harness_model_output_error' for k,d in game.events))
+                self.assertEqual(session.generations['thinking'],2)
+                self.assertEqual(session.tool_results,0)
+                self.assertEqual(game.gathers,0)
+
+    async def test_malformed_handoff_payload_is_still_rejected_without_json_repair(self):
+        game=GameDouble()
+        class MalformedHandoff(FrozenPolicy):
+            def sample(self,*args,**kwargs):
+                sample=super().sample(*args,**kwargs)
+                call=sample['message']['tool_calls'][0]
+                call['function']['arguments']=json.dumps(dict(mode='task',payload='{"subgoal":"wood"}}'))
+                sample.update(finish_reason='stop',engine_finish_reason='stop')
+                return sample
+        session=rollout(game,{m:MalformedHandoff(m,game) for m in Mode})
+        session.options.local_coordinates=True
+        session.c['max_turns']=1; session.options.max_turns=2
+        await session.evaluate()
+        errors=[d['error'] for k,d in game.events if k=='harness_model_output_error']
+        self.assertEqual([e['code'] for e in errors],['invalid_model_output'])
+        self.assertIn('JSON object',errors[0]['message'])
+        self.assertEqual(session.runtime.switches,0)
+        self.assertEqual(game.gathers,0)
+
+    async def test_expired_generation_ends_at_the_limiting_budget_without_retry_feedback(self):
+        for episode,run_seconds,world_time,wall_time,expected,complete_call in [
+                (1,2,1,.5,'world_time_budget',False), (600,.5,1,.5,'evaluation_time_budget',False),
+                (1,.5,2,2,'evaluation_time_budget',False), (1,2,1,.5,'world_time_budget',True)]:
+            with self.subTest(expected=expected,world_time=world_time):
+                game=GameDouble(); wall=[0.]
+                class ExpiringPolicy(FrozenPolicy):
+                    def sample(self,*args,**kwargs):
+                        sample=super().sample(*args,**kwargs)
+                        game.t=world_time; wall[0]=wall_time
+                        if not complete_call: sample['message']=dict(role='assistant',content='Still reasoning')
+                        sample.update(raw='Still reasoning',parse_error=None,
+                                      finish_reason='stop' if complete_call else 'time_limit',engine_finish_reason=None)
+                        return sample
+                session=rollout(game,{m:ExpiringPolicy(m,game) for m in Mode})
+                session.c['episode_seconds']=episode; session.options.run_timeout_seconds=run_seconds
+                with patch('training.survival_eval.time',SimpleNamespace(monotonic=lambda:wall[0])):
+                    ending=await session.evaluate()
+                self.assertEqual(ending['reason'],expected)
+                self.assertEqual(session.generations['thinking'],1)
+                self.assertEqual(session.tool_results,0)
+                self.assertEqual(session.runtime.switches,0)
+                self.assertFalse(any(k in ('harness_model_output_error','harness_generation_limit') for k,d in game.events))
+                samples=[d['sample'] for k,d in game.events if k=='generation']
+                self.assertEqual(samples[0]['finish_reason'],'stop' if complete_call else 'time_limit')
+                self.assertEqual(samples[0]['raw'],'Still reasoning')
+
+    async def test_vllm_preserves_engine_finish_reason_and_cleans_up_timed_out_requests(self):
+        for reason in ('length',None):
+            with self.subTest(engine_finish_reason=reason):
+                calls=[]
+                class Engine:
+                    async def generate(self,*args,**kwargs):
+                        yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1,2],finish_reason=reason)])
+                        if reason is None: await asyncio.Event().wait()
+                    async def abort(self,request_id): calls.append('abort')
+                    async def pause_generation(self,**kwargs): calls.append('pause')
+                    async def resume_generation(self): calls.append('resume')
+                policy=object.__new__(VLLMPolicy)
+                policy.config=dict(temperature=1.,top_p=1.,top_k=0,max_new_tokens=2,family='qwen3')
+                policy.engine=Engine(); policy.adapter=None; policy.stop_ids=[99]; policy.version=0
+                policy.tokenizer=SimpleNamespace(decode=lambda *a,**k:'<tool_call>')
+                policy.log=lambda *a:None
+                with patch.dict('sys.modules',{'vllm':SimpleNamespace(SamplingParams=lambda **kw:kw)}):
+                    sample=await policy.sample_async([1],[],1,max_time=.01)
+                self.assertEqual(sample['engine_finish_reason'],reason)
+                self.assertEqual(sample['finish_reason'],'length' if reason else 'time_limit')
+                self.assertEqual(sample['raw'],'<tool_call>')
+                self.assertIsNotNone(sample['parse_error'])
+                self.assertEqual(calls,[] if reason else ['abort','pause','resume'])
+
+    def test_evaluation_window_accepts_the_failed_prompt_without_changing_checkpoint_policy(self):
+        shared = load_config(ROOT/'configs/rl/survival-alternating-9b.json')
+        saved = copy.deepcopy(shared['roles']['task']['policy'])
+        saved['max_new_tokens'] = 2048
+        original = copy.deepcopy(saved)
+        settings = inference_settings(shared['evaluation']['inference'])
+        self.assertEqual(settings['max_context_tokens'], 131072)
+        runtime = inference_policy(saved, settings)
+        self.assertEqual(saved, original)
+        self.assertEqual(runtime['max_new_tokens'], 2048)
+        self.assertEqual(inference_policy(saved, inference_settings()), saved)
+        # Replay the observed input length through the real pre-dispatch check.
+        tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **k: [1]*6177)
+        policy = SimpleNamespace(config=saved, tokenizer=tokenizer)
+        with self.assertRaises(ContextBudgetError):
+            HFPolicy.encode(policy, [], [])
+        policy.config = runtime
+        self.assertEqual(len(HFPolicy.encode(policy, [], [])), 6177)
+        tokenizer.apply_chat_template = lambda *a, **k: [1]*(131072-2048+1)
+        with self.assertRaises(ContextBudgetError):
+            HFPolicy.encode(policy, [], [])
+        for value in (True, 8192.5, 1023, 131073):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                inference_settings(dict(max_context_tokens=value))
+
     async def test_global_cutoff_during_the_last_world_is_incomplete_but_world_timeout_completes(self):
         for episode_seconds, remaining, expected in ((600,.05,'incomplete'),(1,5,'completed')):
             with self.subTest(expected=expected):

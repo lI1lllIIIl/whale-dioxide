@@ -500,21 +500,25 @@ export class MineflayerGame implements GamePort {
     const started = Date.now()
     await bot.dig(block)
     const digMs = Date.now() - started
-    this.check(signal)
     const changed = bot.blockAt(target)
     if (!changed) throw new ActionError('not_loaded', 'The target chunk unloaded before the dig could be verified')
     if (changed.type === block.type) throw new ActionError('effect_unconfirmed', 'Target block was not changed')
-    if (collect && canHarvest && drops.length) {
-      try {
-        await this.collectDrop(block, drops, () => drops.some(name => (this.inventory()[name] ?? 0) > (initial[name] ?? 0)), signal)
-      } catch (error) {
-        this.check(signal)
-        if (!(error instanceof ActionError) || error.code !== 'effect_unconfirmed') throw error
-      }
-    }
-    const gained = Object.fromEntries(Object.entries(this.inventory()).map(([name, count]) => [name, count - (initial[name] ?? 0)] as const)
+    const gained = () => Object.fromEntries(Object.entries(this.inventory()).map(([name, count]) => [name, count - (initial[name] ?? 0)] as const)
       .filter(([, count]) => count > 0))
-    return { dug: block.name, dig_ms: digMs, tool: held, gained, sneaked,
+    try {
+      this.check(signal)
+      if (collect && canHarvest && drops.length) {
+        await this.collectDrop(block, drops, () => drops.some(name => (this.inventory()[name] ?? 0) > (initial[name] ?? 0)), signal)
+      }
+    } catch (error) {
+      const cause = error instanceof ActionError ? error : new ActionError('execution_error', error instanceof Error ? error.message : String(error))
+      throw new ActionError(cause.code, cause.message, {
+        ...(cause.details && typeof cause.details === 'object' ? cause.details : {}),
+        dug: block.name, dig_ms: digMs, tool: held, gained: gained(), sneaked,
+        incomplete_stage: collect && canHarvest && drops.length ? 'pickup' : 'post_dig',
+      })
+    }
+    return { dug: block.name, dig_ms: digMs, tool: held, gained: gained(), sneaked,
       ...(!canHarvest ? { warning: 'No suitable harvesting tool' } : {}) }
   }
 
@@ -533,7 +537,20 @@ export class MineflayerGame implements GamePort {
       }
       if (drop && !pickedUp()) {
         this.log('pickup_target', { entity_id: drop.id, position: plain(drop.position) })
-        await this.navigate(plain(drop.position.floored()), 0, signal)
+        try {
+          await this.navigate(plain(drop.position.floored()), 0, signal)
+        } catch (error) {
+          this.check(signal)
+          // The item can enter inventory just after pathfinding reports that
+          // the bot did not reach the exact floored cell. Use the bounded
+          // inventory wait below as the pickup decision in either case.
+          try { await this.waitUntil(pickedUp, signal, 5000) }
+          catch (waitError) {
+            if (waitError instanceof ActionError && waitError.code === 'effect_unconfirmed') throw error
+            throw waitError
+          }
+          return
+        }
       }
     }
     await this.waitUntil(() => pickedUp(), signal, 5000)

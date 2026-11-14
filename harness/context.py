@@ -6,7 +6,7 @@ from .entity_observation import summarize_entities
 
 CONTEXT_VERSION = 'private-facts-compass-entities-v3'
 RUNTIME_FIELDS = {'observed_at', 'started_at', 'elapsed_ms', 'call_id', 'tick'}
-READ_ONLY = {'observe', 'inspect_inventory', 'inspect_container', 'find_blocks', 'switch_mode'}
+READ_ONLY = {'observe', 'inspect_inventory', 'inspect_block', 'inspect_container', 'find_blocks', 'switch_mode'}
 
 
 def clean(value):
@@ -117,11 +117,13 @@ class ContextMemory:
         position = position or args.get('position') or args.get('furnace_position')
         key = self._position(position)
         succeeded = result.get('status') == 'succeeded'
+        dimension = ({'_coordinate_dimension': result['_coordinate_dimension']}
+                     if '_coordinate_dimension' in result else {})
         if tool in ('inspect_container', 'transfer_container_item') and key is not None:
             if succeeded and isinstance(value, dict) and (
                     isinstance(value.get('slots'), list) or isinstance(value.get('sections'), dict)):
                 snapshot = {'position': clean(position), 'observed_action': self.index,
-                            'requires_inspection': False, 'semantics': 'last_observed'}
+                            'requires_inspection': False, 'semantics': 'last_observed', **dimension}
                 if 'sections' in value:
                     snapshot['sections'] = clean(value['sections'])
                 else:
@@ -142,15 +144,15 @@ class ContextMemory:
             error = clean(result.get('error') or {})
             # Error details can be very large recipe lists; keep the actionable code/message.
             error = {k: str(error[k])[:512] for k in ('code', 'message') if k in error}
-            signature = json.dumps([tool, args, error], sort_keys=True)
+            signature = json.dumps([tool, args, error] + ([dimension] if dimension else []), sort_keys=True)
             old = next((x for x in self.failures if x['_signature'] == signature), None)
             count = (old['count'] if old else 0) + 1
             if old: self.failures.remove(old)
             self.failures.append({'tool': tool, 'arguments': args, 'error': error, 'count': count,
-                                  'observed_action': self.index, '_signature': signature})
+                                  'observed_action': self.index, '_signature': signature, **dimension})
             self.failures = self.failures[-8:]
         elif tool not in READ_ONLY:
-            effect = {'tool': tool, 'arguments': args, 'observed_action': self.index}
+            effect = {'tool': tool, 'arguments': args, 'observed_action': self.index, **dimension}
             if isinstance(value, dict):
                 detail = clean({k: v for k, v in value.items() if k != 'slots'})
                 effect['result'] = detail if len(json.dumps(detail)) <= 2048 else {'omitted_for_budget': True}

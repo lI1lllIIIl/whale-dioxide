@@ -31,6 +31,13 @@
     }
   },
   "evaluation": {
+    "inference": {
+      "backend": "hf",
+      "gpu_memory_utilization": { "task": 0.55, "interrupt": 0.35 },
+      "max_context_tokens": 131072,
+      "enforce_eager": false,
+      "enable_prefix_caching": true
+    },
     "seed": 20261112,
     "world_seeds": [2026112200, 2026112201],
     "max_run_seconds": 1800,

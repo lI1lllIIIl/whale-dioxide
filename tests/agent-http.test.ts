@@ -10,6 +10,8 @@ import { AgentEvents, getEntities } from '../src/environment/http-observe.ts'
 import { createAgentHttpServer } from '../src/environment/http.ts'
 import { MineflayerGame } from '../src/environment/mineflayer.ts'
 import { modelObservation } from '../src/agent/context.ts'
+import { ActionError } from '../src/runtime/errors.ts'
+import { Scheduler } from '../src/runtime/scheduler.ts'
 
 test('HTTP and legacy observations include every tracked entity within 32 blocks without rounding coordinates', () => {
   const origin = new Vec3(.125, 64, -.375)
@@ -48,6 +50,7 @@ test('hurt attribution uses projectile owner packets and never a nearby-hostile 
   const attacker = { id: 2, name: 'skeleton', type: 'hostile', position: new Vec3(3, 64, 0) }
   const bot = Object.assign(new EventEmitter(), {
     entity: { id: 1, position: new Vec3(0, 64, 0) }, health: 20,
+    game: { dimension: 'overworld' },
     entities: { 2: attacker }, _client: new EventEmitter(),
   })
   const events = new AgentEvents()
@@ -60,6 +63,11 @@ test('hurt attribution uses projectile owner packets and never a nearby-hostile 
   assert.equal((hurts[0].damage_sources as { responsible_entity_id: number }[])[0].responsible_entity_id, 2)
   assert.equal(hurts[1].monster_damage, null)
   assert.equal((hurts[1].likely_attacker as { id: number }).id, 2)
+  bot.game.dimension = 'the_nether'
+  bot.emit('death')
+  bot.game.dimension = 'overworld'
+  assert.equal(events.lastDeath?.dimension, 'the_nether')
+  assert.equal(events.read({ since: 0, limit: 20 }).events.find(event => event.type === 'death')?.dimension, 'the_nether')
 })
 
 test('Agent API routes visible block coordinates into dig and handles concurrent stop', async () => {
@@ -98,6 +106,7 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   })
   const controller = new AbortController()
   let pending = false
+  let digFailure: ActionError | undefined
   let stopCalls = 0
   let onStart = () => {}
   const advancements = new AgentAdvancements()
@@ -110,6 +119,7 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
     digAt: async (position: { x: number; y: number; z: number }, collect: boolean, signal: AbortSignal) => {
       assert.deepEqual(position, { x: 2, y: 64, z: 1 })
       assert.equal(collect, true)
+      if (digFailure) throw digFailure
       if (pending) {
         await new Promise<void>((_, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason), { once: true })
@@ -170,6 +180,13 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.equal((await request('POST', 'dig', { pos: [2, 64] })).payload.error.code, 'bad_args')
   assert.equal((await request('POST', 'dig', { pos: blocks[0].pos })).payload.result.gained.oak_log, 1)
   assert.equal((await request('GET', 'inventory')).payload.result.items[0].name, 'oak_log')
+  digFailure = new ActionError('goal_not_reached', 'Pickup path ended early', {
+    dug: 'oak_log', gained: {}, incomplete_stage: 'pickup',
+  })
+  assert.deepEqual((await request('POST', 'dig', { pos: blocks[0].pos })).payload.error, {
+    code: 'goal_not_reached', message: 'Pickup path ended early', dug: 'oak_log', gained: {}, incomplete_stage: 'pickup',
+  })
+  digFailure = undefined
   const window = await request('POST', 'window/view', { target: { pos: anvil.toArray() } })
   assert.equal(window.payload.result.window, 'anvil')
   assert.deepEqual(window.payload.result.sections, { input: [], material: [], output: [] })
@@ -198,4 +215,86 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.equal((await request('GET', 'status')).payload.result.busy, null)
   assert.equal((await request('POST', 'disconnect')).payload.ok, true)
   assert.equal((await request('POST', 'connect')).payload.error.code, 'reconnect_cooldown')
+})
+
+// Offline block/inventory packets and pathfinder outcomes. No live server.
+function digFixture() {
+  const target = new Vec3(2, 64, 1)
+  const block = { name: 'oak_log', type: 1, position: target, diggable: true, drops: [1], canHarvest: () => true }
+  let broken = false
+  const inventory: Record<string, number> = {}
+  const logs: { type: string; data: any }[] = []
+  const bot = {
+    entity: { id: 1, position: new Vec3(1.5, 64, .5) },
+    entities: { 2: { id: 2, position: target.offset(.5, .1, .5), getDroppedItem: () => ({ name: 'oak_log' }) } },
+    inventory: { items: () => Object.entries(inventory).map(([name, count]) => ({ name, count })) },
+    registry: { items: { 1: { name: 'oak_log' } } }, heldItem: null,
+    blockAt: () => broken ? { name: 'air', type: 0, position: target } : block,
+    canDigBlock: () => true, getControlState: () => false,
+    dig: async () => { broken = true },
+    pathfinder: { bestHarvestTool: () => null, goto: async () => {} },
+  }
+  const game = Object.assign(Object.create(MineflayerGame.prototype), {
+    bot, signal: new AbortController().signal,
+    log: (type: string, data: any) => logs.push({ type, data }),
+  }) as MineflayerGame
+  return { game, bot, target, inventory, logs }
+}
+
+test('confirmed inventory pickup wins a path end error both before and after movement settles', async () => {
+  for (const pickupDelay of [0, 75]) {
+    const { game, bot, target, inventory, logs } = digFixture()
+    bot.pathfinder.goto = async () => {
+      if (pickupDelay) setTimeout(() => { inventory.oak_log = 1 }, pickupDelay)
+      else inventory.oak_log = 1
+      // goto returns while the bot is outside the exact drop cell.
+    }
+    const result = await game.digAt(target, true, new AbortController().signal)
+    assert.equal(result.dug, 'oak_log')
+    assert.deepEqual(result.gained, { oak_log: 1 })
+    assert.equal(logs.find(entry => entry.type === 'navigation_started')?.data.range, 0)
+  }
+})
+
+test('movement ending without inventory evidence reports the confirmed dig and unfinished pickup', async () => {
+  for (const reached of [true, false]) {
+    const { game, bot, target, inventory } = digFixture()
+    bot.pathfinder.goto = async () => {
+      if (reached) bot.entity.position = target
+      inventory.stick = 2 // Confirmed unrelated gain must also survive failure.
+    }
+    game.waitUntil = async (check, signal, timeout) => {
+      game.check(signal)
+      assert.equal(timeout, 5000)
+      assert.equal(check(), false)
+      throw new ActionError('effect_unconfirmed', 'No inventory increment before the bounded wait ended')
+    }
+    await assert.rejects(game.digAt(target, true, new AbortController().signal), (error: unknown) => {
+      assert.ok(error instanceof ActionError)
+      assert.equal(error.code, reached ? 'effect_unconfirmed' : 'goal_not_reached')
+      const details = error.details as { dug: string; dig_ms: number; gained: Record<string, number>; incomplete_stage: string }
+      assert.equal(details.dug, 'oak_log')
+      assert.ok(details.dig_ms >= 0)
+      assert.deepEqual(details.gained, { stick: 2 })
+      assert.equal(details.incomplete_stage, 'pickup')
+      return true
+    })
+  }
+})
+
+test('pickup cancellation preserves partial effects through the scheduler and excludes later inventory changes', async () => {
+  const { game, target, inventory } = digFixture()
+  let disconnected = false
+  const scheduler = new Scheduler(() => {}, () => { disconnected = true }, () => {})
+  const result = await scheduler.run('dig', 'dig', {}, 25, new AbortController().signal,
+    signal => game.digAt(target, true, signal))
+  assert.equal(result.status, 'timed_out')
+  assert.equal(result.error?.code, 'timeout')
+  const details = result.error?.details as { dug: string; gained: Record<string, number>; incomplete_stage: string }
+  assert.equal(details.dug, 'oak_log')
+  assert.equal(details.incomplete_stage, 'pickup')
+  assert.deepEqual(details.gained, {})
+  assert.equal(disconnected, false)
+  inventory.oak_log = 1
+  assert.deepEqual(details.gained, {})
 })

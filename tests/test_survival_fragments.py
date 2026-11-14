@@ -91,10 +91,14 @@ def collector(game, *, mode=Mode.TASK, limit=2, policies=None, **kwargs):
 class FragmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_long_task_continues_after_updates_with_same_contract_and_exact_bootstrap_request(self):
         game = GameDouble(); session, policies = collector(game)
+        session.options.local_coordinates = True
         first = await session.collect()
         self.assertEqual(len(first['steps']), 2); self.assertEqual(first['reward'], .5)
         self.assertFalse(first['terminal_for_learning']); self.assertEqual(first['bootstrap_value'], 2.)
         self.assertEqual(session.runtime.mode, Mode.TASK)
+        current = json.loads(first['steps'][0]['messages'][-1]['content'])
+        self.assertEqual(current['state']['position']['y'], 0)
+        self.assertEqual(session.runtime.pending_request['observation']['position']['y'], 64)
         task_id = first['logical_task_id']; policies[Mode.TASK].version = 1
         game.t += 100  # Optimization time is excluded from task/game budgets.
         self.assertEqual(session.clock.now(), first['game_seconds'])
@@ -315,7 +319,7 @@ class ProgressPauseTests(unittest.TestCase):
         self.assertEqual(c['fragment_decisions'], 8)
         self.assertEqual(c['task_max_decisions'], 64)
         self.assertNotIn('task_turn_budget', c)
-        self.assertEqual(interface(c)['version'], 'survival-role-fragments-v3')
+        self.assertEqual(interface(c)['version'], 'survival-role-fragments-local-v6')
 
     def test_legacy_budget_field_is_only_a_fragment_limit(self):
         c = json.loads(Path('configs/rl/train-survival-thinking-ppo-qwen35.json').read_text())

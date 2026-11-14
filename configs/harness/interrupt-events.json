@@ -18,6 +18,7 @@
       "observe": true,
       "tools": [
         "observe",
+        "inspect_block",
         "find_blocks",
         "navigate",
         "collect_blocks",

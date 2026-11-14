@@ -57,7 +57,7 @@ export class Scheduler {
       return execute(controller.signal)
     })
     // Attach rejection handling before racing: late failures must not become unhandled rejections.
-    const settled = operation.then(() => true, () => true)
+    const settled = operation.then(() => ({ done: true, error: null as unknown }), error => ({ done: true, error }))
     try {
       const data = await Promise.race([operation, interrupted])
       controller.signal.throwIfAborted()
@@ -66,16 +66,22 @@ export class Scheduler {
       if (controller.signal.aborted) {
         try { this.stop() } catch (stopError) { this.log('stop_error', failure(stopError)) }
         let graceTimer: ReturnType<typeof setTimeout> | undefined
-        const drained = await Promise.race([settled, new Promise<false>(resolve => {
-          graceTimer = setTimeout(() => resolve(false), this.graceMs)
+        const drained = await Promise.race([settled, new Promise<{ done: false; error: null }>(resolve => {
+          graceTimer = setTimeout(() => resolve({ done: false, error: null }), this.graceMs)
         })])
         clearTimeout(graceTimer)
-        if (!drained) {
+        if (!drained.done) {
           this.poisoned = true
           this.disconnect()
           this.log('session_disconnected', { reason: 'operation_did_not_settle', call_id: id })
         }
         const reason = failure(controller.signal.reason)
+        // An operation may have confirmed a partial effect before observing
+        // cancellation. Preserve only details it reported before the response.
+        const partial = drained.error instanceof ActionError ? drained.error.details : null
+        if (drained.done && partial && typeof partial === 'object') {
+          reason.details = { ...partial, ...(reason.details && typeof reason.details === 'object' ? reason.details : {}) }
+        }
         return { ...base, status: reason.code === 'timeout' ? 'timed_out' : 'cancelled',
           elapsed_ms: Date.now() - started, error: reason }
       }

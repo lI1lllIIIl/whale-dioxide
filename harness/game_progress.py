@@ -80,7 +80,7 @@ class GameProgress:
                 settle('next_death')
                 self.deaths += 1
                 changes.append(dict(kind='death', component='base', death=self.deaths, reward=-.05))
-                self.pending = dict(deadline=event['t'] + 300_000, dimension=self.dimension,
+                self.pending = dict(deadline=event['t'] + 300_000, dimension=event.get('dimension') or self.dimension,
                                     position=point(event['pos']), recovered={}, before={
                                         item: self.last_inventory[item] for item in STRATEGIC_VALUE if item in self.last_inventory
                                     })

@@ -71,6 +71,7 @@ class HarnessOptions:
     log: Callable[[str, dict], None] = lambda *_: None
     progress: Callable[[], Awaitable[Any]] | None = None
     interrupts: Any = None
+    local_coordinates: bool = False
 
 
 SWITCH_TOOL = {
@@ -321,7 +322,8 @@ async def _run(options, payload, runtime):
             messages, tools = copy.deepcopy(saved['messages']), copy.deepcopy(saved['tools'])
         runtime.global_progress = copy.deepcopy(global_progress)
         runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools, observation=state))
-        options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools)})
+        options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools),
+                    **({'coordinate_space': 'world'} if options.local_coordinates else {})})
         try:
             generate = lambda: config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
             reply = await manager.guard(generate, mode=mode, phase='generation') if manager else await generate()
@@ -350,14 +352,20 @@ async def _run(options, payload, runtime):
                 'origin': 'controller', 'reason': handoff.reason})
             continue
         except HarnessError as error:
-            if error.code != 'invalid_model_output':
+            hints = {
+                'invalid_model_output': 'Use one complete native function call matching the provided tool schema.',
+                'generation_token_limit': 'Keep the reasoning short enough to finish one native function call within the existing output limit.',
+                'generation_time_limit': 'Finish one native function call within the existing generation time limit.',
+            }
+            if error.code not in hints:
                 raise
             accept = getattr(config.model, 'accept', None)
             if accept: accept()
-            feedback = {'kind': 'model_output_error', 'code': error.code, 'message': str(error),
-                        'hint': 'Use one complete native function call matching the provided tool schema.'}
+            kind = 'model_output_error' if error.code == 'invalid_model_output' else 'generation_limit'
+            feedback = {'kind': kind, 'code': error.code, 'message': str(error),
+                        'hint': hints[error.code], **getattr(error, 'details', {})}
             session.pending.append({'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)})
-            options.log('harness_model_output_error', {'mode': mode.value, 'turn': turn, 'error': feedback})
+            options.log('harness_'+kind, {'mode': mode.value, 'turn': turn, 'error': feedback})
             runtime.turns, runtime.pending_request = turn + 1, None
             continue
         # Cancellation must be observed before a late provider can start an action.
@@ -370,7 +378,8 @@ async def _run(options, payload, runtime):
             machine.mode, switches = runtime.mode, runtime.switches
             continue
         runtime.turns, runtime.pending_request = turn + 1, None
-        options.log('harness_model_response', {'mode': mode.value, 'turn': turn, 'reply': copy.deepcopy(reply)})
+        options.log('harness_model_response', {'mode': mode.value, 'turn': turn, 'reply': copy.deepcopy(reply),
+                    **({'coordinate_space': 'world'} if options.local_coordinates else {})})
         calls = validate_message(reply.get('message'))
         if not calls:
             if mode != Mode.TASK:
@@ -412,8 +421,10 @@ async def _run(options, payload, runtime):
                 if not isinstance(args, dict):
                     raise HarnessError('invalid_arguments', 'Function arguments must be an object')
                 if call['function']['name'] == 'switch_mode':
+                    payload_chars = call.get('_coordinate_frame', {}).get('payload_chars')
                     if set(args) != {'mode', 'payload'} or not isinstance(args['mode'], str) or not (
-                            args['payload'] is None or isinstance(args['payload'], str) and len(args['payload']) <= 8192):
+                            args['payload'] is None or isinstance(args['payload'], str)
+                            and (len(args['payload']) if payload_chars is None else payload_chars) <= 8192):
                         raise HarnessError('invalid_arguments', 'Expected mode and a string/null payload')
                     target = machine.check(args['mode'])
                     payload = args['payload']
@@ -458,6 +469,9 @@ async def _run(options, payload, runtime):
             # A managed switch is committed without yielding after its final
             # event/quiet-window check; a new event cannot slip into this gap.
             if not (manager and entry): await checkpoint()
+            binding = call.get('_coordinate_frame')
+            if binding:
+                result['_coordinate_dimension'] = binding['dimension']
             session.memory.record(result, args if 'args' in locals() else None)
             batch.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
             options.log('harness_tool_result', {'mode': mode.value, 'turn': turn, 'result': copy.deepcopy(result)})

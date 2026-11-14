@@ -8,7 +8,7 @@ import re
 import time
 from urllib.parse import urlsplit
 from .game_progress import GameProgress
-from .game_tools import TOOLS, execute, inventory_counts, point, stamped
+from .game_tools import TOOLS, BY_NAME, execute, inventory_counts, point, stamped, validate
 from .local_map import character, settings as map_settings
 from .runner import HarnessError, TransportError
 
@@ -176,7 +176,7 @@ class GameClient:
         tracker.cursor = cursor
         return progress
 
-    async def _step(self, call_id, tool, args):
+    async def _step(self, call_id, tool, args, frame=None):
         start = time.monotonic()
         result = dict(call_id=call_id, tool=tool, started_at=stamped())
         scope = dict(cancelled=asyncio.Event(), done=asyncio.Event())
@@ -184,6 +184,21 @@ class GameClient:
         token = ACTION_SCOPE.set(scope)
         try:
             try:
+                if frame is not None:
+                    if tool == 'navigate':
+                        validate(BY_NAME[tool]['parameters'], args)
+                        bounds = frame['navigation_map']
+                        if bounds is None:
+                            raise HarnessError('navigation_map_unavailable', 'Navigation requires a map in the decision observation')
+                        x, y, z = (args['position'][axis] - origin for axis, origin in zip(('x', 'y', 'z'), frame['origin']))
+                        if abs(x) > bounds['radius'] or abs(z) > bounds['radius'] or y not in bounds['y_offsets']:
+                            raise HarnessError('target_outside_map', 'Navigation target must be a cell in the decision observation map, including its height layers')
+                    status = await self._request('GET', '/status')
+                    if (status.get('dimension') != frame['dimension']
+                            or status.get('last_death') != frame['last_death']
+                            or status.get('alive') is False or status.get('ready') is False):
+                        raise HarnessError('stale_coordinate_frame',
+                            'Dimension or life changed since the decision observation; observe again')
                 value = await execute(self, tool, args)
             except TransportError:
                 raise
@@ -315,4 +330,5 @@ class GameClient:
         return await self.rpc('progress', finalize=finalize)
 
     async def execute(self, call, args):
-        return await self.rpc('step', call_id=call['id'], tool=call['function']['name'], args=args)
+        options = {'frame': call['_coordinate_frame']} if '_coordinate_frame' in call else {}
+        return await self.rpc('step', call_id=call['id'], tool=call['function']['name'], args=args, **options)

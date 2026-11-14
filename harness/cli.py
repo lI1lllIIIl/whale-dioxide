@@ -12,6 +12,8 @@ from .model import ChatModel
 from .runner import HarnessOptions, Mode, ModeOptions, run_harness
 from .interrupts import configured_manager
 from .local_map import LOCAL_MAP_VERSION
+from .coordinates import coordinate_contract
+from .local_coordinates import LocalCoordinateModel
 
 
 def feedback(result, automatic_observation):
@@ -44,7 +46,7 @@ async def run(config_path, payload, output):
                 events.write(json.dumps({'timestamp': datetime.now(timezone.utc).isoformat(), 'type': kind, 'data': data}, ensure_ascii=False)+'\n')
                 events.flush()
             snapshot = {'config': config, 'environment': environment, 'prompts': {m.value: p for m, p in prompts.items()},
-                        'local_map_format': LOCAL_MAP_VERSION}
+                        'local_map_format': LOCAL_MAP_VERSION, 'coordinates': coordinate_contract()}
             (directory/'config.json').write_text(json.dumps(snapshot, indent=2, ensure_ascii=False)+'\n')
             game = await GameClient.start(environment_path, directory/'game-events.jsonl', timeout=max(
                 environment['runtime']['connect_timeout_ms'], environment['runtime']['tool_timeout_ms'])/1000 + 10,
@@ -61,13 +63,14 @@ async def run(config_path, payload, output):
                         log('game_tool_result', raw)
                         return feedback(raw, automatic)
 
-                    modes[mode] = ModeOptions(model=models[mode], prompt=prompts[mode],
+                    modes[mode] = ModeOptions(model=LocalCoordinateModel(models[mode], mode=mode.value, log=log), prompt=prompts[mode],
                         tools=[spec for spec in specs if spec['name'] in profile['tools']], execute=execute,
                         observe=game.observe if profile['observe'] else None)
                 options = HarnessOptions(modes=modes, initial_mode=Mode(config['initial_mode']),
                     max_turns=config['max_turns'], history_turns=config['history_turns'],
                     max_context_chars=config['max_context_chars'],
-                    run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress)
+                    run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress,
+                    local_coordinates=True)
                 options.interrupts = configured_manager(game, config.get('interrupts'), log=log)
                 ending = await run_harness(options, payload)
                 final_progress = await game.progress(finalize=True)

@@ -10,6 +10,7 @@ import time
 import uuid
 
 from harness.runner import ControllerTransition, HarnessError, HarnessState, Mode, run_harness
+from harness.local_coordinates import model_request, resolve_model_message
 from .interface import model_tools
 
 
@@ -175,7 +176,7 @@ class FragmentCollector:
         await self.read_progress()
         if self.tasks.current:
             self.tasks.current['progress'] = {k: copy.deepcopy(self.observation[k])
-                for k in ('inventory', 'position', 'health') if k in self.observation}
+                for k in ('inventory', 'position', 'health', 'dimension') if k in self.observation}
         messages = copy.deepcopy(messages)
         for message in reversed(messages):
             if message['role'] != 'user': continue
@@ -203,10 +204,14 @@ class FragmentCollector:
         bootstrap = 0.
         if not terminal:
             policy = self.policies[self.mode]
-            ids = policy.encode(messages, model_tools(tools))
+            model_messages = messages
+            if self.options.local_coordinates:
+                _, model_messages = model_request(messages, log=self.base_log,
+                    mode=self.runtime.mode.value, turn=self.runtime.turns)
+            ids = policy.encode(model_messages, model_tools(tools))
             bootstrap = policy.value(ids)
             if not math.isfinite(bootstrap): raise ValueError('Nonfinite boundary value')
-            self.fragment.update(bootstrap_messages=copy.deepcopy(messages), bootstrap_prompt_ids=ids)
+            self.fragment.update(bootstrap_messages=copy.deepcopy(model_messages), bootstrap_prompt_ids=ids)
         self.fragment.update(reward=sum(step['transition']['reward'] for step in self.fragment['steps']),
             terminated=terminal, truncated=not terminal, terminal_for_learning=terminal, bootstrap_value=bootstrap,
             reason=reason, success=reason == 'kill_dragon', final_observation=copy.deepcopy(self.observation),
@@ -251,7 +256,11 @@ class FragmentCollector:
         if not self.runtime.pending_request.get('bootstrap_ready'):
             messages = self._task_context(messages)
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
-        ids = policy.encode(messages, model_tools(tools))
+        decision, model_messages = None, messages
+        if self.options.local_coordinates:
+            decision, model_messages = model_request(messages, log=self.base_log,
+                mode=mode.value, turn=self.runtime.turns)
+        ids = policy.encode(model_messages, model_tools(tools))
         before = self.clock.now()
         sample_seed = self.seed+self.sample_index
         self.sample_index += 1
@@ -263,7 +272,7 @@ class FragmentCollector:
                 reference=False, max_time=self.generation_budget())
         if mode == Mode.TASK and task:
             task['decisions'] += 1
-            task['progress'] = {k: copy.deepcopy(self.observation[k]) for k in ('inventory', 'position', 'health') if k in self.observation}
+            task['progress'] = {k: copy.deepcopy(self.observation[k]) for k in ('inventory', 'position', 'health', 'dimension') if k in self.observation}
         if mode == self.mode:
             previous = self.fragment['steps'][-1] if self.fragment['steps'] else None
             reward_before = previous.get('_reward_before') if previous is not None else None
@@ -275,7 +284,7 @@ class FragmentCollector:
                     if not task: raise ValueError('Task collection requires a logical task contract')
                     self.fragment.update(task_id=task['task_id'], logical_task_id=task['task_id'],
                                          task_contract=task['contract'])
-            self.fragment['steps'].append(dict(messages=copy.deepcopy(messages), sample=sample,
+            self.fragment['steps'].append(dict(messages=copy.deepcopy(model_messages), sample=sample,
                 _reward_before=self.reward, game_seconds_before=before,
                 logical_task_id=task['task_id'] if task else None))
             self.candidate = (previous, reward_before, transition, sample, task if mode == Mode.TASK else None)
@@ -287,7 +296,7 @@ class FragmentCollector:
         if sample['parse_error'] or not sample['message'].get('tool_calls'):
             raise HarnessError('invalid_model_output', 'Emit one complete function call. No action was executed; '+
                                (sample['parse_error'] or 'Generation ended without a function call.'))
-        return dict(message=sample['message'])
+        return dict(message=resolve_model_message(decision, sample['message']) if decision else sample['message'])
 
     async def collect(self):
         if self.world_done: raise WorldBoundary(self.stop_reason)

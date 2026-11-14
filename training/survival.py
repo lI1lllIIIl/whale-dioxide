@@ -16,6 +16,8 @@ from harness.game import GameClient
 from harness.game_tools import TOOLS
 from harness.entity_observation import ENTITY_OBSERVATION_VERSION
 from harness.local_map import LOCAL_MAP_VERSION, settings as map_settings
+from harness.coordinates import coordinate_contract
+from harness.local_coordinates import coordinate_prompt
 from harness.runner import HarnessOptions, Mode, ModeOptions, switch_tool
 from training.algorithms import trainable_parameters, update_group
 from training.checkpoint import digest, save_checkpoint
@@ -115,11 +117,12 @@ def prepare_server(seed, *, level_name=None, lock_fd=None):
 
 
 def interface(c):
-    prompts={m.value:(ROOT/f'configs/harness/prompts/{m.value}.txt').read_text().strip() for m in Mode}
+    prompts={m.value:coordinate_prompt((ROOT/f'configs/harness/prompts/{m.value}.txt').read_text().strip()) for m in Mode}
     tools = TOOLS
     prompts['thinking'] += ('\n\nTask capabilities (delegate through a Task contract):\n'
                             +'\n'.join(f"{tool['name']}: {tool['description']}" for tool in tools))
-    contract={'version':'survival-role-fragments-v3','goal':c['goal'],'prompts':prompts,
+    contract={'version':'survival-role-fragments-local-v6','goal':c['goal'],'prompts':prompts,
+              'coordinates':coordinate_contract(),
               'observation_encoding':ENTITY_OBSERVATION_VERSION,
               'local_map':map_settings(c.get('local_map')), 'local_map_format':LOCAL_MAP_VERSION,
               'tools':tools,'switch_tools':{m.value:switch_tool(m) for m in Mode},
@@ -135,7 +138,7 @@ def interface(c):
               'fragment_decisions':c['fragment_decisions'],'task_max_decisions':c['task_max_decisions'],
               'task_max_seconds':c['task_max_seconds']}
     if c.get('interrupts', {}).get('enabled'):
-        contract.update(version='survival-role-fragments-interrupt-v4', interrupts=c['interrupts'],
+        contract.update(version='survival-role-fragments-interrupt-local-v6', interrupts=c['interrupts'],
                         interrupt_semantics='attributed-events; drained tool chains; private suspended context; deferred scoring')
     # Frozen peer weights change between alternating stages. Keep a separate
     # identity for the role's own training contract, without weakening resume.
@@ -267,7 +270,8 @@ class SurvivalWorld:
             execute=execute, observe=self.game.observe) for m in Mode}
         options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
             history_turns=2, max_context_chars=24000,
-            run_timeout_seconds=max(1,self.deadline-time.monotonic()-30), log=self.log, progress=progress)
+            run_timeout_seconds=max(1,self.deadline-time.monotonic()-30), log=self.log, progress=progress,
+            local_coordinates=True)
         def task_context():
             task = self.collector.tasks.current if self.collector else None
             if task is None: return None
