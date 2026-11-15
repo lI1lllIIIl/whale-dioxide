@@ -14,12 +14,13 @@ def is_path_failure(error):
 async def navigation_feedback(request, endpoint, body, error):
     partial = getattr(error, 'details', {})
     pickup = partial.get('incomplete_stage') == 'pickup'
+    horizontal = endpoint == '/move_to' and 'y' not in body and {'x', 'z'} <= body.keys()
     feedback = dict(
         source='existing_agent_api_reads', endpoint=endpoint,
         failure_kind='search_timeout' if 'decide path to goal' in str(error).lower() else 'route_failure',
         reachability='undetermined', stage='pickup' if pickup else 'navigation_or_approach',
         goal_condition=(dict(kind='pickup_destination_not_reported') if pickup else
-                        dict(kind='within_range', range=body.get('range')) if endpoint == '/move_to' else
+                        dict(kind='within_range', range=body.get('range'), axes='xz' if horizontal else 'xyz') if endpoint == '/move_to' else
                         dict(kind='approach_block', actual_standing_goal_not_reported=True)),
         observations=[], unavailable=['search_nodes', 'search_frontier', 'search_budget_ms',
                                       'movement_rules', 'complete_route'],
@@ -37,6 +38,9 @@ async def navigation_feedback(request, endpoint, body, error):
         target = tuple(math.floor(v) for v in target) if target and all(type(v) in (int, float) for v in target) else None
         if target:
             feedback['requested_target'] = dict(position=dict(zip(('x', 'y', 'z'), target)))
+        elif horizontal:
+            feedback['requested_target'] = dict(position={axis: body[axis] for axis in ('x', 'z')},
+                                                height='unconstrained')
         if pickup:
             feedback['observations'].append('The block was dug, but pickup is unfinished; the API does not report the failed pickup goal. The requested block is not necessarily the pickup destination.')
         columns = [('current', current)]

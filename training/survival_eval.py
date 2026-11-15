@@ -12,10 +12,12 @@ from harness.runner import ControllerTransition, HarnessError, HarnessState, Mod
 from training.config import ROOT, local_path
 from training.fragments import GameClock, TaskLifecycle
 from training.interface import model_tools
+from training.checkpoint import require_world_checkpoint
 from training.policy import HFPolicy
 from training.survival import SurvivalWorld, interface, prepare_server
 from harness.local_map import settings as map_settings
-from harness.local_coordinates import model_request, resolve_model_message, unresolved_model_message
+from harness.coordinates import COORDINATE_VERSION, coordinate_contract
+from harness.model_coordinates import model_request, resolve_model_message, unresolved_model_message
 from training.vllm_policy import inference_policy, inference_settings
 
 
@@ -125,7 +127,7 @@ class FrozenRollout:
         messages = self.tasks.context(messages)
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
         decision, model_messages = None, messages
-        if self.options.local_coordinates:
+        if self.options.coordinate_binding:
             decision, model_messages = model_request(messages, log=self.base_log,
                 mode=mode.value, turn=self.runtime.turns)
         policy = self.policies[mode]
@@ -140,7 +142,7 @@ class FrozenRollout:
             observation = self.runtime.pending_request['observation']
             task['progress'] = {k:copy.deepcopy(observation[k]) for k in ('inventory','position','health','dimension')
                                 if k in observation}
-        self.base_log('generation',dict(mode=mode.value,sample=sample,eligible_for_update=False,
+        self.base_log('generation',dict(coordinate_version=COORDINATE_VERSION,coordinate_space='world',mode=mode.value,sample=sample,eligible_for_update=False,
             task_id=task['task_id'] if task else None))
         self.check_time_budget()
         if (sample['parse_error'] or not sample['message'].get('tool_calls')
@@ -274,6 +276,9 @@ def run(c, out):
     (out/'resolved-config.json').write_text(json.dumps(c,indent=2)+'\n')
     from scripts.workspace import archive_sources, source_files
     hashes = archive_sources(out/'workspace-source.zip',source_files())
+    for role in ('task', 'thinking', 'interrupt'):
+        if c.get(role+'_adapter'):
+            require_world_checkpoint(json.loads((local_path(c[role+'_adapter']).parent/'checkpoint.json').read_text()))
     contract = interface(c)
     manifest = dict(status='preparing',kind='frozen-survival-evaluation',eligible_for_update=False,
         started_at_utc=datetime.now(timezone.utc).isoformat(),config=c,interface=contract,

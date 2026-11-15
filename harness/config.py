@@ -7,7 +7,7 @@ from .game_tools import TOOLS
 from .runner import Mode
 from .interrupts import settings
 from .local_map import settings as map_settings
-from .local_coordinates import coordinate_prompt
+from .model_coordinates import coordinate_prompt
 from .model import validate_model_options
 
 
@@ -62,7 +62,7 @@ def read_config(path):
         completion_limit = 16384 if entry['model'].get('provider') == 'deepseek' else 8192
         integer(entry['model']['max_completion_tokens'], 64, completion_limit, 'completion budget')
         if entry['observe'] is not True:
-            raise ValueError('Local-coordinate modes require automatic observations')
+            raise ValueError('World-coordinate decisions require automatic observations')
         selected = entry['tools']
         if not isinstance(selected, list) or any(not isinstance(name, str) or name not in names for name in selected) or len(set(selected)) != len(selected):
             raise ValueError('Invalid or duplicate game tool in mode ' + mode.value)

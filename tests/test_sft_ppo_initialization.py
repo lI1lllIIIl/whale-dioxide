@@ -1,5 +1,6 @@
 """Offline SFT-to-PPO contract checks; dependency fixtures never load a model."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -8,12 +9,15 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from training.alternating import load_config, stage_config
+from training.alternating import stage_config
+from tests.world_contract_fixtures import load_fresh_alternating as load_config
 from training.checkpoint import (ACTOR_INITIALIZATION_VERSION, COORDINATE_SFT_CREDIT_VERSION, digest, restore_checkpoint,
-                                 sft_actor_checkpoint)
+                                 sft_actor_checkpoint, world_model_interface_sha256)
+from harness.coordinates import coordinate_contract
 from training.config import ROOT
 from training.objective import PPO_CREDIT_VERSION
 from training.policy import HFPolicy
+from scripts.experiments.local_map_sft import sft_interface, compact
 from training.survival import initialize_actor, initialize_stage, interface, stage_checkpoint, validate_config
 
 
@@ -38,9 +42,10 @@ class SftInitializationTests(unittest.TestCase):
         self.base = {key:source_policy[key] for key in
                      ('model','revision','quantization','lora_r','lora_alpha')}
         self.base['lora_targets'] = ['fixture.layer']
-        self.record = dict(schema_version=2, experiment='local-map-sft', credit_assignment='supervised-completion-v1',
+        self.record = dict(coordinates=coordinate_contract(),model_interface_sha256=world_model_interface_sha256(),schema_version=2, experiment='local-map-sft', credit_assignment='supervised-completion-v1',
             policy_version=34, config=dict(role='survival-task',policy=source_policy,algorithm=dict(name='sft')),
-            base=self.base, interface_sha256='old-sft-interface',
+            base=self.base, interface=sft_interface(),
+            interface_sha256=hashlib.sha256(compact(sft_interface()).encode()).hexdigest(),
             artifacts_sha256={p.relative_to(self.source).as_posix():digest(p)
                               for p in self.source.rglob('*') if p.is_file()})
         self.write_record()
@@ -126,6 +131,25 @@ class SftInitializationTests(unittest.TestCase):
         self.write_record()
         sft_actor_checkpoint(self.source,self.stage['policy'])
 
+    def test_old_coordinate_actor_is_rejected_by_import_and_hf_before_loading_weights(self):
+        self.record.pop('coordinates')
+        self.record.pop('model_interface_sha256')
+        self.write_record()
+        policy, _, _, weights, _, modules = self.dependency_fixtures()
+        with patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(ValueError, 'world-coordinate model interface'):
+                policy.load_sft_actor(self.source)
+            with self.assertRaisesRegex(ValueError, 'world-coordinate model interface'):
+                policy._load_adapter(self.source/'adapter', evaluation=True)
+        weights.load_file.assert_not_called()
+
+    def test_source_sft_interface_cannot_be_bypassed_by_current_outer_coordinate_labels(self):
+        self.record['interface']['coordinates']['version'] = 'role-world-local-xyz-v4'
+        self.record['interface_sha256'] = hashlib.sha256(compact(self.record['interface']).encode()).hexdigest()
+        self.write_record()
+        with self.assertRaisesRegex(ValueError, 'SFT source prompt/tool/coordinate interface'):
+            sft_actor_checkpoint(self.source, self.stage['policy'])
+
     def test_actor_source_does_not_pass_full_ppo_paths(self):
         with self.assertRaisesRegex(ValueError, 'complete decision-PPO'):
             stage_checkpoint(self.source,self.stage,interface(self.stage))
@@ -181,7 +205,7 @@ class SftInitializationTests(unittest.TestCase):
             (checkpoint/name).write_text('explicit PPO continuation fixture')
         source = dict(mode=ACTOR_INITIALIZATION_VERSION, checkpoint='runs/no-longer-present-sft',
                       source_policy_version=34, actor_sha256='sft-actor-hash')
-        record = dict(schema_version=2, credit_assignment=PPO_CREDIT_VERSION,
+        record = dict(coordinates=coordinate_contract(),model_interface_sha256=world_model_interface_sha256(),schema_version=2, credit_assignment=PPO_CREDIT_VERSION,
             config=dict(self.stage,role_interface_sha256=contract['role_sha256']),
             policy_version=7, initialization=source,
             artifacts_sha256={name:digest(checkpoint/name) for name in

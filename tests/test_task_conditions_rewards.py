@@ -4,7 +4,7 @@ import json
 import unittest
 
 from harness.game_progress import GameProgress, MILESTONES
-from harness.local_coordinates import DecisionCoordinates, coordinate_prompt
+from harness.model_coordinates import DecisionCoordinates
 from harness.task_conditions import evaluate_conditions, validate_conditions
 from training.fragments import GameClock, TaskLifecycle
 from training.task_rewards import REWARD_VERSION, account_scores, budget_cost, reward_input
@@ -83,7 +83,7 @@ class ConditionTests(unittest.TestCase):
             with self.subTest(point=point), self.assertRaises(ValueError):
                 validate_conditions([dict(target, position=point)])
 
-    def test_world_target_is_fixed_and_task_reprojects_it_after_movement(self):
+    def test_world_target_is_fixed_for_all_roles_after_movement(self):
         target = dict(kind='position', position=dict(x=14, y=64, z=20), dimension='overworld', radius=1)
         payload = json.dumps(dict(success_conditions=[target]))
         def messages(x):
@@ -91,14 +91,11 @@ class ConditionTests(unittest.TestCase):
             return [dict(role='user', content=json.dumps(dict(kind='mode_entry', payload=payload))),
                     dict(role='user', content=json.dumps(dict(kind='observation', state=observation)))]
         for x, local in [(10.5, 4), (12.5, 2)]:
-            for mode, expected in [('task', local), ('thinking', 14), ('interrupt', local)]:
+            for mode, expected in [('task', 14), ('thinking', 14), ('interrupt', 14)]:
                 projected = DecisionCoordinates(messages(x), mode=mode).messages()
                 contract = json.loads(json.loads(projected[0]['content'])['payload'])
                 self.assertEqual(contract['success_conditions'][0]['position']['x'], expected)
         self.assertEqual(target['position']['x'], 14)
-        prompt = coordinate_prompt('Thinking fixture', 'thinking')
-        self.assertIn('absolute world xyz', prompt)
-        self.assertNotIn("All spatial positions in observations, tool arguments, tool results and structured handoff fields use the current observation's local", prompt)
 
 
 class LifecycleTests(unittest.TestCase):

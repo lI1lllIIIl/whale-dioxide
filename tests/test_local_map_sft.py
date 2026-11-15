@@ -363,7 +363,7 @@ class TensorAndCheckpointTests(unittest.TestCase):
         root=Path(folder)
         encoded=samples if samples is not None else [self.samples[1] if sample is None else sample]
         for split in ['train','dev']:
-            cases=[dict(id=f'{split}-{i}',split=split,family=split,messages=[dict(role='user',content=f'{split}-{i}')],
+            cases=[dict(coordinate_version=sft.COORDINATE_VERSION,id=f'{split}-{i}',split=split,family=split,messages=[dict(role='user',content=f'{split}-{i}')],
                 expected=dict(name='inspect_block',arguments=dict(position=dict(x=-2,y=0,z=3)))) for i in range(len(encoded))]
             (root/f'{split}.jsonl').write_text(''.join(json.dumps(case)+'\n' for case in cases))
         args=sft.make_parser().parse_args(['train','--data',str(root/'train.jsonl'),

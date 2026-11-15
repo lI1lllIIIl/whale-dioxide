@@ -6,7 +6,7 @@ import json
 import unittest
 
 from harness.context import compact_turn
-from harness.local_coordinates import LocalCoordinateModel
+from harness.model_coordinates import WorldCoordinateModel
 from harness.model import ChatModel, validate_model_options
 from harness.runner import HarnessError, Mode, run_harness
 from tests.test_harness import ModelDouble, call, options, reply, switch
@@ -113,7 +113,7 @@ class DeepSeekHTTPTests(unittest.IsolatedAsyncioTestCase):
             value = invalid if len(requests) == 1 else native(switch('valid', 'task', None)['message'], 'next reasoning')
             return httpx.Response(200, json=response(value))
         async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
-            model = LocalCoordinateModel(ChatModel(SETTINGS, ENV, client), mode='interrupt', log=lambda *_: None)
+            model = WorldCoordinateModel(ChatModel(SETTINGS, ENV, client), mode='interrupt', log=lambda *_: None)
             opts = options(interrupt=model)
             opts.initial_mode = Mode.INTERRUPT
             opts.modes[Mode.INTERRUPT].observe = lambda: asyncio.sleep(0, result=dict(
@@ -236,7 +236,7 @@ class DeepSeekHTTPTests(unittest.IsolatedAsyncioTestCase):
                 policies[mode] = APIPolicy(SETTINGS, env=dict(ENV, MODEL=mode.value), client=client)
             session = rollout(game, policies)
             session.c['max_turns'] = 4; session.options.max_turns = 5
-            session.options.local_coordinates = True
+            session.options.coordinate_binding = True
             ending = await session.evaluate()
         self.assertEqual(ending['reason'], 'world_turn_budget')
         self.assertEqual(game.gathers, 1)
@@ -372,7 +372,7 @@ class APIConfigurationTests(unittest.TestCase):
 
     def test_examples_validate_offline_and_keep_automatic_interrupts(self):
         from harness.config import read_config
-        from training.alternating import load_config
+        from tests.world_contract_fixtures import load_fresh_alternating as load_config
         from training.config import ROOT
         cli, _, _, _, _ = read_config(ROOT/'configs/harness/deepseek.json')
         evaluation = load_config(ROOT/'configs/rl/survival-deepseek-eval.json', for_evaluation=True)
@@ -389,7 +389,7 @@ class APIConfigurationTests(unittest.TestCase):
         import tempfile
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        from training.alternating import load_config
+        from tests.world_contract_fixtures import load_fresh_alternating as load_config
         from training.config import ROOT
         from training.survival_eval import evaluation_config, run
         shared = load_config(ROOT/'configs/rl/survival-deepseek-eval.json', for_evaluation=True)

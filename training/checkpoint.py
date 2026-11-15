@@ -5,19 +5,39 @@ from pathlib import Path
 import random
 from .config import local_path
 from .objective import PPO_CREDIT_VERSION
+from harness.model_coordinates import world_model_interface, world_model_interface_sha256
 
 
 SFT_CREDIT_VERSION = 'supervised-completion-v1'  # Legacy full-completion checkpoints.
 COORDINATE_SFT_CREDIT_VERSION = 'supervised-coordinate-tokens-v1'
 SFT_CREDIT_VERSIONS = frozenset((SFT_CREDIT_VERSION, COORDINATE_SFT_CREDIT_VERSION))
-ACTOR_INITIALIZATION_VERSION = 'task-sft-actor-to-ppo-v1'
+ACTOR_INITIALIZATION_VERSION = 'task-world-sft-actor-to-ppo-v2'
+
+
+def require_world_checkpoint(record):
+    """Reject old/missing model contracts for peers and frozen HF/vLLM alike."""
+    from harness.coordinates import coordinate_contract
+    if (record.get('coordinates') != coordinate_contract() or
+            record.get('model_interface_sha256') != world_model_interface_sha256()):
+        raise ValueError('Checkpoint world-coordinate model interface differs or was not recorded')
+
+    if record.get('experiment') == 'local-map-sft':
+        from .interface import model_tools
+        contract = world_model_interface()
+        source = record.get('interface')
+        expected_tools = model_tools([*contract['tools'], contract['switch_tools']['task']])
+        if (not isinstance(source, dict) or source.get('coordinates') != contract['coordinates'] or
+                source.get('prompt') != contract['prompts']['task'] or source.get('tools') != expected_tools or
+                source.get('enable_thinking') is not False or record.get('interface_sha256') !=
+                hashlib.sha256(json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()):
+            raise ValueError('SFT source prompt/tool/coordinate interface differs or was not recorded')
 
 
 def sft_actor_checkpoint(directory, policy_config):
     """Validate only the actor artifacts of the repository's Task SFT format.
 
-    SFT optimizer/RNG and its old prompt/behavior contract are provenance,
-    never PPO training state or compatibility evidence.
+    SFT optimizer/RNG are provenance, never PPO training state. The source
+    must match the current world-coordinate model interface before actor import.
     """
     directory = local_path(str(directory))
     record = json.loads((directory/'checkpoint.json').read_text())
@@ -26,6 +46,7 @@ def sft_actor_checkpoint(directory, policy_config):
             record.get('credit_assignment') not in SFT_CREDIT_VERSIONS or
             saved.get('role') != 'survival-task' or saved.get('algorithm') != {'name': 'sft'}):
         raise ValueError('Actor initialization requires a Task local-map SFT checkpoint')
+    require_world_checkpoint(record)
     source_policy = saved.get('policy', {})
     for key in ('model', 'family', 'revision', 'model_dir', 'quantization', 'lora_r', 'lora_alpha'):
         if key not in source_policy or source_policy[key] != policy_config[key]:
@@ -111,6 +132,9 @@ def save_checkpoint(directory, policy, optimizer, config, interface_sha256, next
               **({'initialization': policy.metadata['training_initialization']}
                  if 'training_initialization' in policy.metadata else {}),
               'config': config, 'interface_sha256': interface_sha256, 'next_group': next_group,
+              **(dict(coordinates=world_model_interface()['coordinates'],
+                      model_interface_sha256=world_model_interface_sha256())
+                 if config.get('role') in ('survival-thinking', 'survival-task') else {}),
               **({'reward_source_sha256': digest(local_path(config['reward_source']))}
                  if config.get('role') in ('survival-thinking', 'survival-task', 'interrupt') else
                  {'tasks_sha256': digest(local_path(config['tasks']))}),

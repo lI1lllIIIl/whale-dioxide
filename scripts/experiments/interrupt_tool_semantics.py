@@ -76,13 +76,17 @@ def inspect(message, tools, state, parse_error=None, raw=''):
         return row
     try:
         args = json.loads(function['arguments'])
+    except (ValueError, TypeError) as error:
+        row['argument_error'] = str(error)
+        return row
+    try:
         if name == 'switch_mode':
             if (not isinstance(args, dict) or set(args) != {'mode', 'payload'} or args['mode'] not in ('task', 'thinking')
                     or not (args['payload'] is None or isinstance(args['payload'], str) and len(args['payload']) <= 8192)):
-                raise ValueError('Invalid mode switch')
+                raise HarnessError('invalid_arguments', 'Invalid mode switch')
         else:
             validate(schemas[name], args)
-    except (ValueError, TypeError, KeyError, HarnessError) as error:
+    except HarnessError as error:
         row['argument_error'] = str(error)
         return row
     row['arguments_valid'] = row['contract_valid'] = True

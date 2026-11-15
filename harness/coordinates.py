@@ -1,26 +1,27 @@
-"""Observation-bound coordinate primitives for the three-mode model interface."""
+"""World coordinate contract, validation, and historical local-frame arithmetic."""
 from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 
 
-COORDINATE_VERSION = 'role-world-local-xyz-v4'
+COORDINATE_VERSION = 'world-xyz-v6'
 AXES = ('x', 'y', 'z')
 
 
 def coordinate_contract():
-    """The model coordinate contract included in three-mode interface identities."""
-    return dict(version=COORDINATE_VERSION, origin='floor(observation.position)',
-                role_coordinates=dict(thinking='world', task='observation-local', interrupt='observation-local'),
-                task_global_position='state.global_position: absolute reported xyz in state.dimension; orientation only',
+    """Model positions are world locations in every role and every entrypoint."""
+    return dict(version=COORDINATE_VERSION,
+                role_coordinates=dict(thinking='world', task='world', interrupt='world'),
                 axes=dict(x='east', y='up', z='south'),
-                block_positions='integer xyz', point_positions='finite numeric xyz',
-                map_cell='(column-radius, dy, row-radius)',
-                action_frame='decision observation; resolve before dispatch',
+                block_positions='integer world xyz', point_positions='finite numeric world xyz',
+                map='environment reference only; origin is an absolute world block position',
+                action_frame='world target unchanged; bind decision dimension and last_death before dispatch',
+                navigation='integer world xz or xyz; omitted y leaves height unconstrained; supplied y uses a 3d goal; range=1; no observation map bounds; approach is not interaction or pickup',
                 internal_positions='absolute xyz with dimension',
-                foreign_positions='dimension and opaque position reference',
-                handoff_payload='Thinking to Task: strict JSON contract; target_position is world xz/xyz or explicit null; dimension required',
-                horizontal_targets='omitted y stays unspecified; position conditions use horizontal distance')
+                foreign_positions='absolute xyz with their original dimension; never a current-dimension tool target',
+                handoff_payload='strict JSON contract; target_position is world xz/xyz or explicit null; dimension required',
+                horizontal_targets='omitted y stays unspecified; position conditions use horizontal distance',
+                non_positions='distances, displacement vectors, face offsets, yaw and pitch are unchanged')
 
 
 def _coordinates(position, *, block, horizontal=False):
@@ -39,7 +40,9 @@ def _coordinates(position, *, block, horizontal=False):
 
 @dataclass(frozen=True)
 class CoordinateFrame:
-    """An immutable origin and dimension captured from one raw observation.
+    """Legacy local-coordinate arithmetic for interpreting historical data only.
+
+    An immutable origin and dimension captured from one raw observation.
 
     These methods translate positions only. IDs, distances, displacement vectors
     and directions do not change. The caller resolves tool targets using the

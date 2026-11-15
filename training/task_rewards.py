@@ -106,7 +106,7 @@ def budget_cost(task, world_budget_seconds, config=None):
 
 
 def reward_input(episode_id, tasks, raw_progress_events, process_evidence, world_budget_seconds,
-                 *, progress_rewards, config=None, scorer=None, thinking_decisions=None, goal=None):
+                 *, progress_rewards, config=None, scorer=None, thinking_decisions=None, goal=None, coordinates=None):
     """Build a reviewable whole-episode request for a future frozen scorer.
 
     process_evidence must come from recorded environment facts. Stable
@@ -188,7 +188,8 @@ def reward_input(episode_id, tasks, raw_progress_events, process_evidence, world
                  next(task for task in tasks if task['task_id'] == task_id))
         if evidence not in owner.get('environment_evidence', []):
             raise ValueError('Evidence must match the task environment record')
-    return dict(schema_version=REWARD_VERSION, episode_id=episode_id,
+    return dict(**({'coordinates':copy.deepcopy(coordinates)} if coordinates is not None else {}),
+                schema_version=REWARD_VERSION, episode_id=episode_id,
                 goal=copy.deepcopy(goal),
                 thinking_decisions=copy.deepcopy(thinking_decisions),
                 tasks=copy.deepcopy(tasks), raw_progress_events=copy.deepcopy(raw_progress_events),
@@ -214,7 +215,7 @@ def account_scores(request, scores):
     canonical = reward_input(request['episode_id'], request['tasks'], request['raw_progress_events'],
         request['process_evidence'], request['world_budget_seconds'], config=request['config'],
         progress_rewards=request['progress_rewards'], scorer=request['scorer'],
-        thinking_decisions=request.get('thinking_decisions'), goal=request.get('goal'))
+        thinking_decisions=request.get('thinking_decisions'), goal=request.get('goal'), coordinates=request.get('coordinates'))
     if canonical != request:
         raise ValueError('Reward input has changed or contains untrusted derived fields')
     if request['scorer'] is None:

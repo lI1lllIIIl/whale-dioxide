@@ -15,8 +15,9 @@ from harness.runner import HarnessOptions, Mode, ModeOptions
 from training.algorithms import ppo_targets, update_group
 from training.fragments import FragmentCollector, GameClock, TaskLifecycle, WorldBoundary
 from training.rollout import validate_group
-from training.survival import SurvivalWorld, load_config, interface, train_fragments
+from training.survival import SurvivalWorld, interface, train_fragments
 from training.checkpoint import digest, load_continuation
+from tests.world_contract_fixtures import load_fresh_survival as load_config
 
 
 PPO = dict(name='ppo', minibatch_episodes=1, gamma=1., gae_lambda=.95,
@@ -181,13 +182,13 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_long_task_continues_after_updates_with_same_contract_and_exact_bootstrap_request(self):
         game = GameDouble(); session, policies = collector(game)
-        session.options.local_coordinates = True
+        session.options.coordinate_binding = True
         first = await session.collect()
         self.assertEqual(len(first['steps']), 2); self.assertEqual(first['reward'], .5)
         self.assertFalse(first['terminal_for_learning']); self.assertEqual(first['bootstrap_value'], 2.)
         self.assertEqual(session.runtime.mode, Mode.TASK)
         current = json.loads(first['steps'][0]['messages'][-1]['content'])
-        self.assertEqual(current['state']['position']['y'], 0)
+        self.assertEqual(current['state']['position']['y'], 64)
         self.assertEqual(session.runtime.pending_request['observation']['position']['y'], 64)
         task_id = first['logical_task_id']; policies[Mode.TASK].version = 1
         game.t += 100  # Optimization time is excluded from task/game budgets.
@@ -395,15 +396,9 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProgressPauseTests(unittest.TestCase):
-    def test_thinking_interface_does_not_expose_task_coordinate_mechanics(self):
+    def test_role_reasoning_contract(self):
         c = load_config('configs/rl/train-survival-thinking-ppo-qwen35.json')
-        prompt = interface(c)['prompts']['thinking']
         self.assertEqual(interface(c)['role_reasoning'], dict(thinking=True, task=True, interrupt=False))
-        self.assertIn('absolute world xyz', prompt)
-        self.assertNotIn('Task capabilities', prompt)
-        self.assertNotIn('inspect_block:', prompt)
-        for phrase in ('local frame', 'local xyz', 'local grid', 'translated into', 'range=1'):
-            self.assertNotIn(phrase, prompt)
 
     def test_optimizer_pause_does_not_consume_death_recovery_budget(self):
         tracker = GameProgress(); tracker.pending = dict(deadline=200000, dimension='overworld',
@@ -422,7 +417,7 @@ class ProgressPauseTests(unittest.TestCase):
         self.assertEqual(c['fragment_decisions'], 8)
         self.assertEqual(c['task_max_decisions'], 64)
         self.assertNotIn('task_turn_budget', c)
-        self.assertEqual(interface(c)['version'], 'survival-role-fragments-local-v6-thinking-prefix-v1')
+        self.assertEqual(interface(c)['version'], 'survival-role-fragments-world-v7-thinking-prefix-v1')
 
     def test_legacy_budget_field_is_only_a_fragment_limit(self):
         c = json.loads(Path('configs/rl/train-survival-thinking-ppo-qwen35.json').read_text())

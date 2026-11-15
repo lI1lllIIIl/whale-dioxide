@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from harness.interrupts import combat_manager
 from harness.game_progress import GameProgress
 from harness.runner import HarnessOptions, Mode, ModeOptions
-from training.alternating import load_config
+from tests.world_contract_fixtures import load_fresh_alternating as load_config
 from training.config import ROOT
 from training.fragments import GameClock
 from training.survival import interface
@@ -84,7 +84,7 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
                 sample.update(finish_reason='stop',engine_finish_reason='stop')
                 return sample
         session=rollout(game,{m:MalformedHandoff(m,game) for m in Mode})
-        session.options.local_coordinates=True
+        session.options.coordinate_binding=True
         session.c['max_turns']=1; session.options.max_turns=2
         await session.evaluate()
         errors=[d['error'] for k,d in game.events if k=='harness_model_output_error']

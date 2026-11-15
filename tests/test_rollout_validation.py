@@ -104,6 +104,11 @@ class RolloutValidation(unittest.TestCase):
         item.update(terminal_for_learning=True, bootstrap_value=.5)
         with self.assertRaisesRegex(ValueError, 'Terminal'): ppo_targets(item, PPO)
 
+    def test_thinking_ppo_rejects_a_task_reward_fixture_without_external_scores(self):
+        item=episode(); item['role']='survival-thinking'
+        with self.assertRaisesRegex(ValueError,'Thinking PPO requires complete external scores'):
+            ppo_targets(item,PPO)
+
     def test_interrupt_ppo_still_requires_verified_matched_resets(self):
         from tests.test_interrupt_grpo import InterruptGRPOContracts
         items = InterruptGRPOContracts().group()
@@ -151,13 +156,37 @@ class HttpObservationCompatibility(unittest.IsolatedAsyncioTestCase):
         inventory = dict(items=[], armor={}, held=None, empty_slots=36)
         game = GameClient(None, None, None, 'http://127.0.0.1/api/v1')
         game._request = AsyncMock(side_effect=[status, inventory])
-        game._post = AsyncMock(return_value=dict(entities=[]))
+
+        async def post(path,**body):
+            if path == '/get_entities': return dict(entities=[])
+            if path == '/find_blocks': return dict(blocks=['stone','oak_log'])
+            if path == '/get_block':
+                point=body['pos']
+                return dict(pos=point,name='stone' if point[1]<64 else 'air')
+            raise AssertionError(f'Unexpected observation route: {path}')
+
+        game._post = AsyncMock(side_effect=post)
         observation = await game._observe()
         self.assertNotIn('version', observation); self.assertNotIn('known_blocks', observation)
+        game._request.assert_any_await('GET','/status')
+        game._request.assert_any_await('GET','/inventory')
+        self.assertEqual(observation['position'],dict(x=.5,y=64,z=.5))
+        self.assertEqual(observation['nearby_blocks']['names'],['oak_log','stone'])
+        local_map=observation['local_map']
+        self.assertEqual(local_map['origin'],[0,64,0])
+        width=2*local_map['radius']+1
+        self.assertEqual(len(local_map['layers']),len(game.local_map['y_offsets']))
+        for layer in local_map['layers']:
+            symbol='石' if layer['dy']<0 else '.'
+            self.assertEqual(layer['rows'],[' '.join([symbol]*width)]*width)
+        reads=[call.kwargs['pos'] for call in game._post.await_args_list if call.args==('/get_block',)]
+        self.assertEqual(len(reads),width**2*len(local_map['layers']))
+        self.assertEqual(len({tuple(point) for point in reads}),len(reads))
+        # This test verifies observation provenance for either role. PPO reward
+        # eligibility is covered independently, without inventing judge scores.
         item = episode(); item.update(role='survival-thinking', initial_observation=observation,
                                       frozen_task_policy_version=5)
         validate_group([item], 1, algorithm='ppo')
-        self.assertEqual(ppo_targets(item, PPO)['returns'], [1.])
         # Validation did not mutate or add fictitious terrain data to the input.
         self.assertNotIn('known_blocks', observation)
 

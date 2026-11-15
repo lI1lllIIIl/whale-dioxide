@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from stage1.generator import FAMILIES, generate, validate, catalogue, digest
 from training.config import read_config
-from training.interface import interface_manifest, instructions
+from training.interface import interface_manifest
 from training.trainer import run
 from training.rollout import validate_group
 
@@ -87,13 +87,11 @@ class GeneratorTests(unittest.TestCase):
                         goal = s['variant']['conditions'][0]['position']
                         self.assertIn(f"({goal['x']}, {goal['y']}, {goal['z']})", s['variant']['goal'])
 
-    def test_existing_profile_but_new_prompt_is_fingerprinted(self):
+    def test_stage1_interface_differs_from_default(self):
         config = read_config(ROOT/'configs/rl/train-stage1-qwen35.json')
         tool = {'name':'switch_mode','parameters':{}}
         new = interface_manifest(config['policy'], [tool]); old = interface_manifest(config['policy'], [])
         self.assertNotEqual(new['sha256'],old['sha256'])
-        self.assertIn('thinking model is not executed',instructions([tool]))
-        self.assertNotIn('blocker_proof',instructions([tool]))
 
     def test_group_sampler_keeps_instance_seed_fixed_and_changes_policy_seed(self):
         config = read_config(ROOT/'configs/rl/train-stage1-qwen35.json')

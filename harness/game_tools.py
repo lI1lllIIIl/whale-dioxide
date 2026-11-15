@@ -20,6 +20,7 @@ def choices(*values):
 
 ITEM = dict(type='string', minLength=1, maxLength=80)
 POSITION = obj(x=integer(-30_000_000, 30_000_000), y=integer(-2048, 2048), z=integer(-30_000_000, 30_000_000))
+NAV_POSITION = {**POSITION, 'required': ['x', 'z']}
 ENTITY = integer(0, 2_147_483_647)
 AIM_POSITION = obj(**{axis: {**schema, 'type': 'number'} for axis, schema in POSITION['properties'].items()})
 ACTION_OPTIONS = {
@@ -34,16 +35,22 @@ def tool(name, description, *, required=None, **parameters):
     schema = obj(**parameters)
     if required is not None:
         schema['required'] = list(required)
+    for field in ('position', 'reference_position', 'furnace_position'):
+        if field in schema['properties']:
+            schema['properties'][field] = {**schema['properties'][field],
+                'description': ('Absolute world xz or xyz in the current observation dimension; omit y to leave height unconstrained.'
+                                if name == 'navigate' else
+                                'Absolute world xyz in the current observation dimension; copy observed positions directly.')}
     return dict(name=name, description=description, parameters=schema)
 
 
 TOOLS = [
     tool('observe', 'Read status, inventory and nearby entities.'),
     tool('inspect_inventory', 'Read inventory stacks, equipment, durability and available space.'),
-    tool('inspect_block', 'Read the actual registry name and properties of one block at a local grid position.', position=POSITION),
-    tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
-    tool('navigate', 'Move within distance 1 of an integer xyz target cell inside the current observation map, including its height layers.',
-         required=['position'], position=POSITION, **ACTION_OPTIONS),
+    tool('inspect_block', 'Read the actual registry name and properties of one block at an integer world xyz position.', position=POSITION),
+    tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Returns absolute world positions to copy directly into navigation, inspection or digging. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
+    tool('navigate', 'Move within distance 1 of an integer world target via the pathfinder. Provide xyz for a 3D goal, or omit y for a horizontal xz goal at any height. Copy known find_blocks positions directly. Arrival does not confirm dig/interact reach or item pickup.',
+         required=['position'], position=NAV_POSITION, **ACTION_OPTIONS),
     tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or candidates run out.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
     tool('dig_block', 'Dig one block; collect drops by default. Returns actual gains and tool warnings.',
          required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
@@ -80,7 +87,7 @@ def _model_schema(schema):
         return dict(type='string')
     if schema == ENTITY:
         return dict(type='integer', minimum=0)
-    if schema in (POSITION, AIM_POSITION):
+    if {k:v for k,v in schema.items() if k != 'description'} in (POSITION, AIM_POSITION, NAV_POSITION):
         return {**schema, 'properties': {axis: {'type': value['type']}
                                        for axis, value in schema['properties'].items()}}
     if schema['type'] == 'object':
@@ -102,8 +109,8 @@ def validate(schema, value):
         'array': lambda: isinstance(value, list),
         'boolean': lambda: type(value) is bool,
         'string': lambda: isinstance(value, str) and schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', float('inf')),
-        'integer': lambda: type(value) is int and schema['minimum'] <= value <= schema['maximum'],
-        'number': lambda: type(value) in (int, float) and schema['minimum'] <= value <= schema['maximum'] and isfinite(value),
+        'integer': lambda: type(value) is int and schema.get('minimum', -float('inf')) <= value <= schema.get('maximum', float('inf')),
+        'number': lambda: type(value) in (int, float) and schema.get('minimum', -float('inf')) <= value <= schema.get('maximum', float('inf')) and isfinite(value),
     }[kind]()
     if not valid or ('enum' in schema and value not in schema['enum']):
         raise HarnessError('invalid_arguments', 'Arguments must match the tool schema')

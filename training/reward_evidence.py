@@ -3,15 +3,13 @@ import copy
 import hashlib
 import json
 
-from harness.coordinates import coordinate_contract
 
-
-EVIDENCE_VERSION = 'thinking-environment-evidence-v1'
+EVIDENCE_VERSION = 'thinking-environment-evidence-v2'
 OBSERVATION_FIELDS = tuple(('username pos position yaw pitch dimension gamemode health food saturation '
     'xp_level xp_progress oxygen held offhand time_of_day is_day on_ground in_water in_lava alive ready '
     'busy armor_points effects on_fire is_sleeping in_vehicle submerged sneaking blocking using_item '
     'raining thundering biome nearest_hostile last_death connected observed_at inventory equipment '
-    'inventory_items empty_slots held_item offhand_item local_map entity_scan nearby_entities '
+    'inventory_items empty_slots held_item offhand_item local_map entity_scan nearby_entities nearby_blocks '
     '_coordinate_frame _coordinate_dimension').split())
 TASK_FIELDS = tuple(('task_id assignment_id contract status started_game_seconds ended_game_seconds '
     'elapsed_game_seconds decisions max_decisions max_seconds assigned_by_turn assigned_by_mode '
@@ -123,7 +121,7 @@ def model_evidence(request):
         item = copy.deepcopy(original); item['fact'] = reference(item['fact'])
         result['process_evidence'].append(item)
     result['raw_progress_events'] = [reference(value) for value in request['raw_progress_events']]
-    result.update(evidence_version=EVIDENCE_VERSION, coordinates=coordinate_contract(), facts=facts,
+    result.update(evidence_version=EVIDENCE_VERSION, coordinates=copy.deepcopy(request.get('coordinates', dict(version='unrecorded', interpretation='Use the source rollout contract; do not infer the current coordinate version'))), facts=facts,
         map_legend={'.': 'air', '土': 'soil', '木': 'wood', '石': 'stone', '矿': 'ore',
                     '叶': 'leaves', '水': 'water', '熔': 'lava', '火': 'fire', '?': 'unexpressed or unloaded'},
         map_limits='Categories are not exact block IDs, traversability, safety or harvestability; ? is not air.')

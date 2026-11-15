@@ -62,7 +62,7 @@ def retained_episode(collector, *, collection_reason):
     episode = dict(role='survival-thinking', episode_id=collector.world_episode_id,
         task_id=collector.goal, fixture_id=collector.world_id, fixture_sha256=collector.world_id,
         split='train', policy_version=collector.behavior_versions['thinking'],
-        interface_sha256=collector.interface_sha256, steps=steps, reward=None,
+        interface_sha256=collector.interface_sha256, coordinates=copy.deepcopy(collector.fragment['coordinates']), steps=steps, reward=None,
         initial_observation=copy.deepcopy(steps[0]['observation_before']),
         final_observation=copy.deepcopy(prefix['final_observation']),
         logical_tasks=copy.deepcopy(prefix['logical_tasks']),
@@ -87,7 +87,7 @@ def scoring_request(episode, config, scorer):
     return reward_input(episode['episode_id'], tasks, episode['raw_progress_events'],
         evidence, config['episode_seconds'], progress_rewards=config['progress_rewards'],
         config=config['task_reward_accounting'], scorer=identity, thinking_decisions=decisions,
-        goal=episode['task_id'])
+        goal=episode['task_id'], coordinates=episode.get('coordinates'))
 
 
 def apply_scores(episode, request, scores):

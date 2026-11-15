@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from training.alternating import launch_stage, load_config, run, stage_config, stage_plan
+from training.alternating import launch_stage, run, stage_config, stage_plan
+from tests.world_contract_fixtures import load_fresh_alternating as load_config
 from training.survival_eval import evaluation_config
-from training.checkpoint import digest, save_checkpoint
+from training.checkpoint import digest, save_checkpoint, world_model_interface_sha256
+from harness.coordinates import coordinate_contract
 from training.config import ROOT
 from training.survival import interface, initialize_stage, stage_checkpoint, validate_config
 
@@ -81,7 +83,7 @@ with patch('training.survival_eval.run',return_value=result): main()
                 checkpoint = directory/f'group-{count-1:04d}'; (checkpoint/'adapter').mkdir(parents=True)
                 weights = checkpoint/'adapter/adapter_model.safetensors'
                 weights.write_bytes(b'offline scheduling fixture, not model weights')
-                record = dict(config=stage,policy_version=version,
+                record = dict(coordinates=coordinate_contract(),model_interface_sha256=world_model_interface_sha256(),config=stage,policy_version=version,
                     artifacts_sha256={'adapter/adapter_model.safetensors':digest(weights)})
                 (checkpoint/'checkpoint.json').write_text(json.dumps(record))
             result = dict(status='completed',policy_version_final=version,
@@ -115,15 +117,15 @@ with patch('training.survival_eval.run',return_value=result): main()
         self.assertEqual(stages[4]['task_adapter'],second_task+'/adapter')
         self.assertEqual([s['world_seed_start'] for s in stages if s['split']=='train'],
                          [2026111200,2026111202,2026111204,2026111206])
-        self.assertTrue(all(s['interrupt_adapter']=='runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032/adapter' for s in stages))
+        self.assertTrue(all(s['interrupt_adapter'] is None for s in stages))
         self.assertTrue(all(s['interrupt_policy']==stages[0]['interrupt_policy'] for s in stages))
         self.assertEqual(contracts[0]['role_sha256'],contracts[3]['role_sha256'])
         self.assertNotEqual(contracts[0]['sha256'],contracts[3]['sha256'])
         self.assertEqual(stages[2]['checkpoints']['task'],first_task)
         self.assertEqual(stages[2]['checkpoints']['thinking'],first_thinking)
         self.assertEqual(stages[2]['world_seeds'],stages[5]['world_seeds'])
-        self.assertEqual(result['stages'][2]['policy_versions'],dict(task=1,thinking=1,interrupt=64))
-        self.assertEqual(result['stages'][5]['policy_versions'],dict(task=2,thinking=2,interrupt=64))
+        self.assertEqual(result['stages'][2]['policy_versions'],dict(task=1,thinking=1,interrupt=0))
+        self.assertEqual(result['stages'][5]['policy_versions'],dict(task=2,thinking=2,interrupt=0))
 
     def test_world_budget_without_a_complete_stage_stops_before_next_role(self):
         stages,result,_ = self.schedule(incomplete=True)

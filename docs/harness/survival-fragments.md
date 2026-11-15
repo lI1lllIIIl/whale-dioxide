@@ -34,29 +34,21 @@ Thinking 采集期间冻结行为版本，可以在真实的下一次 Thinking �
 
 ## 角色配置与验证范围
 
-主线训练（含交替训练）及 HF/vLLM 冻结评估对 Thinking、Task 均开启推理模式，Interrupt 保持关闭。Task 提示要求先用 1–3 句简短判断进展、最新反馈和下一步动作理由，再完成一次工具调用；句数是提示约束，不做硬截断，仍使用既有生成 token/时间上限。推理内容保存在原始生成记录，解析后的工具消息不重复携带它；训练保留完整生成 token。`role_reasoning` 进入接口身份，旧 PPO 接口不能静默续训为新模式。旧单角色入口及局部地图 SFT 诊断脚本保留原有设置。
+主线训练（含交替训练）及 HF/vLLM 冻结评估对 Thinking、Task 均开启推理模式，Interrupt 保持关闭。Task 提示要求先用 1–3 句简短判断进展、最新反馈和下一步动作理由，再完成一次工具调用；句数是提示约束，不做硬截断，仍使用既有生成 token/时间上限。推理内容保存在原始生成记录，解析后的工具消息不重复携带它；训练保留完整生成 token。`role_reasoning` 进入接口身份，旧 PPO 接口不能静默续训为新模式。旧单角色入口的推理开关不变；历史名称的 local_map_sft 诊断脚本已改为世界坐标样本，仍保持 enable_thinking=False。
 
 现有 `role=survival-thinking` 加载独立可训练 Thinking 和冻结 Task；`task_adapter=null` 显式使用冻结底座。`role=survival-task` 将 `policy` 解释为可训练 Task，要求显式的 `thinking_policy`、`interrupt_policy`；可选的 `thinking_adapter`、`interrupt_adapter` 仍走严格身份校验。未指定初始化来源时两个角色从新 LoRA/critic 开始；`initial_checkpoint` 指定同一角色上一阶段的完整 checkpoint，接续 actor、critic、optimizer 和策略版本，重新采集本阶段轨迹。阶段初始化不恢复旧世界、pending request 或 RNG 流；采样使用本阶段 seed。
 
-Task 的 SFT 来源使用独立的 `initial_actor_checkpoint`；交替入口对应 `roles.task.initial_actor_checkpoint`，默认 null，允许通过既有 `--set` 指定。它与同一角色的 PPO `initial_checkpoint` / `roles.task.checkpoint` 互斥。只接受本仓库 `local-map-sft` 写出的 schema 2、`supervised-completion-v1`（旧完整回答监督）或 `supervised-coordinate-tokens-v1`（坐标数值 token 监督）、`survival-task` / `algorithm=sft` 格式；核对模型 revision、量化、LoRA 配置、actor 文件清单哈希，并在加载时核对实际 LoRA targets、tensor keys/shape。SFT 的旧 prompt/interface 与 PPO 接口可以不同；上下文、生成上限等采样设置使用明确配置的本阶段值，来源和目标完整 policy 配置均写入 provenance，不自动改训练窗口。
+Task 的 SFT 来源使用独立的 `initial_actor_checkpoint`；交替入口对应 `roles.task.initial_actor_checkpoint`，默认 null，允许通过既有 `--set` 指定。它与同一角色的 PPO `initial_checkpoint` / `roles.task.checkpoint` 互斥。只接受本仓库 `local-map-sft` 写出的 schema 2、`supervised-completion-v1`（旧完整回答监督）或 `supervised-coordinate-tokens-v1`（坐标数值 token 监督）、`survival-task` / `algorithm=sft` 格式；核对模型 revision、量化、LoRA 配置、actor 文件清单哈希，并在加载时核对实际 LoRA targets、tensor keys/shape。SFT 与 PPO 的采样设置可以不同，但来源必须记录并匹配当前世界坐标契约和共享模型接口指纹；旧局部坐标 SFT 不兼容，不能绕过检查导入。上下文、生成上限等采样设置使用明确配置的本阶段值，来源和目标完整 policy 配置均写入 provenance，不自动改训练窗口。
 
 SFT 只导入 actor，PPO critic 重新置零，optimizer 保持新建空状态，PPO policy version 从 0 开始；不恢复 SFT optimizer、RNG 或 SFT 的更新计数。`manifest.initialization`、policy metadata 和新 PPO `checkpoint.json.initialization` 记录来源路径、manifest/actor 哈希、SFT 源版本、源 credit assignment / supervision、源接口与双方配置。后续轮次使用该角色自身的完整 PPO checkpoint，恢复 actor、critic、optimizer 与 PPO version，保留 `actor_origin`，无需再读取旧 SFT 文件。一次性来源字段不进入 role interface；SFT→PPO 初始化协议、PPO credit assignment、条件及奖励协议源码身份进入接口哈希，Thinking 另外记录采集/评分/证据协议源码身份。旧协议 checkpoint 不会被静默视为兼容。
 
-`scripts/experiments/local_map_sft.py` 现使用 `supervised-coordinate-tokens-v1`。保留原合成任务、原生 Qwen3.5 工具编码、`enable_thinking=False` 与训练预算；仅对工具 arguments 顶层受支持的位置字段（`position`、`reference_position`、`furnace_position`）中完整有限数值 `x/y/z` 的数值 token 计算 loss。完整原生模板先以 `tokenize=False` 渲染，再用 fast tokenizer 的 offset mapping 定位，并要求 token IDs 与原生模板编码完全相同；负号、多位数字、小数均按 JSON 数值跨度处理。监督范围包含每个数值前紧邻的全部 JSON 空白，包括独立空白 token，避免 Qwen 的负数前缀 `" -"` 受监督而非负数前缀 `" "` 被屏蔽；token 仍可带尾部纯空白。跨逗号、引号、字段或其他值的 token 明确报错，不扩大监督范围。函数名、字段名、其他参数、prompt 与 padding 均不作为 loss 目标。共享参数仍可能改变动作分布，屏蔽这些目标不构成分布保持保证。
+`scripts/experiments/local_map_sft.py` 现使用 `supervised-coordinate-tokens-v1`。合成任务改为复制 find_blocks 返回的世界 xyz，保留原生 Qwen3.5 工具编码、`enable_thinking=False` 与训练预算；仅对工具 arguments 顶层受支持的位置字段（`position`、`reference_position`、`furnace_position`）中完整有限数值 `x/y/z` 的数值 token 计算 loss。完整原生模板先以 `tokenize=False` 渲染，再用 fast tokenizer 的 offset mapping 定位，并要求 token IDs 与原生模板编码完全相同；负号、多位数字、小数均按 JSON 数值跨度处理。监督范围包含每个数值前紧邻的全部 JSON 空白，包括独立空白 token，避免 Qwen 的负数前缀 `" -"` 受监督而非负数前缀 `" "` 被屏蔽；token 仍可带尾部纯空白。跨逗号、引号、字段或其他值的 token 明确报错，不扩大监督范围。函数名、字段名、其他参数、prompt 与 padding 均不作为 loss 目标。共享参数仍可能改变动作分布，屏蔽这些目标不构成分布保持保证。
 
-训练过滤没有坐标目标的样本，并在 `training.json.coverage` 按 family 报告总数、监督样本数、排除数与 `coordinate_tokens`；空监督训练集或验证集明确拒绝。`registry`、`feedback`、`uncertainty` 的无位置答案继续保留在数据与生成诊断中；不回退成完整回答监督。训练步 loss 和 teacher-forced eval loss 均以实际监督的 `coordinate_tokens` 归一化，标识为 `coordinate_token_mean`。eval loss 的无坐标 family 分母为零时显示 `null`。新 checkpoint 的 manifest 与 interface hash 均记录 supervision；旧 `supervised-completion-v1` checkpoint 保持原含义，导入 PPO actor 时记录其原始监督来源。
+训练过滤没有坐标目标的样本，并在 `training.json.coverage` 按 family 报告总数、监督样本数、排除数与 `coordinate_tokens`；空监督训练集或验证集明确拒绝。`registry`、`feedback`、`uncertainty` 的无位置答案继续保留在数据与生成诊断中；不回退成完整回答监督。训练步 loss 和 teacher-forced eval loss 均以实际监督的 `coordinate_tokens` 归一化，标识为 `coordinate_token_mean`。eval loss 的无坐标 family 分母为零时显示 `null`。新 checkpoint 的 manifest 与 interface hash 均记录 supervision；旧 checkpoint 保持原含义；只有世界坐标及模型接口兼容的来源才能导入 PPO actor，并记录原始监督来源。
 
 生成评估保留原完整工具合法性、正确性与截断检查，另报 `coordinates`（总体及按 family）。坐标以完整 `(x,y,z)` 为单位，按工具调用序号与位置字段名匹配，函数名不参与坐标匹配。accuracy 的分母为应输出坐标的样本数，分子为该样本全部坐标完全相符且无多余坐标的样本数。precision=`TP/(TP+FP)`，recall=`TP/(TP+FN)`；错误坐标同时计 FP 和 FN，缺失、非法/不完整 xyz 或解析失败计遗漏；额外调用或字段的完整坐标计 FP。无坐标样本不进入 accuracy 分母，其意外完整坐标仍计 FP。报告 TP/FP/FN、期望/预测坐标数、样本数、非法字段/解析失败数与各指标分母；所有零分母指标为 `null`。合成指标不构成真实游戏能力证明。
 
-例如，只在实际持有并已核验目标文件的运行主机上展开 Task SFT 初始化配置（不会加载模型或启动训练）：
-
-```bash
-python -B -m training.alternating validate \
-  --config configs/rl/survival-alternating-9b.json \
-  --set roles.task.initial_actor_checkpoint=runs/local-map-sft-20261114T093100Z/workspace/runs/diagnostic/sft/checkpoint-0034
-```
-
-此远程路径来自先前运行记录；本次未读取远程 checkpoint 实物，实际 manifest、actor 和基座身份仍须在运行前核验。预设继续保留 null，不把该历史路径当作已核验起点。冻结评估入口拒绝仍带一次性 `initial_actor_checkpoint` 的配置，要求明确选择 `roles.task.checkpoint`；调度器生成每轮评估配置时会清除该一次性字段，选择刚完成的 PPO checkpoint。
+SFT 数据及 checkpoint 需记录 `world-xyz-v6` 和当前共享模型接口指纹；历史局部坐标数据/权重不能直接继续训练或初始化新 PPO。旧运行的归档源码与产物保持原解释。冻结评估入口拒绝仍带一次性 `initial_actor_checkpoint` 的配置，要求明确选择 `roles.task.checkpoint`；调度器生成每轮评估配置时清除该一次性字段，选择刚完成的 PPO checkpoint。
 
 阶段初始化要求相同角色、模型/训练接口、奖励和 optimizer/algorithm 配置，并校验状态文件哈希。完整接口仍包含冻结 peer 的身份；另存 `role_interface_sha256`，允许另一角色在阶段之间更新。旧 checkpoint 没有该角色接口记录时明确拒绝初始化，不把旧格式静默声明兼容。原 `restore_checkpoint()` 的完整配置、接口与 RNG 恢复检查保持原样。
 
@@ -66,7 +58,7 @@ python -B -m training.alternating validate \
 
 `training.alternating` 读取固定 JSON 预设 `configs/rl/survival-alternating-9b.json`，支持重复的 `--set path.to.field=value` 覆盖。沿用现有 JSON 依赖，不额外引入 Hydra。覆盖值支持 JSON 数值、布尔、`null` 和对象；未加引号的普通字符串作为路径/文本。拼错的字段拒绝接受。
 
-预设将 Task 和 Thinking 接到固定 revision 的 9B BF16，分别维护 LoRA、critic 和 optimizer。Thinking 使用 `configs/policy/qwen35-9b-thinking-bf16.json`，生成上限为 2048 token，训练和冻结评估共用；Task 生成上限为 512 token，总上下文预算均为 8192 token。Interrupt 使用已训练 32 组的冻结 4B BF16：`runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032`，policy version 为 64。`roles.<role>.checkpoint=null` 表示不接续 PPO checkpoint，Task 可另选 SFT actor 来源；两者均未指定时从底座开始。`checkpoint` 填写的是完整 group checkpoint 目录，程序自动定位其中的 `adapter/`。初始 Task/Thinking PPO checkpoint 必须满足上述角色接口要求；Task SFT actor 使用上述独立字段，不填入 `checkpoint`；Interrupt 仍使用既有冻结 adapter 身份检查。
+预设将 Task 和 Thinking 接到固定 revision 的 9B BF16，分别维护 LoRA、critic 和 optimizer。Thinking 使用 `configs/policy/qwen35-9b-thinking-bf16.json`，生成上限为 2048 token，训练和冻结评估共用；Task 生成上限为 512 token，总上下文预算均为 8192 token。Interrupt 使用已训练 32 组的冻结 4B BF16：`runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032`，policy version 为 64。`roles.<role>.checkpoint=null` 表示不接续 PPO checkpoint，Task 可另选 SFT actor 来源；两者均未指定时从底座开始。`checkpoint` 填写的是完整 group checkpoint 目录，程序自动定位其中的 `adapter/`。初始 Task/Thinking PPO checkpoint 必须满足上述角色接口要求；Task SFT actor 使用上述独立字段，不填入 `checkpoint`；Interrupt 同样校验当前世界坐标和共享模型接口身份；选择旧 adapter 的预设会预检失败，不会自动换权重。
 
 以下是离线展开与校验，不加载模型、不连接游戏：
 
@@ -121,11 +113,11 @@ HF 采样在受管理的线程中运行，取消信号在生成迭代边界检�
 
 训练与冻结评估的 `TaskLifecycle` 接受 `success_conditions`：省略或 `null` 表示没有机器可验证条件，否则为非空条件数组，所有条件同时满足。位置条件为 `{"kind":"position","position":{"x":10,"y":64,"z":20},"dimension":"overworld","radius":1}`，使用三维距离；位置省略 y、仅含 `{x,z}` 时只计算水平距离，高度未指定。物品条件为 `{"kind":"item","item":"diamond_pickaxe","count":1,"enchantments":[{"id":"efficiency","min_level":2}],"durability":{"min_remaining":100,"min_fraction":0.5}}`。附魔、耐久谓词可省略，需在同一槽位的物品上一起成立后才累计数量；held、库存与装备的同槽位别名只计一次。
 
-启用角色坐标边界时，新建 Thinking→Task 交接必须符合严格字段契约，见 [局部坐标交接规则](local-coordinates.md#跨维度位置与模式交接)：必须显式给出 `target_position`（世界 xz/xyz 或 null）、`dimension` 和 `success_conditions`（无条件时为 null）。拒绝自由目标对象及自创字段；文本指导不携带执行位置。水平目标投影不补 y，实际导航仍要求地图内完整 xyz 和固定 `range=1`。`task-conditions-v2` 与坐标契约版本进入接口身份，旧记录不会被自动改写。
+启用角色坐标边界时，新建 Thinking→Task 交接必须符合严格字段契约，见 [世界坐标交接规则](world-coordinates.md#维度和交接)：必须显式给出 `target_position`（世界 xz/xyz 或 null）、`dimension` 和 `success_conditions`（无条件时为 null）。拒绝自由目标对象及自创字段；文本指导不携带执行位置。水平目标不补 y，可直接用于 navigate；导航接受整数世界 xz 或 xyz，省略 y 不限制最终高度，固定 range=1，不受字符地图半径或高度层限制。其他位置工具仍要求完整 xyz。`task-conditions-v2` 与坐标契约版本进入接口身份，旧记录不会被自动改写。
 
-`logical_task.condition_assessment.state` 仅为 `satisfied`、`unsatisfied` 或 `unknown`，描述当前状态。缺失附魔/耐久数据不能当成成功；新 API 明确输出未附魔 `enchantments:[]`、不可损耗 `durability:null`，旧数据中缺字段仍为未知。无条件探索保持 `unknown`，找村庄等模型自报不成为验证结果。主动返回、时间/决策预算耗尽、死亡、世界结束和基础设施故障各自留痕，不从 `unsatisfied` 推导失败，也不按模型自报 exploration 分类免罚。普通 harness CLI 仅校验创建条件并转换坐标，未接入该生命周期自动判定。
+`logical_task.condition_assessment.state` 仅为 `satisfied`、`unsatisfied` 或 `unknown`，描述当前状态。缺失附魔/耐久数据不能当成成功；新 API 明确输出未附魔 `enchantments:[]`、不可损耗 `durability:null`，旧数据中缺字段仍为未知。无条件探索保持 `unknown`，找村庄等模型自报不成为验证结果。主动返回、时间/决策预算耗尽、死亡、世界结束和基础设施故障各自留痕，不从 `unsatisfied` 推导失败，也不按模型自报 exploration 分类免罚。普通 harness CLI 仅校验创建条件及世界位置格式，未接入该生命周期自动判定。
 
-Thinking 的观察和结构化目标使用世界坐标；创建 Task 时目标固定为世界位置，Task 每次看到的目标按当前观察原点转换。Task 和 Interrupt 沿用局部坐标，地图边界及导航 `range=1` 不变。位置必须使用结构化 `position` 字段与维度，不能依靠改写自然语言中的数字。
+Thinking、Task 和 Interrupt 的观察、历史、工具参数/返回及结构化目标统一为世界坐标，移动不改变目标。位置必须使用结构化字段与所属维度；距离、位移、朝向不是位置。导航复用现有 range=1 寻路行为，靠近不等于满足挖掘/交互或拾取条件。接口为 survival-role-fragments-world-v7（自动中断为 survival-role-fragments-interrupt-world-v7），旧 checkpoint 及旧数据不能跳过兼容检查。
 
 环境正里程碑按原比例放大 50 倍，最小值为 1；末影珍珠独立正奖励同步从 0.1 变为 5，死亡与资源损失处理保持原数值。可在生存配置 `progress_rewards` 中设置完整 `milestone_rewards` 表与 `pearl_reward`，实际配置写入接口、tracker snapshot 和进度记录。
 

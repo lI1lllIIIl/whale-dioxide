@@ -12,6 +12,7 @@ from harness.runner import Mode
 from scripts.local_model_server import eos_ids, parse_tools
 from training.config import ROOT, local_path, read_policy
 from training.policy import HFPolicy
+from training.checkpoint import require_world_checkpoint
 
 
 def inference_settings(value=None):
@@ -73,6 +74,7 @@ def adapter_record(directory, config):
     from safetensors import safe_open
     directory = local_path(str(directory))
     saved = json.loads((directory.parent/'checkpoint.json').read_text())
+    require_world_checkpoint(saved)
     if saved['config']['policy'] != config:
         raise ValueError('Evaluation policy configuration differs from checkpoint')
     for key in ('model', 'revision', 'quantization', 'lora_r', 'lora_alpha'):

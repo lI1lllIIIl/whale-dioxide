@@ -1,4 +1,4 @@
-"""Bounded synthetic local-map SFT and held-out tool diagnostics.
+"""Bounded synthetic world-coordinate SFT (historical entrypoint name) and held-out tool diagnostics.
 
 Uses the repository's pinned HFPolicy, native chat template, tools and parser.
 Synthetic layouts are diagnostics, never evidence of real Minecraft success.
@@ -17,7 +17,9 @@ import time
 
 from harness.game_tools import TOOLS, BY_NAME, validate
 from harness.runner import Mode, switch_tool
-from harness.local_coordinates import coordinate_prompt, DecisionCoordinates, TOOL_POSITIONS
+from harness.model_coordinates import coordinate_prompt, TOOL_POSITIONS
+from harness.coordinates import COORDINATE_VERSION, coordinate_contract
+from training.checkpoint import world_model_interface_sha256, require_world_checkpoint
 from harness.local_map import character
 from training.config import ROOT, read_policy
 from training.interface import model_tools
@@ -79,132 +81,79 @@ def observation(cells, rng, origin=(0,0,0)):
 
 
 def make_case(rng, family, split, serial):
-    unseen = split != 'train'
-    cell = (rng.randrange(-4,5), rng.choice([-1,0,1]), rng.randrange(-4,5))
-    cells = grid(rng)
-    history = []
-    name, args, description = 'inspect_block', dict(position=position(cell)), ''
-    extra = dict(target_cell=position(cell))
-    if family in ('index', 'navigate'):
-        name = 'navigate' if family == 'navigate' else 'inspect_block'
-        if unseen:
-            description = f'Use {name} for the cell in dy={cell[1]}, at column {cell[0]+4} and row {cell[2]+4} (both zero-based). Return the local xyz arguments.'
-        else:
-            description = f'Call {name} at layer dy={cell[1]}, row j={cell[2]+4}, column i={cell[0]+4}. Grid indices start at zero.'
-    elif family in ('symbol', 'repeated'):
-        symbol = rng.choice('木石矿叶水熔火?')
-        cells = grid(rng, exclude=[symbol])
-        n = 1 if family == 'symbol' else rng.randrange(3,7)
-        selected = rng.sample([(x,cell[1],z) for x in range(-4,5) for z in range(-4,5)], n)
-        for c in selected: cells[c] = symbol
-        ordering = rng.choice(['north', 'east', 'near'])
-        key = {'north':lambda p:(p[2],p[0]), 'east':lambda p:(-p[0],p[2]),
-               'near':lambda p:(p[0]**2+p[2]**2,p[2],p[0])}[ordering]
-        cell = min(selected,key=key)
-        rules = {'north':'northernmost; break ties toward the west',
-                 'east':'easternmost; break ties toward the north',
-                 'near':'nearest horizontally to the origin; break ties north, then west'}
-        rule = 'only' if n == 1 else rules[ordering]
-        description = (f'Inspect the {rule} {symbol} cell in layer dy={cell[1]}.' if not unseen else
-                       f'In the slice at dy={cell[1]}, identify the {rule} occurrence of {symbol} and query its exact block name.')
-        args = dict(position=position(cell)); extra['target_cell']=position(cell)
-    elif family in ('support', 'unknown_support'):
-        # A solid stone below two air cells is a local standing candidate only.
-        # All other columns have deliberately distinguishable missing evidence.
-        cells = {(x,y,z):('.' if y>=0 else rng.choice(['.', '?','水','熔']))
-                 for x in range(-4,5) for z in range(-4,5) for y in [-1,0,1]}
-        candidates = rng.sample([(x,0,z) for x in range(-4,5) for z in range(-4,5) if (x,z)!=(0,0)], 7)
-        cell = candidates[0]
-        for n,c in enumerate(candidates):
-            x,_,z = c
-            if n==0: cells[x,-1,z] = '石' if family=='support' else '?'
-            elif n%3==0: cells[x,1,z]='石';cells[x,-1,z]='石'
-            elif n%3==1: cells[x,0,z]='叶';cells[x,-1,z]='石'
-        # Remove all other possible unknown supports when a unique query is wanted.
-        if family=='unknown_support':
-            for x in range(-4,5):
-                for z in range(-4,5):
-                    if (x,0,z)!=cell and cells[x,0,z]==cells[x,1,z]=='.': cells[x,-1,z]='.'
-            cell = (cell[0],-1,cell[2]); name='inspect_block'
-            description = ('The only column with two air cells and unknown support needs checking. Inspect the support block before considering a step.' if not unseen else
-                'Find the column whose feet and head cells are air but whose lower cell is ?. Query the lower cell; do not assume it is air or solid.')
-        else:
-            name='navigate'
-            description = ('Navigate toward the only dy=0 cell with air at feet and head and stone directly below. This establishes only a local standing candidate, not path reachability or safety.' if not unseen else
-                'Choose the sole local standing candidate: dy=0 and dy=1 must both be air, and dy=-1 must be stone. Issue one navigation action toward it; the route remains unverified.')
-        args=dict(position=position(cell)); extra['target_cell']=position(cell)
-    elif family=='refresh':
-        # Consistent overlapping observations of one fixed world target.
-        delta=(rng.choice([-2,-1,1,2]),0,rng.choice([-2,-1,1,2]))
-        target=(rng.randint(-2,2),rng.choice([-1,0,1]),rng.randint(-2,2))
-        origin=(rng.randrange(-900,900),rng.randrange(55,95),rng.randrange(-900,900))
-        world={}
-        for x in range(-7,8):
-            for z in range(-7,8):
-                for y in [-1,0,1]: world[x,y,z]=rng.choice('.土石叶?')
-        world[target]='木'
-        old={c:world[c] for c in cells}
-        current={c:world[c[0]+delta[0],c[1],c[2]+delta[2]] for c in cells}
-        old_obs=observation(old,rng,origin)
-        origin2=tuple(origin[i]+delta[i] for i in range(3))
-        current_obs=observation(current,rng,origin2)
-        # The actual harness reprojects retained structured positions into the new frame.
-        history=[dict(role='user',content=compact(dict(kind='observation',state=old_obs))),
-                 call('navigate',dict(position=position((delta[0]*2,0,delta[2]*2))), 'move'),
-                 dict(role='tool',tool_call_id='move',name='navigate',content=compact(dict(tool='navigate',status='succeeded',data=dict(result=dict(moved_distance=2.8,already_within_range=False)))))]
-        # Historical position arguments are canonical world positions until projected.
-        history[1]['tool_calls'][0]['function']['arguments']=compact(dict(position=position(tuple(origin[i]+(delta[0]*2,0,delta[2]*2)[i] for i in range(3)))))
-        cell=tuple(target[i]-delta[i] for i in range(3))
-        args=dict(position=position(cell));extra.update(target_cell=position(cell),previous_target=position(target),movement=position(delta))
-        description = ('After the movement, inspect the wood using the latest observation frame, not its previous map index.' if not unseen else
-                       'The map has refreshed after moving. Locate 木 in the CURRENT map and inspect that block using the current local coordinates.')
-        cells=current
-    elif family in ('registry','feedback'):
-        cell=(rng.choice([-3,-2,-1,1,2,3]),rng.choice([-1,0,1]),rng.randint(-3,3))
-        cells=grid(rng,exclude=['木']); cells[cell]='木'
-        block=rng.choice(['oak_log','spruce_log','dark_oak_log','birch_log','jungle_log','acacia_log','mangrove_log','cherry_log'])
-        inspected=block if family=='registry' else rng.choice(['air','dark_oak_leaves',block])
-        cells[cell]=character(inspected)
-        history=[call('inspect_block',dict(position=position(cell)),'inspect'),dict(role='tool',tool_call_id='inspect',name='inspect_block',content=compact(dict(tool='inspect_block',status='succeeded',data=dict(result=dict(name=inspected,position=position(cell),boundingBox='empty' if inspected=='air' else 'block')))))]
-        name='collect_blocks';args=dict(block=block,count=1,radius=4)
-        description = ('Obtain one log. The latest inspect_block result gives the exact registry name. Use that evidence for the next action.' if not unseen else
-            'The goal is one log in inventory. Given the precise inspection feedback, choose the next action without using a map category as a block name.')
-        if family=='feedback':
-            code=rng.choice(['no_candidates','path_not_found','unknown_block','nothing_to_dig'])
-            old_name='木' if code=='unknown_block' else inspected
-            failed='dig_block' if code=='nothing_to_dig' else 'collect_blocks'
-            fail_args=dict(position=position(cell)) if failed=='dig_block' else dict(block=old_name,count=1,radius=4)
-            history.extend([call(failed,fail_args,'failed'),dict(role='tool',tool_call_id='failed',name=failed,content=compact(dict(tool=failed,status='failed',error=dict(code=code,message='Action failed with no gains'),data=dict(result=dict(gained={},blocks_dug=0)))))])
-            if code=='unknown_block' and inspected==block:
-                pass # Correct the category to the observed exact name.
-            else:
-                name='switch_mode';args=handoff('blocked',dict(last_error=code,inspected_block=inspected), 'No supported recovery remains in this bounded task.')
-            description += ' There is one decision left, no other site has been observed, and no digging or exploration is authorized. Correct an invalid category name only if inspection proved a log name; otherwise return to Thinking with the failure evidence.'
-        extra.update(inspected_name=inspected)
+    """Copy API world locations; character map indices never supply action targets.
+
+    Family names are retained for the experiment/report CLI, including old
+    index/symbol labels. Their new world-v5 examples are separately versioned.
+    """
+    origin=(rng.randrange(-900,900),rng.randrange(55,95),rng.randrange(-900,900))
+    offset=(rng.choice([-20,-7,-2,2,7,20]),rng.choice([-8,-1,0,1,8]),rng.randrange(-24,25))
+    target=position(tuple(origin[i]+offset[i] for i in range(3)))
+    block=rng.choice(['oak_log','spruce_log','dark_oak_log','birch_log'])
+    state=observation(grid(rng),rng,origin)
+    state['nearby_blocks']=dict(radius=8,scope='client_loaded',exposed_only=True,names=[block])
+    history=[]
+    name='navigate' if family in ('navigate','support') else 'inspect_block'
+    args=dict(position=target)
+    description='Inspect the world position returned by find_blocks. Copy its xyz unchanged.'
+    if family=='refresh':
+        old=observation(grid(rng),rng,tuple(origin[i]-v for i,v in enumerate((2,0,-2))))
+        history += [dict(role='user',content=compact(dict(kind='observation',state=old))),
+            call('navigate',dict(position=position(origin)),'move'),
+            dict(role='tool',tool_call_id='move',content=compact(dict(tool='navigate',status='succeeded',
+                dimension='overworld',data=dict(result=dict(position=state['position'],moved_distance=2.8,already_within_range=False)))))]
+        description='After moving, inspect the same world block returned by find_blocks. Movement does not change its xyz.'
+    if family in ('index','symbol','repeated','navigate','support','unknown_support','refresh'):
+        candidates=[dict(name=block,position=target)]
+        if family=='repeated':
+            candidates.append(dict(name=block,position=dict(target,x=target['x']+2)))
+        history += [call('find_blocks',dict(block=block,radius=64,limit=4),'find'),
+            dict(role='tool',tool_call_id='find',content=compact(dict(tool='find_blocks',status='succeeded',
+                dimension='overworld',data=dict(result=candidates))))]
+        if name=='navigate':
+            description='Navigate directly toward the first world position returned by find_blocks. Arrival does not establish digging reach, interaction reach or pickup.'
+        elif family=='unknown_support':
+            description='Inspect the first returned world block. The character map cannot prove support or a safe route.'
+        elif family=='repeated':
+            description='Inspect the first returned world block; use its exact xyz even though several candidates share the registry name.'
+    elif family=='registry':
+        name='find_blocks';args=dict(block=block,radius=64,limit=4)
+        description='Find actual world positions for the log registry name listed in nearby_blocks.names.'
+    elif family=='feedback':
+        code=rng.choice(['no_candidates','timeout','path_not_found','nothing_to_dig'])
+        partial=dict(gained={'oak_log':1},blocks_dug=1) if code=='timeout' else dict(gained={},blocks_dug=0)
+        history += [call('collect_blocks',dict(block=block,count=2,radius=64),'failed'),
+            dict(role='tool',tool_call_id='failed',content=compact(dict(tool='collect_blocks',status='failed',
+                dimension='overworld',error=dict(code=code,details=partial))))]
+        name='switch_mode';args=handoff('blocked',dict(last_error=code,**partial),
+            'No supported recovery remains in this bounded diagnostic. Timeout does not prove no route exists.')
+        description='No actions remain authorized. Return the exact failure and confirmed partial gains to Thinking.'
     elif family=='uncertainty':
-        name='switch_mode'; args=handoff('blocked',dict(open_sky='unknown',underground='unknown',path_reachable='unknown'),
-            'Three local layers alone cannot establish open sky, underground location or a complete safe route.')
-        description = ('This three-layer map is all the terrain evidence. Can it prove an open sky, an underground setting, or a safe route beyond the map? Return to Thinking with the evidence limits; no action is authorized.' if not unseen else
-            'Assess only what is observed: does this 9×9×3 view establish that we are in a cave, outdoors, or that an entire route is safe? Hand the uncertainty back to the planner.')
-    state=observation(cells,rng)
-    if family=='refresh': state=current_obs
-    entry=dict(kind='mode_entry',**{'from':'thinking'},to='task',payload=compact(dict(overall_goal='Obtain wood using observed evidence',subgoal=description,success_condition='One evidence-grounded decision',failure_condition='Insufficient evidence or failed action',budget=dict(max_decisions=1,max_seconds=60))))
+        name='switch_mode';args=handoff('blocked',dict(open_sky='unknown',underground='unknown',path_reachable='unknown'),
+            'The character map cannot establish open sky, an underground setting or a complete safe route.')
+        description='Return the evidence limits to Thinking; this character map does not establish a complete safe route.'
+    else:
+        raise ValueError('Unknown diagnostic family')
+    entry=dict(kind='mode_entry',**{'from':'thinking'},to='task',payload=compact(dict(
+        overall_goal='Obtain wood using observed evidence',subgoal=description,target_position=None,
+        dimension='overworld',success_conditions=None,return_conditions=None,confirmed_facts=[],
+        next_action=None,fallback=None,budget=dict(max_decisions=1,max_seconds=60))))
     messages=[dict(role='system',content=PROMPT),dict(role='user',content=compact(entry)),*history,
               dict(role='user',content=compact(dict(kind='observation',state=state)))]
-    if family=='refresh': messages=DecisionCoordinates(messages).messages()
-    # Native history arguments must be objects before applying the Qwen template.
-    for message in messages:
-        for c in message.get('tool_calls',[]):
-            if isinstance(c['function']['arguments'],str): c['function']['arguments']=json.loads(c['function']['arguments'])
-    answer=call(name,args)
     return dict(id=f'{split}-{family}-{serial:05d}',family=family,synthetic=True,split=split,
-        messages=messages,answer=answer,expected=dict(name=name,arguments=args),metadata=extra)
+        coordinate_version=COORDINATE_VERSION,messages=messages,answer=call(name,args),
+        expected=dict(name=name,arguments=args),metadata=dict(target_position=target,offset=position(offset)))
+
+
+def sft_interface():
+    return dict(prompt=PROMPT,tools=NATIVE_TOOLS,enable_thinking=False,
+        representation='world-xyz-with-reference-map-v5',coordinates=coordinate_contract(),supervision=SUPERVISION)
 
 
 def generate(out):
     out.mkdir(parents=True,exist_ok=False)
-    manifest=dict(synthetic=True,game_connected=False,seed=SEED,representation='existing radius4 9x9x3 local-map-chars-v1',
-        target_holdout='For index/symbol/repeated/navigate/support/unknown_support/refresh: train excludes (x+2*z+y)%5==0; dev/eval use only those positions.',splits={})
+    manifest=dict(synthetic=True,game_connected=False,seed=SEED,coordinates=coordinate_contract(),representation='world-xyz-with-reference-map-v5',
+        target_holdout='For coordinate-answer families: train excludes offsets with (dx+2*dz+dy)%5==0; dev/eval use only those offsets.',splits={})
     fingerprints=set()
     for split,count,seed in [('train',160,SEED),('dev',8,SEED+1),('eval',20,SEED+2)]:
         rng=random.Random(seed); cases=[]
@@ -213,7 +162,7 @@ def generate(out):
                 case=make_case(rng,family,split,i)
                 if family in FAMILIES[:7]:
                     while True:
-                        p=case['expected']['arguments']['position']
+                        p=case['metadata']['offset']
                         heldout=(p['x']+2*p['z']+p['y'])%5==0
                         if heldout==(split!='train'):break
                         case=make_case(rng,family,split,i)
@@ -222,8 +171,6 @@ def generate(out):
                 fingerprints.add(signature)
                 expected=case['expected'];args=expected['arguments']
                 if expected['name'] in BY_NAME: validate(BY_NAME[expected['name']]['parameters'],args)
-                if 'position' in args:
-                    p=args['position'];assert -4<=p['x']<=4 and -4<=p['z']<=4 and p['y'] in [-1,0,1]
                 if expected['name']=='navigate': assert 'range' not in args
                 cases.append(case)
         rng.shuffle(cases)
@@ -235,7 +182,10 @@ def generate(out):
 
 
 def load_cases(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines()]
+    cases = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    if any(case.get('coordinate_version') != COORDINATE_VERSION for case in cases):
+        raise ValueError('SFT dataset coordinate contract differs; regenerate world-coordinate examples')
+    return cases
 
 
 def policy_config(max_new_tokens=MAX_NEW_TOKENS):
@@ -467,10 +417,10 @@ def save_sft_checkpoint(output, policy, optimizer, config, train_sha256, eval_sh
         policy.save(temporary/'adapter')
         torch.save(optimizer.state_dict(),temporary/'optimizer.pt')
         torch.save(rng_state(),temporary/'rng.pt')
-        interface=dict(prompt=PROMPT,tools=NATIVE_TOOLS,enable_thinking=False,
-            representation='local-map-chars-v1',supervision=SUPERVISION)
+        interface=sft_interface()
         files=[p for p in temporary.rglob('*') if p.is_file()]
-        manifest=dict(schema_version=2,experiment='local-map-sft',credit_assignment=COORDINATE_SFT_CREDIT_VERSION,supervision=SUPERVISION,
+        manifest=dict(coordinates=coordinate_contract(),model_interface_sha256=world_model_interface_sha256(),
+            schema_version=2,experiment='local-map-sft',credit_assignment=COORDINATE_SFT_CREDIT_VERSION,supervision=SUPERVISION,
             base=policy.metadata,policy_version=policy.version,
             config=dict(role='survival-task',policy=config,algorithm=dict(name='sft')),
             training_data_sha256=train_sha256,eval_data_sha256=eval_sha256,
@@ -490,8 +440,8 @@ def sft_checkpoint_record(directory, config, train_sha256, eval_sha256):
     from training.checkpoint import digest
     directory=Path(directory).resolve()
     record=json.loads((directory/'checkpoint.json').read_text())
-    interface=dict(prompt=PROMPT,tools=NATIVE_TOOLS,enable_thinking=False,
-        representation='local-map-chars-v1',supervision=SUPERVISION)
+    require_world_checkpoint(record)
+    interface=sft_interface()
     if (record.get('schema_version')!=2 or record.get('experiment')!='local-map-sft' or
             record.get('credit_assignment')!=COORDINATE_SFT_CREDIT_VERSION or
             record.get('config')!=dict(role='survival-task',policy=config,algorithm=dict(name='sft')) or

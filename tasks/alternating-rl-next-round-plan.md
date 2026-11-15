@@ -11,12 +11,12 @@
 状态：已实现；自动判定接在训练与冻结评估的 TaskLifecycle。普通 CLI 只支持创建条件校验及角色坐标转换。
 
 - 创建 Task 时可附加 `success_conditions`：位置条件，或物品 ID、数量及可选附魔/耐久谓词；全部条件同时满足。
-- Thinking 使用世界坐标，目标创建时固定；Task 使用当前观察的局部坐标。Interrupt 坐标语义、导航地图边界和 `range=1` 保持现状。
+- Thinking、Task、Interrupt 统一使用世界坐标，目标创建时固定；导航不受字符地图半径和高度层限制，保留 range=1 及实际交互/拾取证据边界。
 - 同一物品上的谓词需联合成立，物理槽位去重。已有物品也可以满足状态条件；是否创造新价值由评审决定。
 - 判定为 `satisfied`、`unsatisfied`、`unknown`。未满足不等于任务失败。开放探索可省略条件或设为 null，不假设 API 提供结构/群系的实际位置。
 - 任务结束原因与条件判定分开记录，结束记录冻结，后续观察不能改写归因。
 
-实现入口：`harness/task_conditions.py`、`training/fragments.py`、`harness/local_coordinates.py`。
+实现入口：`harness/task_conditions.py`、`training/fragments.py`、`harness/model_coordinates.py`。
 
 ## Step 2：角色奖励定义及核算接口
 

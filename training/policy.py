@@ -8,7 +8,7 @@ from pathlib import Path
 from scripts.local_model_server import eos_ids, parse_tools
 from .config import ROOT, local_path, read_policy
 from .objective import completion_logprobs, completion_statistics, PPO_CREDIT_VERSION
-from .checkpoint import sft_actor_checkpoint, sft_actor_provenance
+from .checkpoint import sft_actor_checkpoint, sft_actor_provenance, require_world_checkpoint
 
 
 class ContextBudgetError(RuntimeError):
@@ -126,6 +126,8 @@ class HFPolicy:
         from safetensors.torch import load_file
         directory = local_path(str(directory))
         checkpoint = json.loads((directory.parent / 'checkpoint.json').read_text())
+        if checkpoint.get('config', {}).get('role', '').startswith('survival-'):
+            require_world_checkpoint(checkpoint)
         if not actor_only and self.value_head is not None and checkpoint.get('credit_assignment') != PPO_CREDIT_VERSION:
             raise ValueError('PPO checkpoint uses incompatible token-level credit assignment')
         if not actor_only and checkpoint['config']['policy'] != self.config:

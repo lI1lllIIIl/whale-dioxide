@@ -17,7 +17,7 @@ class FlowTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)
-        self.case=dict(id='dev',split='dev',family='index',messages=[dict(role='user',content='dev')],
+        self.case=dict(coordinate_version=sft.COORDINATE_VERSION,id='dev',split='dev',family='index',messages=[dict(role='user',content='dev')],
             expected=dict(name='inspect_block',arguments=dict(position=dict(x=-2,y=0,z=3))))
         for split in ('train','dev','eval'):
             case=dict(self.case,id=split,split=split,messages=[dict(role='user',content=split)])
@@ -33,12 +33,12 @@ class FlowTests(unittest.TestCase):
         path.mkdir(parents=True);(path/'adapter').mkdir()
         for name in ('optimizer.pt','rng.pt','adapter/adapter_model.safetensors'):
             (path/name).write_bytes(f'cpu-contract-fixture-{step}-{name}'.encode())
-        interface=dict(prompt=sft.PROMPT,tools=sft.NATIVE_TOOLS,enable_thinking=False,
-            representation='local-map-chars-v1',supervision=sft.SUPERVISION)
-        record=dict(schema_version=2,experiment='local-map-sft',credit_assignment=sft.COORDINATE_SFT_CREDIT_VERSION,
+        interface=sft.sft_interface()
+        record=dict(coordinates=sft.coordinate_contract(),model_interface_sha256=sft.world_model_interface_sha256(),
+            schema_version=2,experiment='local-map-sft',credit_assignment=sft.COORDINATE_SFT_CREDIT_VERSION,
             config=dict(role='survival-task',policy=self.config,algorithm=dict(name='sft')),
             training_data_sha256=digest(self.root/'train.jsonl'),eval_data_sha256=digest(self.root/'dev.jsonl'),
-            interface_sha256=hashlib.sha256(sft.compact(interface).encode()).hexdigest(),policy_version=step,
+            interface=interface,interface_sha256=hashlib.sha256(sft.compact(interface).encode()).hexdigest(),policy_version=step,
             artifacts_sha256={str(p.relative_to(path)):digest(p) for p in path.rglob('*') if p.is_file()})
         if loss:
             metric=dict(step=step,eval_loss=1/(step+1),total=1,coordinate_tokens=3,

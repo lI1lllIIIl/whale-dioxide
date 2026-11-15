@@ -8,7 +8,8 @@ import re
 import time
 from urllib.parse import urlsplit
 from .game_progress import GameProgress
-from .game_tools import TOOLS, BY_NAME, execute, inventory_counts, point, stamped, validate
+from .game_tools import TOOLS, execute, inventory_counts, point, stamped
+from .coordinates import COORDINATE_VERSION
 from .local_map import character, settings as map_settings
 from .runner import HarnessError, TransportError
 from .navigation_feedback import is_path_failure, navigation_feedback
@@ -202,14 +203,8 @@ class GameClient:
         try:
             try:
                 if frame is not None:
-                    if tool == 'navigate':
-                        validate(BY_NAME[tool]['parameters'], args)
-                        bounds = frame['navigation_map']
-                        if bounds is None:
-                            raise HarnessError('navigation_map_unavailable', 'Navigation requires a map in the decision observation')
-                        x, y, z = (args['position'][axis] - origin for axis, origin in zip(('x', 'y', 'z'), frame['origin']))
-                        if abs(x) > bounds['radius'] or abs(z) > bounds['radius'] or y not in bounds['y_offsets']:
-                            raise HarnessError('target_outside_map', 'Navigation target must be a cell in the decision observation map, including its height layers')
+                    if frame.get('version') != COORDINATE_VERSION:
+                        raise HarnessError('stale_coordinate_frame', 'Decision coordinate contract differs; observe again')
                     status = await self._request('GET', '/status')
                     if (status.get('dimension') != frame['dimension']
                             or status.get('last_death') != frame['last_death']

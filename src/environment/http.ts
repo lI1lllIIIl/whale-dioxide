@@ -264,7 +264,7 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
       if (path === '/craft' && code === 'missing_requirements') Object.assign(details, {
         inventory: session.inventory(), example_recipe_needs: (details.alternatives as Body[] | undefined)?.[0]?.ingredients,
       })
-      if (code === 'timeout' && path === '/move_to' && vehicle(session.bot)) throw new ActionError('drive_timeout', 'Vehicle did not reach its target')
+      if (code === 'timeout' && path === '/move_to' && vehicle(session.bot)) throw new ActionError('drive_timeout', 'Vehicle did not reach its target', details)
       throw new ActionError(mapped[code] ?? code, error?.message ?? 'Action failed', details)
     } finally {
       scheduler.seen.delete(id)

@@ -1,4 +1,4 @@
-"""Coordinate arithmetic and observation binding only; no game or model calls."""
+"""Historical local-frame arithmetic only; current models use world xyz without it."""
 from dataclasses import FrozenInstanceError
 import unittest
 

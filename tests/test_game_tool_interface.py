@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from harness.game_tools import TOOLS, execute
+from harness.game_tools import TOOLS, execute, validate
 from harness.game import GameClient
 from harness.context import compact_turn
 from harness.model import ChatModel
@@ -31,10 +31,22 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(game.requests,[('/move_to',dict(x=2,y=100,z=-3,range=1))])
         self.assertEqual(result['position'],position)
         for args in (dict(position=position,range=10),dict(position=position,range=1),
-                     dict(position=dict(x=2,z=-3)),dict(position=dict(x=2.5,y=100,z=-3))):
+                     dict(position=dict(x=2,y=None,z=-3)),dict(position=dict(x=2.5,y=100,z=-3))):
             with self.assertRaises(HarnessError):
                 await execute(game,'navigate',args)
         self.assertEqual(len(game.requests),1)
+
+    async def test_native_horizontal_navigation_omits_y_and_preserves_action_controls(self):
+        game=RecordingAPI();native=[dict(type='function',function=tool) for tool in TOOLS]
+        message=parse_tools('<tool_call><function=navigate><parameter=position>{"x":50,"z":-2}</parameter><parameter=timeout>5000</parameter><parameter=stop_on>["death"]</parameter></function></tool_call>','qwen35',native)
+        function=message['tool_calls'][0]['function']
+        result=await execute(game,function['name'],json.loads(function['arguments']))
+        self.assertEqual(game.requests,[('/move_to',dict(x=50,z=-2,range=1,timeout=5000,stop_on=['death']))])
+        self.assertEqual(result['position'],dict(x=50,y=100,z=-2))
+        for name,field in [('dig_block','position'),('inspect_block','position'),('interact','position'),
+                           ('place_block','reference_position'),('smelt','furnace_position')]:
+            spec=next(t for t in TOOLS if t['name']==name)
+            self.assertEqual(spec['parameters']['properties'][field]['required'],['x','y','z'])
 
     async def test_combat_api_defaults_are_not_filled(self):
         game=RecordingAPI()
@@ -161,7 +173,7 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         # coordinates, IDs and item names outside the original API bounds.
         self.assertEqual(tools['use_item']['parameters']['properties']['item'],dict(type='string'))
         position=tools['navigate']['parameters']['properties']['position']
-        self.assertEqual(position['required'],['x','y','z'])
+        self.assertEqual(position['required'],['x','z'])
         self.assertEqual(position['properties']['x'],dict(type='integer'))
         self.assertEqual(tools['dig_block']['parameters']['properties']['position']['properties']['x'],dict(type='integer'))
         self.assertNotIn('range',tools['navigate']['parameters']['properties'])
@@ -214,6 +226,25 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         result=await execute(game,'collect_blocks',dict(block='oak_log',count=2,radius=4))
         self.assertEqual(result,dict(block='oak_log',gained=dict(oak_log=2),blocks_dug=1))
         self.assertEqual(game._post.await_count,2)
+
+
+class NumericSchemaValidation(unittest.TestCase):
+    def test_optional_numeric_bounds_are_independent(self):
+        for kind in ('integer','number'):
+            for bounds,accepted,rejected in [({},[-100,0,100],[]),
+                    (dict(minimum=0),[0,100],[-1]),
+                    (dict(maximum=0),[-100,0],[1]),
+                    (dict(minimum=0,maximum=1),[0,1],[-1,2])]:
+                schema=dict(type=kind,**bounds)
+                with self.subTest(schema=schema):
+                    for value in accepted:
+                        validate(schema,value)
+                    for value in rejected+[True,'0',None,float('nan'),float('inf'),-float('inf')]:
+                        with self.subTest(value=value),self.assertRaises(HarnessError):
+                            validate(schema,value)
+        validate(dict(type='number'),.5)
+        with self.assertRaises(HarnessError):
+            validate(dict(type='integer'),.5)
 
 
 if __name__=='__main__':unittest.main()

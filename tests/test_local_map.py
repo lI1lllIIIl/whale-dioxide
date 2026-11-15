@@ -10,7 +10,8 @@ from harness.game import GameClient
 from harness.local_map import LOCAL_MAP_VERSION
 from harness.model import ChatModel
 from harness.runner import HarnessOptions, Mode, ModeOptions, run_harness
-from training.alternating import load_config, stage_config
+from training.alternating import stage_config
+from tests.world_contract_fixtures import load_fresh_alternating as load_config
 from training.survival import interface, validate_config
 from training.survival_eval import evaluation_config
 

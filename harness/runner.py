@@ -4,6 +4,7 @@ import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import json
+from .coordinates import COORDINATE_VERSION
 from .context import ContextMemory, clean, compact_turn
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -71,7 +72,7 @@ class HarnessOptions:
     log: Callable[[str, dict], None] = lambda *_: None
     progress: Callable[[], Awaitable[Any]] | None = None
     interrupts: Any = None
-    local_coordinates: bool = False
+    coordinate_binding: bool = False
 
 
 SWITCH_TOOL = {
@@ -350,7 +351,7 @@ async def _run(options, payload, runtime):
         runtime.global_progress = copy.deepcopy(global_progress)
         runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools, observation=state))
         options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools),
-                    **({'coordinate_space': 'world'} if options.local_coordinates else {})})
+                    **({'coordinate_space': 'world', 'coordinate_version': COORDINATE_VERSION} if options.coordinate_binding else {})})
         try:
             generate = lambda: config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
             reply = await manager.guard(generate, mode=mode, phase='generation') if manager else await generate()
@@ -411,7 +412,7 @@ async def _run(options, payload, runtime):
             continue
         runtime.turns, runtime.pending_request = turn + 1, None
         options.log('harness_model_response', {'mode': mode.value, 'turn': turn, 'reply': copy.deepcopy(reply),
-                    **({'coordinate_space': 'world'} if options.local_coordinates else {})})
+                    **({'coordinate_space': 'world', 'coordinate_version': COORDINATE_VERSION} if options.coordinate_binding else {})})
         calls = validate_message(reply.get('message'))
         if not calls:
             if mode != Mode.TASK:

@@ -13,7 +13,7 @@ from .runner import HarnessOptions, Mode, ModeOptions, run_harness
 from .interrupts import configured_manager
 from .local_map import LOCAL_MAP_VERSION
 from .coordinates import coordinate_contract
-from .local_coordinates import LocalCoordinateModel
+from .model_coordinates import WorldCoordinateModel, world_model_interface_sha256
 
 
 def feedback(result, automatic_observation):
@@ -47,6 +47,7 @@ async def run(config_path, payload, output):
                 events.flush()
             snapshot = {'config': config, 'environment': environment, 'prompts': {m.value: p for m, p in prompts.items()},
                         'local_map_format': LOCAL_MAP_VERSION, 'coordinates': coordinate_contract(),
+                        'model_interface_sha256': world_model_interface_sha256(),
                         'model_cancellation': {m.value: model.cancellation_metadata() for m, model in models.items()}}
             (directory/'config.json').write_text(json.dumps(snapshot, indent=2, ensure_ascii=False)+'\n')
             if config.get('interrupts', {}).get('enabled'):
@@ -66,14 +67,14 @@ async def run(config_path, payload, output):
                         log('game_tool_result', raw)
                         return feedback(raw, automatic)
 
-                    modes[mode] = ModeOptions(model=LocalCoordinateModel(models[mode], mode=mode.value, log=log), prompt=prompts[mode],
+                    modes[mode] = ModeOptions(model=WorldCoordinateModel(models[mode], mode=mode.value, log=log), prompt=prompts[mode],
                         tools=[spec for spec in specs if spec['name'] in profile['tools']], execute=execute,
                         observe=game.observe if profile['observe'] else None)
                 options = HarnessOptions(modes=modes, initial_mode=Mode(config['initial_mode']),
                     max_turns=config['max_turns'], history_turns=config['history_turns'],
                     max_context_chars=config['max_context_chars'],
                     run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress,
-                    local_coordinates=True)
+                    coordinate_binding=True)
                 options.interrupts = configured_manager(game, config.get('interrupts'), log=log)
                 ending = await run_harness(options, payload)
                 final_progress = await game.progress(finalize=True)

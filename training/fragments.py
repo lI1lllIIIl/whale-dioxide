@@ -10,7 +10,8 @@ import time
 import uuid
 
 from harness.runner import ControllerTransition, HarnessError, HarnessState, Mode, TransportError, run_harness, validate_message
-from harness.local_coordinates import model_request, resolve_model_message
+from harness.coordinates import COORDINATE_VERSION, coordinate_contract
+from harness.model_coordinates import model_request, resolve_model_message
 from harness.task_conditions import evaluate_conditions, payload_conditions
 from .interface import model_tools
 
@@ -369,7 +370,7 @@ class FragmentCollector:
         if not terminal:
             policy = self.policies[self.mode]
             model_messages = messages
-            if self.options.local_coordinates:
+            if self.options.coordinate_binding:
                 _, model_messages = model_request(messages, log=self.base_log,
                     mode=self.runtime.mode.value, turn=self.runtime.turns)
             ids = policy.encode(model_messages, model_tools(tools))
@@ -431,7 +432,7 @@ class FragmentCollector:
             messages = self._task_context(messages)
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
         decision, model_messages = None, messages
-        if self.options.local_coordinates:
+        if self.options.coordinate_binding:
             decision, model_messages = model_request(messages, log=self.base_log,
                 mode=mode.value, turn=self.runtime.turns)
         ids = policy.encode(model_messages, model_tools(tools))
@@ -446,7 +447,7 @@ class FragmentCollector:
                 reference=False, max_time=self.generation_budget())
         # Preserve the provider output even when the collection deadline won
         # the race with generation. Such a reply was never a model decision.
-        self.base_log('generation', dict(mode=mode.value, sample=sample, task_id=task['task_id'] if task else None))
+        self.base_log('generation', dict(coordinate_version=COORDINATE_VERSION, coordinate_space='world', mode=mode.value, sample=sample, task_id=task['task_id'] if task else None))
         stop = self.stop()
         if stop:
             self.base_log('generation_discarded', dict(policy_version=sample['policy_version'],
@@ -493,7 +494,7 @@ class FragmentCollector:
         if self.world_done: raise WorldBoundary(self.stop_reason)
         policy = self.policies[self.mode]
         self.fragment = dict(role='survival-'+self.mode.value, episode_id=uuid.uuid4().hex,
-            world_episode_id=self.world_episode_id,
+            world_episode_id=self.world_episode_id, coordinates=coordinate_contract(),
             task_id=self.goal, fixture_id=self.world_id, fixture_sha256=self.world_id,
             split='train', policy_version=policy.version, interface_sha256=self.interface_sha256,
             fragment_index=self.index, steps=[], reward=0.,

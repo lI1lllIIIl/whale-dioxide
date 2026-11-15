@@ -92,11 +92,12 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   const chats: string[] = []
   let navigations = 0
   let nextPosition: Vec3 | undefined
+  let navigationFailure: Error | undefined
   const bot = Object.assign(new EventEmitter(), {
     entity: { position: new Vec3(0, 64, 0), onGround: true },
     inventory: { slots: Array(46).fill(null) },
     health: 20, game: {}, time: {}, experience: {}, entities: {}, currentWindow: null as Window | null,
-    pathfinder: { goto: async () => { navigations++; if (nextPosition) bot.entity.position = nextPosition } },
+    pathfinder: { goto: async () => { navigations++; if (nextPosition) bot.entity.position = nextPosition; if (navigationFailure) throw navigationFailure } },
     world: { raycast: () => ({ position: anvil }) },
     _client: Object.assign(new EventEmitter(), { write: (_packet: string, value: { name: string }) => { names.push(value.name) } }),
     supportFeature: () => false,
@@ -167,6 +168,27 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   nextPosition = new Vec3(2, 64, 0)
   const moved = (await request('POST', 'move_to', { x: 3, y: 64, z: 0, range: 1 })).payload.result
   assert.deepEqual(moved, { pos: [2, 64, 0], already_within_range: false, moved_distance: 2, distance_to_target: 1 })
+  // A path search timeout retains the true cause and measured partial movement.
+  navigationFailure = Object.assign(new Error('Took too long to decide path to goal'), { name: 'Timeout' })
+  nextPosition = new Vec3(4, 64, 0)
+  const failed = (await request('POST', 'move_to', { x: 20, y: 64, z: 0, range: 1 })).payload
+  assert.equal(failed.error.code, 'timeout')
+  assert.equal(failed.error.message, 'Took too long to decide path to goal')
+  assert.deepEqual(failed.error.start_position, [2, 64, 0])
+  assert.deepEqual(failed.error.pos, [4, 64, 0])
+  assert.equal(failed.error.moved_distance, 2)
+  assert.equal(failed.error.distance_to_target, 16)
+  navigationFailure = undefined
+  // Omitting y accepts a path endpoint at another height; supplying y still constrains it.
+  bot.entity.position = new Vec3(0, 64, 0)
+  nextPosition = new Vec3(2, 80, 0)
+  const horizontal = (await request('POST', 'move_to', { x: 3, z: 0, range: 1 })).payload
+  assert.equal(horizontal.ok, true)
+  assert.deepEqual(horizontal.result, { pos: [2, 80, 0], already_within_range: false,
+    moved_distance: Math.hypot(2, 16), distance_to_target: 1 })
+  const wrongHeight = (await request('POST', 'move_to', { x: 3, y: 64, z: 0, range: 1 })).payload
+  assert.equal(wrongHeight.error.code, 'path_not_found')
+  assert.equal(wrongHeight.error.distance_to_target, Math.hypot(1, 16))
   nextPosition = undefined
   bot.entity.position = new Vec3(0, 64, 0)
   assert.equal((await request('GET', 'status')).payload.result.ready, true)

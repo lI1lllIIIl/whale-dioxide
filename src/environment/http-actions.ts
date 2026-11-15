@@ -126,30 +126,39 @@ export class AgentActions {
     const feedback = () => ({ already_within_range: alreadyWithinRange,
       moved_distance: from === bot.game.dimension ? start.distanceTo(vector(bot.entity.position)) : null,
       distance_to_target: from === bot.game.dimension ? distance() : null })
-    if (mount) {
-      const started = Date.now()
-      const speed = /boat/.test(mount.name ?? '') ? 8 : mount.name === 'strider' ? 4 : mount.name === 'pig' ? 5 : 9
-      try {
-        while (true) {
-          this.check(signal)
-          if (vehicle(bot) !== mount) throw new ActionError('dismounted', 'Bot lost its vehicle')
-          const current = target ? this.entity(target.id).position : point
-          const delta = vector(current).minus(vector(bot.entity.position))
-          const dist = Math.hypot(delta.x, delta.z)
-          if (dist <= Math.max(range, 0.15)) {
-            return { drove: true, vehicle: entityRef(mount), pos: pos(bot.entity.position), dist: round(dist), ms: Date.now() - started, ...feedback() }
+    try {
+      if (mount) {
+        const started = Date.now()
+        const speed = /boat/.test(mount.name ?? '') ? 8 : mount.name === 'strider' ? 4 : mount.name === 'pig' ? 5 : 9
+        try {
+          while (true) {
+            this.check(signal)
+            if (vehicle(bot) !== mount) throw new ActionError('dismounted', 'Bot lost its vehicle')
+            const current = target ? this.entity(target.id).position : point
+            const delta = vector(current).minus(vector(bot.entity.position))
+            const dist = Math.hypot(delta.x, delta.z)
+            if (dist <= Math.max(range, 0.15)) {
+              return { drove: true, vehicle: entityRef(mount), pos: pos(bot.entity.position), dist: round(dist), ms: Date.now() - started, ...feedback() }
+            }
+            await bot.lookAt(new Vec3(current.x, bot.entity.position.y + 1.62, current.z), true)
+            this.check(signal)
+            bot.moveVehicle(0, Math.min(1, Math.max(0.2, dist / speed)))
+            await delay(50, undefined, { signal })
           }
-          await bot.lookAt(new Vec3(current.x, bot.entity.position.y + 1.62, current.z), true)
-          this.check(signal)
-          bot.moveVehicle(0, Math.min(1, Math.max(0.2, dist / speed)))
-          await delay(50, undefined, { signal })
-        }
-      } finally { if (vehicle(bot) === mount) bot.moveVehicle(0, 0) }
+        } finally { if (vehicle(bot) === mount) bot.moveVehicle(0, 0) }
+      }
+      await this.go(goal, signal)
+      if (target) this.entity(target.id)
+      const to = bot.game.dimension
+      return { pos: pos(bot.entity.position), ...feedback(), ...(from === to ? {} : { dimension_changed: { from, to } }) }
+    } catch (error) {
+      if (error instanceof ActionError) {
+        error.details = { ...(typeof error.details === 'object' && error.details ? error.details : {}),
+          start_position: pos(start), pos: pos(bot.entity.position), dimension: bot.game.dimension,
+          ...feedback(), ...(from === bot.game.dimension ? {} : { dimension_changed: { from, to: bot.game.dimension } }) }
+      }
+      throw error
     }
-    await this.go(goal, signal)
-    if (target) this.entity(target.id)
-    const to = bot.game.dimension
-    return { pos: pos(bot.entity.position), ...feedback(), ...(from === to ? {} : { dimension_changed: { from, to } }) }
   }
 
   async dismount(signal: AbortSignal) {

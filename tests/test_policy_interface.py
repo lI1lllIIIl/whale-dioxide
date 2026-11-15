@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
@@ -15,6 +16,7 @@ from training.interface import INSTRUCTIONS, interface_manifest, model_tools, sa
 from training.policy import ContextBudgetError
 from training.rollout import collect_episode
 from scripts.evaluate_function_calls import generate
+from tests.world_contract_fixtures import load_fresh_survival
 
 
 class RecordingPolicy:
@@ -52,13 +54,50 @@ class PolicyInterfaceTests(unittest.TestCase):
         self.assertEqual(evaluation.sample_options,training.sample_options)
         self.assertEqual(episode['interface_sha256'],interface_manifest(evaluation.config,self.tools)['sha256'])
 
-    def test_current_configs_share_a_policy_profile(self):
-        expected=read_policy('configs/policy/qwen35.json')
-        for path in (ROOT/'configs/rl').glob('*.json'):
-            if path.name.startswith(('train-','eval-')):
-                with self.subTest(config=path.name): self.assertEqual(read_config(path)['policy'],expected)
-        self.assertEqual((expected['quantization'],expected['temperature'],expected['top_p'],expected['top_k']),('nf4',1.,1.,0))
-        self.assertEqual((expected['max_context_tokens'],expected['max_new_tokens']),(8192,512))
+    def test_legacy_configs_use_their_role_and_precision_profiles(self):
+        profiles={name:read_policy(f'configs/policy/{name}.json')
+                  for name in ('qwen35','qwen35-bf16','qwen35-thinking')}
+        # read_config checks adapter file existence. Supply an isolated fixture;
+        # profile validation must not depend on a historical training run.
+        with tempfile.TemporaryDirectory(prefix='.test-policy-profile-',dir=ROOT) as temporary:
+            fixture=Path(temporary); adapter=fixture/'adapter'; adapter.mkdir()
+            (adapter/'adapter_model.safetensors').write_bytes(b'offline existence fixture')
+            (fixture/'checkpoint.json').write_text('{}')
+            for path in sorted((ROOT/'configs/rl').glob('*.json')):
+                if not path.name.startswith(('train-','eval-')):
+                    continue
+                source=json.loads(path.read_text())
+                if source.get('role') == 'survival-thinking':
+                    continue  # Validated by the survival entrypoint below.
+                with self.subTest(config=path.name):
+                    self.assertIn(source.get('role'),(None,'thinking'))
+                    profile='qwen35'
+                    if source.get('role') == 'thinking':
+                        profile='qwen35-thinking'
+                        source['task_adapter']=str(adapter.relative_to(ROOT))
+                        selected=fixture/'thinking.json'
+                        selected.write_text(json.dumps(source))
+                    else:
+                        selected=path
+                        if path.name == 'train-qwen35-bf16.json': profile='qwen35-bf16'
+                    config=read_config(selected)
+                    self.assertEqual(config['policy'],profiles[profile])
+                    if source.get('role') == 'thinking':
+                        self.assertEqual(config['task_policy'],profiles['qwen35'])
+        for name,quantization,tokens in [('qwen35','nf4',512),('qwen35-bf16','none',512),
+                                        ('qwen35-thinking','nf4',1024)]:
+            with self.subTest(profile=name):
+                policy=profiles[name]
+                self.assertEqual((policy['quantization'],policy['max_context_tokens'],policy['max_new_tokens']),
+                                 (quantization,8192,tokens))
+                self.assertEqual((policy['temperature'],policy['top_p'],policy['top_k']),(1.,1.,0))
+
+    def test_survival_config_uses_the_survival_parser_and_thinking_profile(self):
+        config=load_fresh_survival(ROOT/'configs/rl/train-survival-thinking-ppo-qwen35.json')
+        self.assertEqual(config['role'],'survival-thinking')
+        self.assertEqual(config['policy'],read_policy('configs/policy/qwen35-thinking.json'))
+        self.assertEqual(config['task_policy'],read_policy('configs/policy/qwen35.json'))
+        self.assertEqual(config['algorithm']['name'],'ppo')
 
     def test_fingerprint_detects_prompt_tools_or_policy_changes(self):
         config=read_policy('configs/policy/qwen35.json')

@@ -18,11 +18,11 @@ from harness.game_tools import TOOLS
 from harness.entity_observation import ENTITY_OBSERVATION_VERSION
 from harness.local_map import LOCAL_MAP_VERSION, settings as map_settings
 from harness.coordinates import coordinate_contract
-from harness.local_coordinates import coordinate_prompt
+from harness.model_coordinates import coordinate_prompt
 from harness.runner import HarnessError, HarnessOptions, Mode, ModeOptions, TransportError, switch_tool
 from training.algorithms import trainable_parameters, update_group
 from training.checkpoint import (digest, save_checkpoint, sft_actor_checkpoint,
-    ACTOR_INITIALIZATION_VERSION)
+    ACTOR_INITIALIZATION_VERSION, require_world_checkpoint, world_model_interface_sha256)
 from training.config import ROOT, local_path, read_policy, read_algorithm
 from training.policy import HFPolicy
 from training.fragments import FragmentCollector, WorldBoundary
@@ -96,6 +96,10 @@ def validate_config(c):
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
     elif c.get('interrupt_policy'):
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
+    for role in ('task', 'thinking', 'interrupt'):
+        if c.get(role+'_adapter'):
+            record = json.loads((local_path(c[role+'_adapter']).parent/'checkpoint.json').read_text())
+            require_world_checkpoint(record)
     read_algorithm(c['algorithm'], 1)
     e=json.loads(local_path(c['environment']).read_text())
     if e['server']['host'] != '127.0.0.1' or e['server']['port'] != 25575 or e['server']['username'] != 'AIMCThinking':
@@ -140,8 +144,9 @@ def prepare_server(seed, *, level_name=None, lock_fd=None):
 def interface(c):
     prompts={m.value:coordinate_prompt((ROOT/f'configs/harness/prompts/{m.value}.txt').read_text().strip(), m.value) for m in Mode}
     tools = TOOLS
-    contract={'version':'survival-role-fragments-local-v6','goal':c['goal'],'prompts':prompts,
+    contract={'version':'survival-role-fragments-world-v7','goal':c['goal'],'prompts':prompts,
               'coordinates':coordinate_contract(),
+              'model_interface_sha256':world_model_interface_sha256(),
               'task_conditions':CONDITION_VERSION,
               'actor_initialization':ACTOR_INITIALIZATION_VERSION,
               'credit_assignment':PPO_CREDIT_VERSION,
@@ -168,7 +173,7 @@ def interface(c):
               'fragment_decisions':c['fragment_decisions'],'task_max_decisions':c['task_max_decisions'],
               'task_max_seconds':c['task_max_seconds']}
     if c.get('interrupts', {}).get('enabled'):
-        contract.update(version='survival-role-fragments-interrupt-local-v6', interrupts=c['interrupts'],
+        contract.update(version='survival-role-fragments-interrupt-world-v7', interrupts=c['interrupts'],
                         interrupt_semantics='attributed-events; drained tool chains; private suspended context; deferred scoring')
     if c['role'] == 'survival-thinking':
         contract.update(version=contract['version']+'-thinking-prefix-v1',
@@ -197,6 +202,7 @@ def stage_checkpoint(directory, c, contract):
     record = json.loads((directory/'checkpoint.json').read_text())
     if record.get('schema_version') != 2 or record.get('credit_assignment') != PPO_CREDIT_VERSION:
         raise ValueError('Stage initialization requires a complete decision-PPO checkpoint')
+    require_world_checkpoint(record)
     saved = record['config']
     if saved['role'] != c['role']:
         raise ValueError('Stage checkpoint belongs to a different role')
@@ -334,7 +340,7 @@ class SurvivalWorld:
         options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
             history_turns=2, max_context_chars=24000,
             run_timeout_seconds=max(1,self.deadline-time.monotonic()-30), log=self.log, progress=progress,
-            local_coordinates=True)
+            coordinate_binding=True)
         def task_context():
             task = self.collector.tasks.current if self.collector else None
             if task is None: return None
