@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+export HIP_VISIBLE_DEVICES=0
+export CC=/workspace/aimc/.runtime/vllm-rocm721/cc
+export PYTHONPATH=/workspace/aimc/.runtime/kernel-validation-20261115/packages${PYTHONPATH:+:$PYTHONPATH}
+export TRITON_CACHE_DIR=/workspace/aimc/.runtime/kernel-validation-20261115/triton-cache
+exec "$@"

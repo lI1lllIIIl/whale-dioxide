@@ -1,0 +1,76 @@
+{
+  "scope": "Frozen 2026-11-15 AMD operator, numerical attribution, and six-update learning diagnostics. Not an integrated production backend.",
+  "replay": "These are the exact executed scripts. Their absolute paths assume the original isolated runtime and frozen experiment workspace. Copy into that runtime layout to replay; generated results, checkpoints, tensors and package files remain ignored.",
+  "remote_runtime": "/workspace/aimc/.runtime/kernel-validation-20261115",
+  "remote_workspace": "/workspace/aimc/runs/coordinate-sft-fixed-20261115T100811Z/workspace",
+  "training_python": "/workspace/aimc/.venv-gpu/bin/python",
+  "inference_python": "/workspace/aimc/.runtime/vllm-rocm721/venv/bin/python",
+  "learning_result_relative_to_workspace": "runs/diagnostic/kernel-learning-validation-20261115",
+  "learning_command": "python3 /workspace/aimc/.runtime/kernel-validation-20261115/learning-probe/controller.py",
+  "source_files": {
+    "attribution.py": {
+      "source": "runs/kernel-validation-20261115/attribution.py",
+      "sha256": "47f957ab14e97470c8968c70a0c05d2d5d4dfd9465a5cbd10ab199b9f3e46a9b"
+    },
+    "bench.py": {
+      "source": "runs/kernel-validation-20261115/bench.py",
+      "sha256": "abcfafb54a6d16d08ba1045301a1a2da8451325d1aa44a344510d117e168e119"
+    },
+    "bridge-probe.py": {
+      "source": "runs/kernel-validation-20261115/bridge-probe.py",
+      "sha256": "a209a33d4bf60d12b9ada751ad44450bf920e2cee59930ae013bedd7801ff3fc"
+    },
+    "capture-real-ops.py": {
+      "source": "runs/kernel-validation-20261115/capture-real-ops.py",
+      "sha256": "a55c21cabd806801192c580096dbbc0cae6e66a41b26e07a9988850572e2c70f"
+    },
+    "compare.py": {
+      "source": "runs/kernel-validation-20261115/compare.py",
+      "sha256": "38448eb8c80ea7e145cc404a94376f418bb6c82686238540bc2e96f55c9d23b9"
+    },
+    "full-bench.py": {
+      "source": "runs/kernel-validation-20261115/full-bench.py",
+      "sha256": "314f955b6ae98d6cbbbea6ee13fa60666e474c17930beadba8af21a1dd6b7ba3"
+    },
+    "precision-attribution.py": {
+      "source": "runs/kernel-validation-20261115/precision-attribution.py",
+      "sha256": "3d2c53457a705e69a0a92802f5af770a15b55232286085227a80632ded16332a"
+    },
+    "precision-proof.py": {
+      "source": "runs/kernel-validation-20261115/precision-proof.py",
+      "sha256": "54e314c7a5b298b00b70d8cfd6ccb0ae878b991fd198cc53cb6d32ce12c2d9cd"
+    },
+    "replay-real-ops.py": {
+      "source": "runs/kernel-validation-20261115/replay-real-ops.py",
+      "sha256": "47c47880a3da3bc4763a5925b370fcd7315115e92374cf385ccee954bd0c13fc"
+    },
+    "build-conv.sh": {
+      "source": "runs/kernel-validation-20261115/build-conv.sh",
+      "sha256": "b3b6d0d8b7cdbfdd6a4d175bd6e6fc14a030d2769c76c6644aa6b3742c5d2b0c"
+    },
+    "with-kernels": {
+      "source": "runs/kernel-validation-20261115/with-kernels",
+      "sha256": "c31fa973ab90bda2d3481aca4e1a78646adf0b6090e21e70f6cb38314661e616"
+    },
+    "learning-probe/compare_probe.py": {
+      "source": "runs/kernel-validation-20261115/learning-probe/compare_probe.py",
+      "sha256": "156824aa50806e031521a9ac663c5887a68bc9d70432c0548403e7471f0aecc6"
+    },
+    "learning-probe/controller.py": {
+      "source": "runs/kernel-validation-20261115/learning-probe/controller.py",
+      "sha256": "2c049602a29178d76f8b21ca96acccd877aa381df9c51ae3d9a52c1c03bd38fb"
+    },
+    "learning-probe/generate_probe.py": {
+      "source": "runs/kernel-validation-20261115/learning-probe/generate_probe.py",
+      "sha256": "d6501552fa79ce4af45d3aa015ce08f7a7d6b3432d30b7eeec6e5a0da78d8f20"
+    },
+    "learning-probe/train_probe.py": {
+      "source": "runs/kernel-validation-20261115/learning-probe/train_probe.py",
+      "sha256": "465158646927aeacda040db6731c5a68a85dc6a0e8e1ba62c9427f97353cbe0d"
+    },
+    "learning-probe/validation-plan.json": {
+      "source": "runs/kernel-validation-20261115/learning-probe/validation-plan.json",
+      "sha256": "cd91408fd8cc894ed804c4577e968cfd65db038cb9aab04fd336e90ea9216536"
+    }
+  }
+}

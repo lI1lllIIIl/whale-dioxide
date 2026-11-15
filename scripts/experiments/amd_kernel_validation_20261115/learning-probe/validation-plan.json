@@ -1,0 +1,46 @@
+{
+  "scope": "matched short learning and inference validation, not a convergence or Minecraft gameplay acceptance test",
+  "training": {
+    "optimizer_updates_per_backend": 6,
+    "examples_per_update": 8,
+    "microbatch_size": 2,
+    "learning_rate": 0.0001,
+    "seed": 2026111407,
+    "same_initial_lora_hash_required": true,
+    "same_sample_schedule_required": true,
+    "finite_loss_gradients_parameters_required": true
+  },
+  "holdout": {
+    "selection": "first four examples per family in frozen dev.jsonl order",
+    "generation_examples_per_adapter": 40,
+    "coordinate_examples": 28,
+    "overlap_with_training_forbidden": true,
+    "common_reference_forward_evaluation": true
+  },
+  "diagnostic_quality_checks": {
+    "native_heldout_loss_should_improve_in_each_backend": true,
+    "fast_final_common_reference_ce_at_most_baseline_times": 1.05,
+    "coordinate_exact_allowed_drop_examples": 1,
+    "valid_tool_calls_allowed_drop_examples": 1,
+    "note": "predeclared practical diagnostic tolerances; 28 coordinate cases cannot establish statistical noninferiority or long-run convergence"
+  },
+  "inference_timing": {
+    "same_untrained_adapter_and_actual_prompt_ids": true,
+    "fixed_teacher_forced_decode_tokens": 32,
+    "warmup_repeats": 1,
+    "measured_repeats": 2,
+    "prompts": 2,
+    "scope": "HF model prefill and cached decoder calls; excludes server, tokenizer and network overhead"
+  },
+  "generation": {
+    "backend": "one persistent vLLM engine",
+    "adapters": [
+      "same initial adapter",
+      "six-update reference-trained adapter",
+      "six-update fast-trained adapter"
+    ],
+    "temperature": 0,
+    "max_new_tokens": 2048,
+    "batch_size": 8
+  }
+}
