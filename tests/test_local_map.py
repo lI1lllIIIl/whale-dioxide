@@ -57,7 +57,7 @@ class LocalMapTests(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_reaches_all_modes_and_history_keeps_only_current_map(self):
         import httpx
         block = ['矿']
-        queries, requests = [], []
+        queries, requests, summaries = [], [], []
 
         async def respond(request):
             path = request.url.path
@@ -66,6 +66,12 @@ class LocalMapTests(unittest.IsolatedAsyncioTestCase):
                 queries.append(body)
                 name = ('coal_ore' if block[0] == '矿' else 'stone') if body['pos'] == [-1, 63, -2] else 'air'
                 result = dict(name=name, pos=body['pos'])
+            elif path == '/find_blocks':
+                body = json.loads(request.content)
+                summaries.append(body)
+                names = ['stone', 'coal_ore'] if block[0] == '矿' else []
+                result = dict(radius=8, scanned=len(names), blocks={
+                    name: dict(count=1, nearest=[-1, 63, -2], dist=0) for name in names})
             else:
                 result = {
                     '/status': dict(pos=[-.25, 63.75, -1.25], dimension='overworld', health=20),
@@ -101,6 +107,7 @@ class LocalMapTests(unittest.IsolatedAsyncioTestCase):
                 prompt='test', observe=game.observe, tools=[check] if mode == Mode.TASK else [], execute=execute) for mode in Mode}
             await run_harness(HarnessOptions(modes=profiles, max_turns=5))
         self.assertEqual(len(queries), 5 * 243)
+        self.assertEqual(summaries, [dict(radius=8)] * 5)
         expected = {(x, y, z) for y in range(62, 65) for z in range(-6, 3) for x in range(-5, 4)}
         for start in range(0, len(queries), 243):
             self.assertEqual({tuple(query['pos']) for query in queries[start:start+243]}, expected)
@@ -111,6 +118,8 @@ class LocalMapTests(unittest.IsolatedAsyncioTestCase):
             expected = '矿' if index == 0 else '石'
             self.assertEqual(state['local_map']['layers'][1]['rows'][4].split(' ')[4], expected)
             self.assertEqual(set(state['local_map']), {'origin', 'radius', 'layers'})
+            self.assertEqual(state['nearby_blocks'], dict(radius=8, scope='client_loaded',
+                exposed_only=True, names=['coal_ore', 'stone'] if index == 0 else []))
 
     def test_harness_defaults_and_shared_training_evaluation_settings_record_interface_identity(self):
         original = ROOT/'configs/harness/example.json'
@@ -134,5 +143,6 @@ class LocalMapTests(unittest.IsolatedAsyncioTestCase):
         contract = interface(stage)
         self.assertEqual(contract['local_map'], expected)
         self.assertEqual(contract['local_map_format'], LOCAL_MAP_VERSION)
+        self.assertEqual(contract['nearby_blocks'], dict(version='client-loaded-exposed-names-v1', radius=8))
         changed = copy.deepcopy(stage); changed['local_map']['radius'] = 2
         self.assertNotEqual(interface(changed)['role_sha256'], contract['role_sha256'])

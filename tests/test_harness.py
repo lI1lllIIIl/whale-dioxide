@@ -288,7 +288,9 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
                 {'type': 'death', 't': 2000, 'pos': [1, 64, 2]},
             ]}],
             '/advancements': [{'advancements': []}, {'advancements': [advancement]}],
-            '/find_blocks': [{'total': 1, 'blocks': [{'pos': [2, 64, 2], 'name': 'oak_log'}]}],
+            '/find_blocks': [{'radius': 8, 'scanned': 1, 'blocks': {'oak_log': {
+                'count': 1, 'nearest': [2, 64, 2], 'dist': 1}}},
+                {'total': 1, 'blocks': [{'pos': [2, 64, 2], 'name': 'oak_log'}]}],
             '/dig': [{'dug': 'oak_log', 'gained': {'oak_log': 1}}],
             '/attack': [{'killed': True}],
             '/shoot': [{'fired': True}, {'fired': True}],

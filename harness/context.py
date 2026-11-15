@@ -4,7 +4,7 @@ import json
 import math
 from .entity_observation import summarize_entities
 
-CONTEXT_VERSION = 'private-facts-compass-entities-v3'
+CONTEXT_VERSION = 'private-facts-navigation-feedback-v4'
 RUNTIME_FIELDS = {'observed_at', 'started_at', 'elapsed_ms', 'call_id', 'tick'}
 READ_ONLY = {'observe', 'inspect_inventory', 'inspect_block', 'inspect_container', 'find_blocks', 'switch_mode'}
 
@@ -145,9 +145,16 @@ class ContextMemory:
             self.invalidate('possible_container_mutation', position)
         if not succeeded:
             error = clean(result.get('error') or {})
-            # Error details can be very large recipe lists; keep the actionable code/message.
+            navigation = (error.get('details') or {}).get('navigation') if isinstance(error.get('details'), dict) else None
+            # Keep bounded navigation evidence, without retaining arbitrary recipe/detail lists.
             error = {k: str(error[k])[:512] for k in ('code', 'message') if k in error}
             signature = json.dumps([tool, args, error] + ([dimension] if dimension else []), sort_keys=True)
+            if isinstance(navigation, dict):
+                summary = {k: navigation[k] for k in ('dimension', 'failure_kind', 'reachability', 'stage',
+                           'observations', 'goal_condition', 'requested_target', 'adjacent_non_air',
+                           'sampling', 'unavailable') if k in navigation}
+                if len(json.dumps(summary)) <= 2048:
+                    error['details'] = {'navigation': summary}
             old = next((x for x in self.failures if x['_signature'] == signature), None)
             count = (old['count'] if old else 0) + 1
             if old: self.failures.remove(old)

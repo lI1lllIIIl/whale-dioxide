@@ -6,3 +6,5 @@ Each decision uses the frame of its supplied observation. The harness resolves i
 Structured handoff targets may use x and z with y omitted to leave height unspecified. Projection preserves the missing y. This permission applies to inherited locations and position conditions; actual tool positions still require their complete xyz schema.
 
 Navigation takes an integer xyz target cell within the radius and one of the dy layers of the map supplied for this decision. The harness fixes range=1; do not supply range. Only the target is bounded, not the entire path. already_within_range and moved_distance distinguish an already satisfied goal from actual movement; distance_to_target uses the final floored grid position.
+
+nearby_blocks.names lists exact registry names of exposed blocks found within 8 blocks in client-loaded chunks. Use these names directly with find_blocks or collect_blocks. Presence does not establish visibility, reachability or harvestability; absence does not establish that a block is absent from unloaded or unexposed terrain.

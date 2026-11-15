@@ -13,7 +13,7 @@ import sys
 import time
 
 from harness.cli import feedback
-from harness.game import GameClient
+from harness.game import GameClient, NEARBY_BLOCKS_RADIUS, NEARBY_BLOCKS_VERSION
 from harness.game_tools import TOOLS
 from harness.entity_observation import ENTITY_OBSERVATION_VERSION
 from harness.local_map import LOCAL_MAP_VERSION, settings as map_settings
@@ -151,6 +151,7 @@ def interface(c):
                   config=task_reward_settings(c.get('task_reward_accounting'))),
               'progress_rewards':progress_reward_settings(c.get('progress_rewards')),
               'observation_encoding':ENTITY_OBSERVATION_VERSION,
+              'nearby_blocks':dict(version=NEARBY_BLOCKS_VERSION, radius=NEARBY_BLOCKS_RADIUS),
               'local_map':map_settings(c.get('local_map')), 'local_map_format':LOCAL_MAP_VERSION,
               'tools':tools,'switch_tools':{m.value:switch_tool(m) for m in Mode},
               'thinking_enabled':True,

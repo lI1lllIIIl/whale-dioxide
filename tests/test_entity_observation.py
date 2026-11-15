@@ -42,6 +42,7 @@ class EntityObservationTests(unittest.IsolatedAsyncioTestCase):
                 '/status': dict(pos=[.12, 64, -.38], dimension='overworld', health=20),
                 '/inventory': dict(items=[], armor={}, held=None, empty_slots=36),
                 '/get_entities': dict(radius=32, origin=list(ORIGIN.values()), entities=raw),
+                '/find_blocks': dict(radius=8, scanned=0, blocks={}),
             }
             return httpx.Response(200, json=dict(ok=True, result=values[request.url.path]))
 

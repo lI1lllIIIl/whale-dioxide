@@ -11,9 +11,12 @@ from .game_progress import GameProgress
 from .game_tools import TOOLS, BY_NAME, execute, inventory_counts, point, stamped, validate
 from .local_map import character, settings as map_settings
 from .runner import HarnessError, TransportError
+from .navigation_feedback import is_path_failure, navigation_feedback
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION_SCOPE = contextvars.ContextVar('game_action_scope', default=None)
+NEARBY_BLOCKS_RADIUS = 8
+NEARBY_BLOCKS_VERSION = 'client-loaded-exposed-names-v1'
 
 
 class GameClient:
@@ -90,7 +93,17 @@ class GameClient:
         raise TransportError('game_transport', f'Invalid game HTTP response (HTTP {response.status_code})')
 
     async def _post(self, path, **body):
-        return await self._request('POST', path, body)
+        try:
+            return await self._request('POST', path, body)
+        except TransportError:
+            raise
+        except HarnessError as error:
+            scope = ACTION_SCOPE.get()
+            if (path in ('/move_to', '/dig') and is_path_failure(error)
+                    and (scope is None or not scope['cancelled'].is_set())):
+                evidence = await navigation_feedback(self._request, path, body, error)
+                error.details = {**getattr(error, 'details', {}), 'navigation': evidence}
+            raise
 
     async def _ready(self):
         deadline = time.monotonic() + self.timeout
@@ -107,6 +120,7 @@ class GameClient:
         inventory = await self._request('GET', '/inventory')
         scan = await self._post('/get_entities', radius=32)
         entities = scan['entities']
+        blocks = await self._post('/find_blocks', radius=NEARBY_BLOCKS_RADIUS)
         local_map = await self._read_local_map(status['pos'])
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
@@ -114,6 +128,8 @@ class GameClient:
                 'held_item': (inventory['held'] or {}).get('name'),
                 'offhand_item': inventory.get('offhand'),
                 'local_map': local_map,
+                'nearby_blocks': dict(radius=NEARBY_BLOCKS_RADIUS, scope='client_loaded',
+                                      exposed_only=True, names=sorted(blocks['blocks'])),
                 'entity_scan': dict(radius=32, origin=point(scan.get('origin', status['pos'])),
                                     distance='3d', scope='client_tracked'),
                 'nearby_entities': [{**{key: value for key, value in entity.items() if key != 'pos'},
