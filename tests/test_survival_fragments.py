@@ -400,8 +400,8 @@ class ProgressPauseTests(unittest.TestCase):
         prompt = interface(c)['prompts']['thinking']
         self.assertEqual(interface(c)['role_reasoning'], dict(thinking=True, task=True, interrupt=False))
         self.assertIn('absolute world xyz', prompt)
-        self.assertIn('Task capabilities', prompt)
-        self.assertIn('inspect_block:', prompt)
+        self.assertNotIn('Task capabilities', prompt)
+        self.assertNotIn('inspect_block:', prompt)
         for phrase in ('local frame', 'local xyz', 'local grid', 'translated into', 'range=1'):
             self.assertNotIn(phrase, prompt)
 

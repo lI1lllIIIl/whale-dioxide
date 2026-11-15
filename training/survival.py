@@ -140,13 +140,6 @@ def prepare_server(seed, *, level_name=None, lock_fd=None):
 def interface(c):
     prompts={m.value:coordinate_prompt((ROOT/f'configs/harness/prompts/{m.value}.txt').read_text().strip(), m.value) for m in Mode}
     tools = TOOLS
-    capability_descriptions = {
-        'inspect_block': 'Read the actual registry name and properties of a block.',
-        'navigate': 'Move to a destination using observations of the surrounding terrain.',
-        'place_block': 'Place a block using valid support.',
-    }
-    prompts['thinking'] += ('\n\nTask capabilities (delegate through a Task contract):\n'
-                            +'\n'.join(f"{tool['name']}: {capability_descriptions.get(tool['name'], tool['description'])}" for tool in tools))
     contract={'version':'survival-role-fragments-local-v6','goal':c['goal'],'prompts':prompts,
               'coordinates':coordinate_contract(),
               'task_conditions':CONDITION_VERSION,
