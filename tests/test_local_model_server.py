@@ -29,23 +29,6 @@ class NativeToolParsing(unittest.TestCase):
                          {'item': 'oak_planks', 'count': 4, 'table_position': None})
 
 
-    def test_model_label_must_match_registered_family_and_revision(self):
-        with self.assertRaisesRegex(ValueError, 'identity'):
-            module.verify_model('Qwen/Qwen3.5-0.8B', 'unregistered', 'qwen35', Path('/tmp/unregistered'))
-
-    def test_modified_registered_weight_is_rejected_before_gpu_load(self):
-        import json
-        import tempfile
-        catalogue = json.loads((Path(__file__).resolve().parents[1] / 'environments/training-models.json').read_text())
-        model = next(entry for entry in catalogue['models'] if entry['id'] == 'Qwen/Qwen3.5-0.8B')
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary) / model['revision']
-            directory.mkdir()
-            for name in model['weight_sha256']:
-                (directory / name).write_bytes(b'not the pinned checkpoint')
-            with self.assertRaisesRegex(ValueError, 'checksum'):
-                module.verify_model(model['id'], model['revision'], model['family'], directory)
-
     def test_incomplete_call_is_not_repaired(self):
         with self.assertRaises(ValueError):
             module.parse_tools('<tool_call>{"name":"observe"', 'qwen3', [])

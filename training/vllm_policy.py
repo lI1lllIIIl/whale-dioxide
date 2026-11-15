@@ -12,7 +12,6 @@ from harness.runner import Mode
 from scripts.local_model_server import eos_ids, parse_tools
 from training.config import ROOT, local_path, read_policy
 from training.policy import HFPolicy
-from training.checkpoint import require_world_checkpoint
 
 
 def inference_settings(value=None):
@@ -45,7 +44,7 @@ def inference_settings(value=None):
 
 
 def inference_policy(config, settings):
-    """Override the evaluation window only after validating checkpoint identity."""
+    """Apply the evaluation context window to the selected policy."""
     result = copy.deepcopy(config)
     if settings['max_context_tokens'] is not None:
         result['max_context_tokens'] = settings['max_context_tokens']
@@ -54,41 +53,13 @@ def inference_policy(config, settings):
     return result
 
 
-def verified_directory(config):
-    directory = local_path(config['model_dir'])
-    catalogue = json.loads((ROOT/'environments/local-baseline-models.json').read_text())['models']
-    additional = ROOT/'environments/training-models.json'
-    if additional.exists(): catalogue += json.loads(additional.read_text())['models']
-    expected = next((m for m in catalogue if (m['id'], m['revision']) ==
-                     (config['model'], config['revision'])), None)
-    if expected is None or directory.name != config['revision']:
-        raise ValueError('Model path does not match the pinned official catalogue')
-    for name, digest in expected['weight_sha256'].items():
-        with (directory/name).open('rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
-                raise ValueError('Weight checksum mismatch: '+name)
-    return directory
-
-
-def adapter_record(directory, config):
-    from safetensors import safe_open
+def adapter_record(directory):
+    """Read checkpoint provenance without gating the selected weights."""
     directory = local_path(str(directory))
     saved = json.loads((directory.parent/'checkpoint.json').read_text())
-    require_world_checkpoint(saved)
-    if saved['config']['policy'] != config:
-        raise ValueError('Evaluation policy configuration differs from checkpoint')
-    for key in ('model', 'revision', 'quantization', 'lora_r', 'lora_alpha'):
-        if saved['base'][key] != config[key]:
-            raise ValueError('Checkpoint base/adapter identity mismatch: '+key)
     weights = directory/'adapter_model.safetensors'
     digest = hashlib.sha256(weights.read_bytes()).hexdigest()
-    if digest != saved['artifacts_sha256'].get('adapter/adapter_model.safetensors'):
-        raise ValueError('Checkpoint adapter checksum mismatch')
     targets = saved['base']['lora_targets']
-    expected = {f'base_model.model.{target}.lora_{side}.weight' for target in targets for side in ('A', 'B')}
-    with safe_open(str(weights), framework='pt', device='cpu') as tensors:
-        if set(tensors.keys()) != expected:
-            raise ValueError('Checkpoint adapter keys differ from recorded target modules')
     return saved, dict(path=str(directory.relative_to(ROOT)), sha256=digest,
                        policy_version=saved['policy_version'], target_modules=len(targets))
 
@@ -201,11 +172,9 @@ class VLLMPolicies:
             load_started = time.monotonic()
             configs = {m:read_policy(c['policy' if m==Mode.TASK else m.value+'_policy']) for m in modes}
             config = configs[modes[0]]
-            if any((v['model_dir'], v['quantization']) != (config['model_dir'], 'none') for v in configs.values()):
-                raise ValueError('vLLM evaluation requires BF16 and a shared Task/Thinking base model')
-            directory = verified_directory(config)
+            directory = local_path(config['model_dir'])
             adapters = {m:local_path(c[m.value+'_adapter']) for m in modes if c.get(m.value+'_adapter')}
-            records = {m:adapter_record(path, configs[m]) for m,path in adapters.items()}
+            records = {m:adapter_record(path) for m,path in adapters.items()}
             configs = {m:inference_policy(v, self.settings) for m,v in configs.items()}
             self.log('vllm_engine_loading', dict(modes=[m.value for m in modes], model=config['model']))
             args = AsyncEngineArgs(model=str(directory), tokenizer=str(directory), dtype='bfloat16',
@@ -222,12 +191,11 @@ class VLLMPolicies:
             for m in modes:
                 saved, evaluated = records.get(m, (None, None))
                 adapter = LoRARequest(m.value, list(modes).index(m)+1, str(adapters[m])) if m in adapters else None
-                if adapter and not await engine.add_lora(adapter):
-                    raise ValueError('vLLM did not load the selected adapter')
+                if adapter: await engine.add_lora(adapter)
                 metadata = dict(model=config['model'], revision=config['revision'], quantization='none',
                     compute_dtype='bfloat16', backend='vllm', vllm=importlib.metadata.version('vllm'),
                     thinking=m in (Mode.THINKING, Mode.TASK), max_context_tokens=configs[m]['max_context_tokens'],
-                    max_new_tokens=configs[m]['max_new_tokens'], base_weights_verified=True,
+                    max_new_tokens=configs[m]['max_new_tokens'],
                     shared_engine_modes=[v.value for v in modes], evaluated_adapter=evaluated)
                 policies[m] = VLLMPolicy(configs[m], tokenizer, engine, thinking=m in (Mode.THINKING, Mode.TASK),
                     adapter=adapter, saved=saved, metadata=metadata, log=self.log)

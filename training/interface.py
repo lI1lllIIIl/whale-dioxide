@@ -45,11 +45,7 @@ def interface_manifest(policy_config, specs):
 
 
 def policy_interface(policy, specs):
-    contract=interface_manifest(policy.config,specs)
-    expected=getattr(policy,'metadata',{}).get('checkpoint_interface_sha256')
-    if expected and expected!=contract['sha256']:
-        raise ValueError('Checkpoint prompt, tools or policy interface differs')
-    return contract
+    return interface_manifest(policy.config,specs)
 
 
 def sample_decision(policy, goal, state, specs, seed, history=(), reference=False,

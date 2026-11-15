@@ -10,7 +10,7 @@ import sys
 import time
 
 from training.config import ROOT, local_path, read_policy
-from training.checkpoint import digest, sft_actor_checkpoint, require_world_checkpoint
+from training.checkpoint import sft_actor_checkpoint
 from training.survival import validate_config, interface, stage_checkpoint
 from training.survival_eval import evaluation_config, validate_evaluation
 from harness.local_map import settings as map_settings
@@ -60,17 +60,8 @@ def load_config(path, overrides=(), *, for_evaluation=False):
         validate_config(stage_config(c, role, {r:None for r in c['roles']}, 0, c['world_seed_start']))
     for role, entry in c['roles'].items():
         if entry['checkpoint'] is None: continue
-        directory = local_path(entry['checkpoint'])
-        record = json.loads((directory/'checkpoint.json').read_text())
-        require_world_checkpoint(record)
-        if record['config']['policy'] != entry['policy']:
-            raise ValueError(role+' checkpoint policy differs from configuration')
-        weights = directory/'adapter/adapter_model.safetensors'
-        if digest(weights) != record['artifacts_sha256'].get('adapter/adapter_model.safetensors'):
-            raise ValueError(role+' checkpoint adapter checksum differs')
-        if role != 'interrupt' and record['config']['role'] != 'survival-'+role:
-            raise ValueError(role+' checkpoint belongs to a different role')
         if role != 'interrupt' and not for_evaluation:
+            directory = local_path(entry['checkpoint'])
             stage = validate_config(stage_config(c,role,{r:None for r in c['roles']},0,c['world_seed_start']))
             stage_checkpoint(directory,stage,interface(stage))
     return c

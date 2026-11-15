@@ -109,9 +109,6 @@ class PolicyInterfaceTests(unittest.TestCase):
         from unittest.mock import patch
         with patch('training.interface.INSTRUCTIONS',INSTRUCTIONS+' changed'):
             self.assertNotEqual(original,interface_manifest(config,self.tools)['sha256'])
-        policy=RecordingPolicy(); policy.metadata={'checkpoint_interface_sha256':'wrong'}
-        with self.assertRaisesRegex(ValueError,'Checkpoint'): sample_decision(policy,'goal',{},self.tools,1)
-        self.assertFalse(policy.received)
 
     def test_context_trimming_preserves_complete_history_turns(self):
         policy=RecordingPolicy(); encode=policy.encode

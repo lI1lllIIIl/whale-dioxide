@@ -26,14 +26,14 @@
 
 ## 版本、训练与历史证据
 
-主线接口升级为 `survival-role-fragments-world-v7`，自动中断版本为 `survival-role-fragments-interrupt-world-v7`；Thinking 另有其既有 prefix 后缀。坐标契约、共享模型接口指纹、角色提示词与工具 schema 都参与接口身份。新 checkpoint 记录 `coordinates` 和 `model_interface_sha256`。续训、阶段初始化、冻结 peer、SFT actor 导入以及 HF/vLLM 评估均核对接口；旧记录缺失或不匹配时拒绝，不能仅凭模型权重身份相同跳过检查。原有完整 PPO 配置、角色接口、状态文件及 optimizer 校验继续生效。
+主线接口为 `survival-role-fragments-world-v7`，自动中断版本为 `survival-role-fragments-interrupt-world-v7`；Thinking 另有其既有 prefix 后缀。checkpoint 和运行记录保存坐标契约、模型接口指纹、角色提示词与工具 schema，作为来源信息。权重按配置直接交给 HF/PEFT 或 vLLM 加载，不按接口版本、模型身份、文件哈希或重复的张量检查拒绝加载。完整 PPO 训练状态恢复仍使用其独立的配置、optimizer 和轨迹协议。
 
-现有预设若仍选择旧契约的 Interrupt adapter，会在预检时报错。此次不替换预设所选权重，不启动或调整已有实验。需要新运行时应明确选择已验证兼容的 checkpoint，或显式选择基础模型。
+冻结评估可以在当前世界坐标接口下运行已有 adapter；训练来源和当前运行接口分别记录，不改写旧 checkpoint。
 
-历史名称 `scripts/experiments/local_map_sft.py` 保留，但新合成样本训练直接复制查询返回的世界位置，含负坐标、移动后固定目标、超出字符地图的目标和多候选反馈；不再训练字符索引到局部工具参数。数据逐条记录 `coordinate_version`，SFT interface/checkpoint 同样记录世界契约，旧数据和 checkpoint 不能直接继续训练。损失仍只监督完整 xyz 数值 token，推理开关、生成限制、指标含义和预算保持原设置。合成诊断不代表真实游戏能力。
+历史名称 `scripts/experiments/local_map_sft.py` 保留，但新合成样本训练直接复制查询返回的世界位置，含负坐标、移动后固定目标、超出字符地图的目标和多候选反馈；不再训练字符索引到局部工具参数。数据逐条记录 `coordinate_version`，SFT interface/checkpoint 同样记录世界契约，旧数据仍按其原始坐标契约解释。损失仍只监督完整 xyz 数值 token，推理开关、生成限制、指标含义和预算保持原设置。合成诊断不代表真实游戏能力。
 
 新日志使用 `harness_model_request_world` / `harness_model_response_world`，标记 `coordinate_space=world` 和 `coordinate_version=world-xyz-v6`。训练/评估原始采样保存在 `generation.sample`，派发副本仅增加私有生命/维度绑定。奖励证据传递采集时记录的坐标契约；旧证据未记录契约时标记 unrecorded，不套用当前版本。
 
-旧 rollout 只能按其归档配置、源码及当时的坐标版本解释：v4 的 Thinking 是 world，Task/Interrupt 是 observation-local，而内部派发记录是 world。`CoordinateFrame` 仅保留为历史局部坐标算术辅助，不被当前模型/训练接线使用。不要用新边界重新解释或重放旧模型输出。此前 world-xyz-v5 仍要求导航提供 y；v6 放开导航 y 为可选，改变坐标契约和共享模型接口指纹，旧 checkpoint 仍按原契约核验。
+旧 rollout 只能按其归档配置、源码及当时的坐标版本解释：v4 的 Thinking 是 world，Task/Interrupt 是 observation-local，而内部派发记录是 world。`CoordinateFrame` 仅保留为历史局部坐标算术辅助，不被当前模型/训练接线使用。不要用新边界重新解释或重放旧模型输出。此前 world-xyz-v5 仍要求导航提供 y；v6 放开导航 y 为可选，改变坐标契约和共享模型接口指纹，已有权重加载后按当前运行接口执行。
 
-离线验收覆盖全位置工具、模型历史/容器记忆、三角色交接、自动中断、维度/死亡保护、查询结果原样派发、非地图内导航、失败测量、checkpoint 拒绝与 bootstrap 请求一致性。未启动真实 Minecraft、模型推理、训练或 rollout；离线通过不证明真实采集或游戏任务成功。
+离线验收覆盖全位置工具、模型历史/容器记忆、三角色交接、自动中断、维度/死亡保护、查询结果原样派发、非地图内导航、失败测量、历史证据保留与 bootstrap 请求一致性。未启动真实 Minecraft、模型推理、训练或 rollout；离线通过不证明真实采集或游戏任务成功。

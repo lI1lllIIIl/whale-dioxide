@@ -86,7 +86,7 @@
 状态：GPT-6.1 Sol / xhigh 已完成代码及针对性离线检查；真实远程 checkpoint 身份、权重加载和梯度更新仍待 Step 6/7。
 
 - Task 使用独立的 `initial_actor_checkpoint`，交替配置对应 `roles.task.initial_actor_checkpoint`；与 PPO `initial_checkpoint` / `roles.task.checkpoint` 互斥。仅导入 SFT actor，新建零初始化 PPO critic 与空 optimizer，PPO 策略版本从 0 开始，不恢复 SFT optimizer、RNG 或更新计数。
-- 校验 SFT 格式、角色、底座和 LoRA 身份及 actor 文件哈希，加载时校验实际 targets、tensor keys/shape。允许 SFT 与 RL 的采样配置不同，保留双方配置，不擅自调整训练窗口。
+- 按用户后续要求，移除权重加载的格式、接口、身份、文件哈希及重复 tensor keys/shape 预检，直接加载指定 actor 并记录来源。允许 SFT 与 RL 的采样配置不同，保留双方配置，不擅自调整训练窗口。
 - manifest、policy metadata 和 PPO checkpoint 记录来源路径、manifest/actor 哈希、SFT 源版本和接口；后续轮次从各角色自身 PPO checkpoint 接续 actor、critic、optimizer 和策略版本，并保留 `actor_origin`，不再读取旧 SFT 文件。
 - 初始化协议和当前奖励/成功条件/Thinking 采集与评审协议进入接口身份；一次性 SFT 来源不进入角色接口哈希，避免阻断下一轮自身 PPO 续训。冻结评估拒绝仍携带一次性 SFT 初始化字段的配置，调度器生成评估配置时清除该字段并使用刚完成的 PPO checkpoint。
 - 此前 Task checkpoint 为远程 `/workspace/aimc/runs/local-map-sft-20261114T093100Z/workspace/runs/diagnostic/sft/checkpoint-0034`；使用前重新核验实际文件与身份。

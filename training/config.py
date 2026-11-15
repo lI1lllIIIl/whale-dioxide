@@ -39,9 +39,6 @@ def read_config(path):
     if 'role' in data and data['role'] != 'thinking':
         raise ValueError('Only role=thinking is supported')
     if data.get('role') == 'thinking':
-        adapter = local_path(data['task_adapter'])
-        if not adapter.is_dir() or not (adapter/'adapter_model.safetensors').is_file() or not (adapter.parent/'checkpoint.json').is_file():
-            raise ValueError('Missing complete frozen Task adapter')
         if data.get('parallel_rollouts'):
             raise ValueError('Thinking training does not support parallel rollouts')
     if type(data['schema_version']) is not int or data['schema_version'] not in [1, 2] or data['split'] not in ['train', 'eval']:

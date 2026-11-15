@@ -15,13 +15,14 @@ def main():
     from transformers import AutoTokenizer, AutoConfig, GenerationConfig
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
-    from training.vllm_policy import verified_directory, adapter_record
+    from training.vllm_policy import adapter_record
+    from training.config import local_path
     from training.checkpoint import digest
     from scripts.local_model_server import eos_ids
     from scripts.experiments import local_map_sft as sft
 
     config = sft.policy_config(2048)
-    directory = verified_directory(config)
+    directory = local_path(config['model_dir'])
     cases = sft.load_cases(root / 'dev-balanced.jsonl')
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
     prompts = [tokenizer.apply_chat_template(case['messages'], tools=sft.NATIVE_TOOLS,
@@ -70,7 +71,7 @@ def main():
     llm.reset_prefix_cache()
     summaries = {}
     for number, (name, adapter_path) in enumerate(choices, 1):
-        _, identity = adapter_record(adapter_path, config)
+        _, identity = adapter_record(adapter_path)
         adapter = LoRARequest(name, number, str(adapter_path.resolve()))
         out = root / ('generation-' + name)
         out.mkdir(exist_ok=False)

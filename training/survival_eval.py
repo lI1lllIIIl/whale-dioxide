@@ -12,7 +12,6 @@ from harness.runner import ControllerTransition, HarnessError, HarnessState, Mod
 from training.config import ROOT, local_path
 from training.fragments import GameClock, TaskLifecycle
 from training.interface import model_tools
-from training.checkpoint import require_world_checkpoint
 from training.policy import HFPolicy
 from training.survival import SurvivalWorld, interface, prepare_server
 from harness.local_map import settings as map_settings
@@ -276,9 +275,6 @@ def run(c, out):
     (out/'resolved-config.json').write_text(json.dumps(c,indent=2)+'\n')
     from scripts.workspace import archive_sources, source_files
     hashes = archive_sources(out/'workspace-source.zip',source_files())
-    for role in ('task', 'thinking', 'interrupt'):
-        if c.get(role+'_adapter'):
-            require_world_checkpoint(json.loads((local_path(c[role+'_adapter']).parent/'checkpoint.json').read_text()))
     contract = interface(c)
     manifest = dict(status='preparing',kind='frozen-survival-evaluation',eligible_for_update=False,
         started_at_utc=datetime.now(timezone.utc).isoformat(),config=c,interface=contract,

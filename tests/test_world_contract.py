@@ -5,52 +5,17 @@ import io
 import json
 from pathlib import Path
 import random
-import sys
 import tempfile
-from types import ModuleType
 import unittest
-from unittest.mock import Mock, patch
 
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
-from training.checkpoint import require_world_checkpoint, world_model_interface_sha256
 from training.config import ROOT
 from training.reward_evidence import model_evidence
 from scripts.experiments import local_map_sft as sft
 
 
 class WorldContractTests(unittest.TestCase):
-    def test_missing_old_or_changed_checkpoint_contract_is_rejected(self):
-        current=dict(coordinates=coordinate_contract(),model_interface_sha256=world_model_interface_sha256())
-        require_world_checkpoint(current)
-        for changed in ({},dict(current,coordinates=dict(version='role-world-local-xyz-v4')),
-                        dict(current,coordinates=dict(current['coordinates'],version='world-xyz-v5')),
-                        dict(current,model_interface_sha256='old-training-interface')):
-            with self.subTest(record=changed),self.assertRaisesRegex(ValueError,'world-coordinate model interface'):
-                require_world_checkpoint(changed)
-        with patch('harness.game_tools.TOOLS', []),self.assertRaises(ValueError):
-            require_world_checkpoint(current)
 
-    def test_vllm_rejects_old_checkpoint_before_opening_weights(self):
-        from training.vllm_policy import adapter_record
-        safe=ModuleType('safetensors');safe.safe_open=Mock(side_effect=AssertionError('Weights must not load'))
-        with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-world-gate-') as folder:
-            root=Path(folder);(root/'adapter').mkdir()
-            (root/'checkpoint.json').write_text(json.dumps(dict(config=dict(policy={}),coordinates=dict(version='role-world-local-xyz-v4'))))
-            with patch.dict(sys.modules,{'safetensors':safe}),self.assertRaisesRegex(ValueError,'world-coordinate model interface'):
-                adapter_record(root/'adapter',{})
-            safe.safe_open.assert_not_called()
-
-    def test_alternating_rejects_old_interrupt_even_for_frozen_evaluation(self):
-        from training.alternating import load_config
-        with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-world-gate-') as folder:
-            root=Path(folder);checkpoint=root/'old-interrupt';checkpoint.mkdir()
-            (checkpoint/'checkpoint.json').write_text(json.dumps(dict(coordinates=dict(version='role-world-local-xyz-v4'))))
-            preset=json.loads((ROOT/'configs/rl/survival-alternating-9b.json').read_text())
-            preset['roles']['interrupt']['checkpoint']=str(checkpoint.relative_to(ROOT))
-            path=root/'config.json';path.write_text(json.dumps(preset))
-            for evaluation in (False,True):
-                with self.subTest(evaluation=evaluation),self.assertRaisesRegex(ValueError,'world-coordinate model interface'):
-                    load_config(path,for_evaluation=evaluation)
 
     def test_reward_evidence_preserves_recorded_old_contract_instead_of_relabelling_it(self):
         request=dict(schema_version='fixture',episode_id='old-rollout',goal='survive',milestone_rewards={},

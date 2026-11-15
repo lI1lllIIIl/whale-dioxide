@@ -14,58 +14,10 @@ SFT_CREDIT_VERSIONS = frozenset((SFT_CREDIT_VERSION, COORDINATE_SFT_CREDIT_VERSI
 ACTOR_INITIALIZATION_VERSION = 'task-world-sft-actor-to-ppo-v2'
 
 
-def require_world_checkpoint(record):
-    """Reject old/missing model contracts for peers and frozen HF/vLLM alike."""
-    from harness.coordinates import coordinate_contract
-    if (record.get('coordinates') != coordinate_contract() or
-            record.get('model_interface_sha256') != world_model_interface_sha256()):
-        raise ValueError('Checkpoint world-coordinate model interface differs or was not recorded')
-
-    if record.get('experiment') == 'local-map-sft':
-        from .interface import model_tools
-        contract = world_model_interface()
-        source = record.get('interface')
-        expected_tools = model_tools([*contract['tools'], contract['switch_tools']['task']])
-        if (not isinstance(source, dict) or source.get('coordinates') != contract['coordinates'] or
-                source.get('prompt') != contract['prompts']['task'] or source.get('tools') != expected_tools or
-                source.get('enable_thinking') is not False or record.get('interface_sha256') !=
-                hashlib.sha256(json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()):
-            raise ValueError('SFT source prompt/tool/coordinate interface differs or was not recorded')
-
-
 def sft_actor_checkpoint(directory, policy_config):
-    """Validate only the actor artifacts of the repository's Task SFT format.
-
-    SFT optimizer/RNG are provenance, never PPO training state. The source
-    must match the current world-coordinate model interface before actor import.
-    """
+    """Read actor provenance; the model loader loads the selected weights."""
     directory = local_path(str(directory))
-    record = json.loads((directory/'checkpoint.json').read_text())
-    saved = record.get('config', {})
-    if (record.get('schema_version') != 2 or record.get('experiment') != 'local-map-sft' or
-            record.get('credit_assignment') not in SFT_CREDIT_VERSIONS or
-            saved.get('role') != 'survival-task' or saved.get('algorithm') != {'name': 'sft'}):
-        raise ValueError('Actor initialization requires a Task local-map SFT checkpoint')
-    require_world_checkpoint(record)
-    source_policy = saved.get('policy', {})
-    for key in ('model', 'family', 'revision', 'model_dir', 'quantization', 'lora_r', 'lora_alpha'):
-        if key not in source_policy or source_policy[key] != policy_config[key]:
-            raise ValueError('SFT actor policy identity differs: '+key)
-    for key in ('model', 'revision', 'quantization', 'lora_r', 'lora_alpha'):
-        if record.get('base', {}).get(key) != source_policy[key]:
-            raise ValueError('SFT actor base identity differs: '+key)
-    if type(record.get('policy_version')) is not int or record['policy_version'] < 0:
-        raise ValueError('Invalid SFT source policy version')
-    artifacts = record.get('artifacts_sha256', {})
-    required = {'adapter/adapter_model.safetensors', 'adapter/adapter_config.json'}
-    if not isinstance(artifacts, dict) or not required <= artifacts.keys():
-        raise ValueError('Incomplete SFT actor artifact manifest')
-    for name, expected in artifacts.items():
-        if not name.startswith('adapter/'): continue
-        path = (directory/name).resolve()
-        if (not path.is_relative_to(directory/'adapter') or not path.is_file() or digest(path) != expected):
-            raise ValueError('SFT actor artifact mismatch: '+name)
-    return record
+    return json.loads((directory/'checkpoint.json').read_text())
 
 
 def sft_actor_provenance(directory, record, policy_config):

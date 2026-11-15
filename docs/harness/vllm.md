@@ -17,11 +17,11 @@ HIP_VISIBLE_DEVICES=0 VLLM_PLUGINS='' "$AIMC_VLLM_PYTHON" -B -m training.surviva
 
 `evaluation.inference` 包含 `backend`、`gpu_memory_utilization.task`、`gpu_memory_utilization.interrupt`、`enforce_eager`、`enable_prefix_caching` 和 `max_context_tokens`，均可通过现有 `--set` 在运行前覆盖。显存比例按整张 GPU 计算；Task 的份额由 Task/Thinking 共用。当前 9B 评估配置分别为 0.55、0.35。两个引擎的比例之和需小于 1。
 
-当前 9B 评估配置通过 `evaluation.inference.max_context_tokens=131072` 为三个角色指定 128K 总窗口（输入加预留输出），同时用于请求预算检查和 vLLM 的 `max_model_len`。省略该参数或设为 `null` 时沿用各角色 policy 的窗口。覆盖在 checkpoint policy、底座及权重校验之后应用，不改写 checkpoint 或训练配置；HF 评估也采用同一请求预算覆盖。vLLM 启动仍须通过模型长度与 KV 缓存容量检查。角色输出上限、历史保留规则不随窗口增大而改变。
+当前 9B 评估配置通过 `evaluation.inference.max_context_tokens=131072` 为三个角色指定 128K 总窗口（输入加预留输出），同时用于请求预算检查和 vLLM 的 `max_model_len`。省略该参数或设为 `null` 时沿用各角色 policy 的窗口。覆盖按当前评估配置应用，不改写 checkpoint 或训练配置；HF 评估也采用同一请求预算覆盖。vLLM 启动仍须通过模型长度与 KV 缓存容量检查。角色输出上限、历史保留规则不随窗口增大而改变。
 
 Thinking 输出上限 2048，基础 Task policy 为 512，Interrupt 为 256；加载 checkpoint 时沿用其 policy 的输出上限。采样 seed、temperature/top_p/top_k、EOS、工具和原生 prompt 编码沿用现有实现。每次取消会先 abort 对应请求，再等待引擎确认暂停并恢复调度，之后才向 harness 交接。原有 110 秒单次生成上限仍然有效；单局默认 600 秒，整轮默认 1800 秒。首次加载、编译与游戏运行耗时分别记录。
 
-运行 manifest 保存所选后端与引擎设置、vLLM 版本、官方底座 revision、校验过的 adapter 哈希/策略版本及引擎共享关系。每次生成保存 token IDs、解析结果、首 token 时间与完整生成耗时；这些冻结结果不参与更新。
+运行 manifest 保存所选后端与引擎设置、vLLM 版本、官方底座 revision、adapter 实际哈希/策略版本及引擎共享关系。每次生成保存 token IDs、解析结果、首 token 时间与完整生成耗时；这些冻结结果不参与更新。
 
 ## 隔离运行库
 

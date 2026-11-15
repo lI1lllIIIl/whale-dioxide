@@ -22,7 +22,7 @@ from harness.model_coordinates import coordinate_prompt
 from harness.runner import HarnessError, HarnessOptions, Mode, ModeOptions, TransportError, switch_tool
 from training.algorithms import trainable_parameters, update_group
 from training.checkpoint import (digest, save_checkpoint, sft_actor_checkpoint,
-    ACTOR_INITIALIZATION_VERSION, require_world_checkpoint, world_model_interface_sha256)
+    ACTOR_INITIALIZATION_VERSION, world_model_interface_sha256)
 from training.config import ROOT, local_path, read_policy, read_algorithm
 from training.policy import HFPolicy
 from training.fragments import FragmentCollector, WorldBoundary
@@ -79,13 +79,6 @@ def validate_config(c):
     c['policy'] = read_policy(c['policy'])
     if c['role'] == 'survival-thinking':
         c['task_policy'] = read_policy(c['task_policy'])
-        if c.get('task_adapter'):
-            record=json.loads((local_path(c['task_adapter']).parent/'checkpoint.json').read_text())
-            if record['config']['policy'] != c['task_policy']:
-                raise ValueError('Frozen Task policy differs from checkpoint')
-            weights=local_path(c['task_adapter'])/'adapter_model.safetensors'
-            if digest(weights) != record['artifacts_sha256']['adapter/adapter_model.safetensors']:
-                raise ValueError('Frozen Task adapter checksum differs')
     else:
         c['thinking_policy'] = read_policy(c['thinking_policy'])
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
@@ -96,10 +89,6 @@ def validate_config(c):
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
     elif c.get('interrupt_policy'):
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
-    for role in ('task', 'thinking', 'interrupt'):
-        if c.get(role+'_adapter'):
-            record = json.loads((local_path(c[role+'_adapter']).parent/'checkpoint.json').read_text())
-            require_world_checkpoint(record)
     read_algorithm(c['algorithm'], 1)
     e=json.loads(local_path(c['environment']).read_text())
     if e['server']['host'] != '127.0.0.1' or e['server']['port'] != 25575 or e['server']['username'] != 'AIMCThinking':
@@ -202,7 +191,6 @@ def stage_checkpoint(directory, c, contract):
     record = json.loads((directory/'checkpoint.json').read_text())
     if record.get('schema_version') != 2 or record.get('credit_assignment') != PPO_CREDIT_VERSION:
         raise ValueError('Stage initialization requires a complete decision-PPO checkpoint')
-    require_world_checkpoint(record)
     saved = record['config']
     if saved['role'] != c['role']:
         raise ValueError('Stage checkpoint belongs to a different role')

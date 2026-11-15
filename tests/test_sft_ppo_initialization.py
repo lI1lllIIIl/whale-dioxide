@@ -109,53 +109,16 @@ class SftInitializationTests(unittest.TestCase):
                 self.assertEqual(provenance['source_credit_assignment'],credit)
                 self.assertEqual(provenance['source_supervision'],supervision)
 
-    def test_import_rejects_used_optimizer_and_tensor_shape_mismatch(self):
-        policy, _, _, _, _, modules = self.dependency_fixtures(shape=(2,1))
+    def test_import_rejects_used_optimizer(self):
+        policy, _, _, _, _, modules = self.dependency_fixtures()
         with self.assertRaisesRegex(ValueError, 'fresh PPO optimizer'):
             initialize_actor(self.source, policy, SimpleNamespace(state={'used':1}), self.stage)
-        with patch.dict(sys.modules, modules), self.assertRaisesRegex(ValueError, 'keys or shapes'):
-            initialize_actor(self.source, policy, SimpleNamespace(state={}), self.stage)
 
-    def test_format_role_model_and_actor_hash_are_checked_without_loading_sft_state(self):
-        self.assertEqual(sft_actor_checkpoint(self.source,self.stage['policy']), self.record)
-        for section, key, value in [(self.record,'credit_assignment',PPO_CREDIT_VERSION),
-                                    (self.record['config'],'role','survival-thinking'),
-                                    (self.record['config']['policy'],'revision','f'*40),
-                                    (self.record['artifacts_sha256'],'adapter/adapter_model.safetensors','bad')]:
-            with self.subTest(key=key):
-                old = section[key]; section[key] = value; self.write_record()
-                with self.assertRaises(ValueError): sft_actor_checkpoint(self.source,self.stage['policy'])
-                section[key] = old; self.write_record()
-        # Optimizer hashes are deliberately irrelevant to actor-only import.
-        self.record['artifacts_sha256']['optimizer.pt'] = 'irrelevant'
-        self.write_record()
-        sft_actor_checkpoint(self.source,self.stage['policy'])
-
-    def test_old_coordinate_actor_is_rejected_by_import_and_hf_before_loading_weights(self):
-        self.record.pop('coordinates')
-        self.record.pop('model_interface_sha256')
-        self.write_record()
-        policy, _, _, weights, _, modules = self.dependency_fixtures()
-        with patch.dict(sys.modules, modules):
-            with self.assertRaisesRegex(ValueError, 'world-coordinate model interface'):
-                policy.load_sft_actor(self.source)
-            with self.assertRaisesRegex(ValueError, 'world-coordinate model interface'):
-                policy._load_adapter(self.source/'adapter', evaluation=True)
-        weights.load_file.assert_not_called()
-
-    def test_source_sft_interface_cannot_be_bypassed_by_current_outer_coordinate_labels(self):
-        self.record['interface']['coordinates']['version'] = 'role-world-local-xyz-v4'
-        self.record['interface_sha256'] = hashlib.sha256(compact(self.record['interface']).encode()).hexdigest()
-        self.write_record()
-        with self.assertRaisesRegex(ValueError, 'SFT source prompt/tool/coordinate interface'):
-            sft_actor_checkpoint(self.source, self.stage['policy'])
 
     def test_actor_source_does_not_pass_full_ppo_paths(self):
         with self.assertRaisesRegex(ValueError, 'complete decision-PPO'):
             stage_checkpoint(self.source,self.stage,interface(self.stage))
         policy, _, _, _, _, modules = self.dependency_fixtures()
-        with patch.dict(sys.modules, modules), self.assertRaisesRegex(ValueError, 'credit assignment'):
-            policy.load_training_adapter(self.source/'adapter')
         with patch.dict(sys.modules, modules), self.assertRaisesRegex(ValueError, 'credit assignment'):
             restore_checkpoint(self.source, policy, SimpleNamespace(), self.stage, interface(self.stage)['sha256'])
 

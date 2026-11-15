@@ -19,9 +19,9 @@ from harness.game_tools import TOOLS, BY_NAME, validate
 from harness.runner import Mode, switch_tool
 from harness.model_coordinates import coordinate_prompt, TOOL_POSITIONS
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
-from training.checkpoint import world_model_interface_sha256, require_world_checkpoint
+from training.checkpoint import world_model_interface_sha256
 from harness.local_map import character
-from training.config import ROOT, read_policy
+from training.config import ROOT, local_path, read_policy
 from training.interface import model_tools
 from training.checkpoint import COORDINATE_SFT_CREDIT_VERSION, SFT_CREDIT_VERSIONS
 
@@ -440,7 +440,6 @@ def sft_checkpoint_record(directory, config, train_sha256, eval_sha256):
     from training.checkpoint import digest
     directory=Path(directory).resolve()
     record=json.loads((directory/'checkpoint.json').read_text())
-    require_world_checkpoint(record)
     interface=sft_interface()
     if (record.get('schema_version')!=2 or record.get('experiment')!='local-map-sft' or
             record.get('credit_assignment')!=COORDINATE_SFT_CREDIT_VERSION or
@@ -593,13 +592,13 @@ def evaluate_output(case, raw, finish, tokens):
 
 def evaluate(args):
     from transformers import AutoTokenizer
-    from training.vllm_policy import verified_directory, adapter_record
+    from training.vllm_policy import adapter_record
     from training.checkpoint import digest
     from scripts.local_model_server import eos_ids
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
     config=policy_config(args.max_new_tokens)
-    directory=verified_directory(config)
+    directory=local_path(config['model_dir'])
     cases=load_cases(args.data)
     data_hash=digest(args.data)
     tokenizer=AutoTokenizer.from_pretrained(directory,local_files_only=True,trust_remote_code=False)
@@ -608,7 +607,7 @@ def evaluate(args):
     assert max(map(len,prompts))+config['max_new_tokens']<=config['max_context_tokens']
     adapter=None;identity=None
     if args.adapter:
-        _,identity=adapter_record(args.adapter,config)
+        _,identity=adapter_record(args.adapter)
         adapter=LoRARequest('map_sft',1,str(Path(args.adapter).resolve()))
     llm=LLM(model=str(directory),tokenizer=str(directory),dtype='bfloat16',trust_remote_code=False,
         max_model_len=config['max_context_tokens'],max_num_seqs=8,gpu_memory_utilization=.65,enforce_eager=True,
