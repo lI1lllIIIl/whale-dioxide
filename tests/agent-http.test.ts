@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
+import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import { Vec3 } from 'vec3'
 import type { Bot } from 'mineflayer'
 import { readConfig } from '../src/config.ts'
 import { AgentAdvancements } from '../src/environment/http-advancements.ts'
+import { AgentActions } from '../src/environment/http-actions.ts'
 import { AgentEvents, getEntities, itemPayload } from '../src/environment/http-observe.ts'
 import { createAgentHttpServer } from '../src/environment/http.ts'
 import { MineflayerGame } from '../src/environment/mineflayer.ts'
@@ -263,6 +265,75 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
 })
 
 // Offline block/inventory packets and pathfinder outcomes. No live server.
+// Use prismarine-world's actual shape raycaster rather than mocking visibility.
+function approachFixture(target: Vec3, feet = new Vec3(-212.5, 71, -298.5), obstacles: Vec3[] = []) {
+  const World = createRequire(import.meta.url)('prismarine-world')('1.21.1')
+  const world = new World(null).sync
+  const solid = [target, ...obstacles]
+  world.getBlock = (point: Vec3) => ({ position: point.floored(),
+    shapes: solid.some(p => p.equals(point.floored())) ? [[0, 0, 0, 1, 1, 1]] : [] })
+  const bot = Object.assign(new EventEmitter(), {
+    entity: { position: feet, eyeHeight: 1.62 }, world,
+    blockAt: (point: Vec3) => ({ name: 'oak_log', position: point.floored() }),
+    canDigBlock: () => true,
+    pathfinder: { goto: async (_goal: any): Promise<void> => { throw new Error('No route') } },
+  })
+  const game = Object.assign(Object.create(MineflayerGame.prototype), {
+    bot, signal: new AbortController().signal,
+  }) as MineflayerGame
+  return { actions: new AgentActions(game), bot }
+}
+
+test('block approach accepts the visible overhead rollout log without moving', async () => {
+  const target = new Vec3(-213, 74, -299)
+  const { actions, bot } = approachFixture(target)
+  bot.pathfinder.goto = async () => { assert.fail('A visible log in reach needs no approach') }
+  assert.equal((await actions.approachBlock(target, new AbortController().signal)).name, 'oak_log')
+})
+
+test('block approach rejects occluded and distant targets even if canDigBlock would accept', async () => {
+  const feet = new Vec3(.5, 64, .5)
+  for (const [target, obstacles] of [
+    [new Vec3(3, 65, 0), [new Vec3(1, 65, 0)]],
+    [new Vec3(7, 65, 0), []],
+  ] as [Vec3, Vec3[]][]) {
+    const { actions } = approachFixture(target, feet, obstacles)
+    await assert.rejects(actions.approachBlock(target, new AbortController().signal),
+      (error: unknown) => error instanceof ActionError && error.code === 'path_not_found')
+  }
+})
+
+test('block approach searches using visible eye geometry at candidate feet cells', async () => {
+  const target = new Vec3(-213, 74, -299)
+  const { actions, bot } = approachFixture(target, new Vec3(-220.5, 71, -298.5))
+  bot.pathfinder.goto = async goal => {
+    assert.equal(goal.isEnd(bot.entity.position.floored()), false)
+    const arrival = new Vec3(-212.5, 71, -298.5)
+    assert.equal(goal.isEnd(arrival.floored()), true)
+    bot.entity.position = arrival
+  }
+  await actions.approachBlock(target, new AbortController().signal)
+})
+
+test('block approach rechecks actual fractional eyes after the pathfinder reaches a feet cell', async () => {
+  const target = new Vec3(-4, 65, 0)
+  const { actions, bot } = approachFixture(target, new Vec3(10.5, 64, .5))
+  bot.pathfinder.goto = async goal => {
+    // The node center meets the goal, but the actual position is farther away.
+    bot.entity.position = new Vec3(.99, 64, .01)
+    assert.equal(goal.isEnd(bot.entity.position.floored()), true)
+  }
+  await assert.rejects(actions.approachBlock(target, new AbortController().signal),
+    (error: unknown) => error instanceof ActionError && error.code === 'out_of_reach')
+})
+
+test('block approach preserves cancellation even when the target is already visible', async () => {
+  const target = new Vec3(-213, 74, -299)
+  const { actions } = approachFixture(target)
+  const reason = new ActionError('interrupted', 'Stopped')
+  await assert.rejects(actions.approachBlock(target, AbortSignal.abort(reason)), error => error === reason)
+})
+
 function digFixture() {
   const target = new Vec3(2, 64, 1)
   const block = { name: 'oak_log', type: 1, position: target, diggable: true, drops: [1], canHarvest: () => true }

@@ -24,3 +24,4 @@ coverage/
 /dist/
 *.log
 wandb/
+.codeabs/

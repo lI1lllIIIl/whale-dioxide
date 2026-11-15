@@ -4,11 +4,12 @@ import pathfinder from 'mineflayer-pathfinder'
 import { Vec3 } from 'vec3'
 import { ActionError } from '../runtime/errors.ts'
 import type { MineflayerGame } from './mineflayer.ts'
+import { GoalVisibleBlock } from './block-goal.ts'
 import { arrowSolution, crossbowState } from './ranged.ts'
 import { effects, itemPayload, vehicle } from './http-observe.ts'
 import { air, badArgs, isObject, name, number, pos, position, round, type Body } from './http-values.ts'
 
-const { Goal, GoalNear, GoalNearXZ, GoalFollow, GoalLookAtBlock } = pathfinder.goals
+const { Goal, GoalNear, GoalNearXZ, GoalFollow } = pathfinder.goals
 const destinations = ['hand', 'off-hand', 'head', 'torso', 'legs', 'feet'] as const
 const faces = ['up', 'down', 'north', 'south', 'east', 'west']
 const directions = [new Vec3(0, 1, 0), new Vec3(0, -1, 0), new Vec3(0, 0, -1), new Vec3(0, 0, 1), new Vec3(1, 0, 0), new Vec3(-1, 0, 0)]
@@ -66,10 +67,15 @@ export class AgentActions {
   }
 
   async approachBlock(point: Vec3, signal: AbortSignal) {
+    this.check(signal)
     const block = this.bot.blockAt(point)
     if (!block) throw new ActionError('not_loaded', 'The target chunk is not loaded')
-    const goal = new GoalLookAtBlock(point.floored(), this.bot.world, { reach: 4 })
-    if (!goal.isEnd(this.bot.entity.position.floored() as unknown as Parameters<typeof goal.isEnd>[0])) await this.go(goal, signal)
+    const entity = this.bot.entity
+    const eyeHeight = 'eyeHeight' in entity && typeof entity.eyeHeight === 'number' ? entity.eyeHeight : 1.62
+    const goal = new GoalVisibleBlock(point.floored(), this.bot.world, { reach: 4, entityHeight: eyeHeight })
+    if (!goal.visibleFrom(this.bot.entity.position)) await this.go(goal, signal)
+    this.check(signal)
+    if (!goal.visibleFrom(this.bot.entity.position)) throw new ActionError('out_of_reach', 'No target face is visible within reach')
     return this.game.blockInReach(point.floored())
   }
 

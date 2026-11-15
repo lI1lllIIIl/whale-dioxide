@@ -1,4 +1,5 @@
 """Regression coverage for model-tool adapters versus Agent API v1.3 inputs."""
+import asyncio
 import copy
 import importlib.util
 import json
@@ -10,7 +11,7 @@ from harness.game_tools import TOOLS, execute, validate
 from harness.game import GameClient
 from harness.context import compact_turn
 from harness.model import ChatModel
-from harness.runner import HarnessError
+from harness.runner import HarnessError, TransportError
 from scripts.local_model_server import parse_tools
 
 
@@ -188,9 +189,9 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         for responses,code,gains,dug in [
                 ([unknown],'unknown_block',{},0),
                 ([dict(blocks=[])],'no_candidates',{},0),
-                ([candidates,dict(gained=dict(oak_log=1)),blocked],'path_not_found',dict(oak_log=1),1),
-                ([candidates,pickup],'goal_not_reached',{},1),
-                ([candidates,HarnessError('undiggable','Cannot dig')],'undiggable',{},0),
+                ([candidates,dict(gained=dict(oak_log=1)),blocked],'insufficient_drops',dict(oak_log=1),1),
+                ([dict(blocks=candidates['blocks'][:1]),pickup],'insufficient_drops',{},1),
+                ([dict(blocks=candidates['blocks'][:1]),HarnessError('undiggable','Cannot dig')],'insufficient_drops',{},0),
                 ([candidates,dict(gained={}),dict(gained={})],'insufficient_drops',{},2)]:
             game=SimpleNamespace(_post=AsyncMock(side_effect=responses))
             with self.subTest(code=code),self.assertRaises(HarnessError) as caught:
@@ -212,10 +213,13 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
                 game = GameClient(None,None,transport,'http://127.0.0.1:8080/api/v1')
                 result=await game._step('collect','collect_blocks',dict(block='oak_log',count=4,radius=4))
                 self.assertEqual(result['status'],'failed')
-                self.assertEqual(result['error']['code'],'goal_not_reached')
+                self.assertEqual(result['error']['code'],'insufficient_drops')
                 self.assertEqual(result['error']['details']['gained'],expected)
                 self.assertEqual(result['error']['details']['blocks_dug'],2)
-                self.assertEqual(result['error']['details']['incomplete_stage'],'pickup')
+                failure=result['error']['details']['candidate_failures'][0]
+                self.assertEqual(failure['code'],'goal_not_reached')
+                self.assertEqual(failure['details']['incomplete_stage'],'pickup')
+                self.assertEqual(failure['details']['gained'],partial)
                 retained=compact_turn([dict(role='tool',tool_call_id='collect',content=json.dumps(result))])
                 self.assertEqual(json.loads(retained[0]['content'])['error']['details'],result['error']['details'])
                 self.assertEqual(transport.request.await_count,3)
@@ -225,6 +229,89 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
             dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])]), dict(dug='oak_log',gained=dict(oak_log=2))]))
         result=await execute(game,'collect_blocks',dict(block='oak_log',count=2,radius=4))
         self.assertEqual(result,dict(block='oak_log',gained=dict(oak_log=2),blocks_dug=1))
+        self.assertEqual(game._post.await_count,2)
+
+    async def test_collection_skips_failed_candidate_and_tries_the_next_once(self):
+        blocked=HarnessError('path_not_found','No route')
+        blocked.details=dict(navigation=dict(reachability='undetermined'))
+        game=SimpleNamespace(_post=AsyncMock(side_effect=[
+            dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])]), blocked,
+            dict(dug='oak_log',gained=dict(oak_log=1))]))
+        result=await execute(game,'collect_blocks',dict(block='oak_log',count=1,radius=4))
+        self.assertEqual(result['gained'],dict(oak_log=1))
+        self.assertEqual(result['blocks_dug'],1)
+        self.assertEqual(result['candidate_failures'],[dict(position=dict(x=1,y=64,z=0),
+            code='path_not_found',message='No route',details=blocked.details)])
+        self.assertEqual([call.kwargs['pos'] for call in game._post.await_args_list[1:]],[[1,64,0],[2,64,0]])
+
+    async def test_collection_retains_partial_dig_and_gains_once_while_continuing(self):
+        pickup=HarnessError('effect_unconfirmed','Pickup did not complete')
+        pickup.details=dict(dug='oak_log',gained=dict(oak_log=1,stick=2),incomplete_stage='pickup')
+        game=SimpleNamespace(_post=AsyncMock(side_effect=[
+            dict(blocks=[dict(pos=[x,64,0]) for x in range(4)]),
+            dict(dug='oak_log',gained=dict(oak_log=1)),pickup,
+            dict(dug='oak_log',gained=dict(oak_log=1))]))
+        result=await execute(game,'collect_blocks',dict(block='oak_log',count=3,radius=4))
+        self.assertEqual(result['gained'],dict(oak_log=3,stick=2))
+        self.assertEqual(result['blocks_dug'],3)
+        self.assertEqual(result['candidate_failures'][0]['details']['gained'],dict(oak_log=1,stick=2))
+        self.assertEqual(game._post.await_count,4)
+
+    async def test_collection_stops_when_failed_dig_partial_gains_already_meet_count(self):
+        pickup=HarnessError('goal_not_reached','Pickup movement incomplete')
+        pickup.details=dict(dug='oak_log',gained=dict(oak_log=2),incomplete_stage='pickup')
+        game=SimpleNamespace(_post=AsyncMock(side_effect=[
+            dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])]),pickup]))
+        result=await execute(game,'collect_blocks',dict(block='oak_log',count=2,radius=4))
+        self.assertEqual(result['gained'],dict(oak_log=2))
+        self.assertEqual(result['blocks_dug'],1)
+        self.assertEqual(result['candidate_failures'][0]['details']['incomplete_stage'],'pickup')
+        self.assertEqual(game._post.await_count,2)
+
+    async def test_collection_fatal_errors_propagate_with_confirmed_partials_without_more_digs(self):
+        for error_type,code in [(HarnessError,code) for code in (
+                'interrupted','dead','death','damage','timeout','run_budget','world_time_budget','execution_error')
+                ]+[(TransportError,'game_transport'),(TransportError,'path_not_found')]:
+            with self.subTest(code=code,error_type=error_type):
+                error=error_type(code,'Stop immediately')
+                error.details=dict(dug='oak_log',gained=dict(oak_log=1),incomplete_stage='pickup')
+                game=SimpleNamespace(_post=AsyncMock(side_effect=[
+                    dict(blocks=[dict(pos=[x,64,0]) for x in range(3)]),
+                    dict(dug='oak_log',gained=dict(oak_log=1)),error]))
+                with self.assertRaises(error_type) as caught:
+                    await execute(game,'collect_blocks',dict(block='oak_log',count=2,radius=4))
+                self.assertIs(caught.exception,error)
+                self.assertEqual(error.details['gained'],dict(oak_log=2))
+                self.assertEqual(error.details['blocks_dug'],2)
+                self.assertEqual(game._post.await_count,3)
+
+    async def test_collection_exhausts_one_bounded_candidate_list_with_original_failure_details(self):
+        codes=['path_not_found','out_of_reach','target_too_far','goal_not_reached',
+               'nothing_to_dig','undiggable','not_loaded']
+        errors=[]
+        for code in codes:
+            error=HarnessError(code,code+' detail')
+            error.details=dict(candidate_marker=code)
+            errors.append(error)
+        game=SimpleNamespace(_post=AsyncMock(side_effect=[
+            dict(blocks=[dict(pos=[i,64,0]) for i in range(len(codes))]),*errors]))
+        with self.assertRaises(HarnessError) as caught:
+            await execute(game,'collect_blocks',dict(block='oak_log',count=1,radius=4))
+        self.assertEqual(caught.exception.code,'insufficient_drops')
+        details=caught.exception.details
+        self.assertEqual(details['gained'],{})
+        self.assertEqual(details['blocks_dug'],0)
+        self.assertEqual([failure['code'] for failure in details['candidate_failures']],codes)
+        self.assertEqual([failure['details']['candidate_marker'] for failure in details['candidate_failures']],codes)
+        game._post.assert_any_await('/find_blocks',types=['oak_log'],radius=4,limit=32)
+        self.assertEqual(game._post.await_count,1+len(codes))
+
+    async def test_collection_does_not_swallow_task_cancellation(self):
+        error=asyncio.CancelledError()
+        game=SimpleNamespace(_post=AsyncMock(side_effect=[
+            dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])]),error]))
+        with self.assertRaises(asyncio.CancelledError):
+            await execute(game,'collect_blocks',dict(block='oak_log',count=2,radius=4))
         self.assertEqual(game._post.await_count,2)
 
 

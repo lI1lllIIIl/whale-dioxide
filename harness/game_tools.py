@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from math import isfinite
 import asyncio
 import time
-from .runner import HarnessError
+from .runner import HarnessError, TransportError
 
 
 def obj(**properties):
@@ -38,7 +38,7 @@ def tool(name, description, *, required=None, **parameters):
     for field in ('position', 'reference_position', 'furnace_position'):
         if field in schema['properties']:
             schema['properties'][field] = {**schema['properties'][field],
-                'description': ('Absolute world xz or xyz in the current observation dimension; omit y to leave height unconstrained.'
+                'description': ('Player feet destination in absolute world xz or xyz in the current observation dimension; omit y to leave height unconstrained.'
                                 if name == 'navigate' else
                                 'Absolute world xyz in the current observation dimension; copy observed positions directly.')}
     return dict(name=name, description=description, parameters=schema)
@@ -48,11 +48,11 @@ TOOLS = [
     tool('observe', 'Read status, inventory and nearby entities.'),
     tool('inspect_inventory', 'Read inventory stacks, equipment, durability and available space.'),
     tool('inspect_block', 'Read the actual registry name and properties of one block at an integer world xyz position.', position=POSITION),
-    tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Returns absolute world positions to copy directly into navigation, inspection or digging. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
-    tool('navigate', 'Move within distance 1 of an integer world target via the pathfinder. Provide xyz for a 3D goal, or omit y for a horizontal xz goal at any height. Copy known find_blocks positions directly. Arrival does not confirm dig/interact reach or item pickup.',
+    tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Returns absolute world block positions for inspection, digging or interaction; these are not player feet destinations. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
+    tool('navigate', 'Move the player feet within distance 1 of an integer world destination via the pathfinder. Provide xyz for a 3D feet goal, or omit y for a horizontal xz goal at any height. A block position from find_blocks is not a standing position. Use dig_block, collect_blocks or interact to approach block targets. Horizontal arrival does not confirm dig/interact reach or item pickup.',
          required=['position'], position=NAV_POSITION, **ACTION_OPTIONS),
-    tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or candidates run out.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
-    tool('dig_block', 'Dig one block; collect drops by default. Returns actual gains and tool warnings.',
+    tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or the bounded candidate list runs out. Skips recoverable candidate failures and reports their details with confirmed gains; cancellation, death and timeouts stop the call.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
+    tool('dig_block', 'Approach and dig one block at its world xyz; collect drops by default. Returns actual gains and tool warnings.',
          required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
     tool('craft', 'Craft at least count new items; locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
     tool('place_block', 'Place in the cell at reference_position + face; selects valid support.', item=ITEM, reference_position=POSITION, face=choices(*FACES)),
@@ -63,7 +63,7 @@ TOOLS = [
          source=choices('hand', 'off-hand'),
          ms={**integer(1, 10_000), 'description': 'Hold time (ms): shield, spyglass, goat horn.'},
          **ACTION_OPTIONS),
-    tool('interact', 'Interact with a block at a coordinate. Use container tools for storage windows.', position=POSITION),
+    tool('interact', 'Approach and interact with a block at its world xyz. Use container tools for storage windows.', position=POSITION),
     tool('inspect_container', 'Approach and open a chest, barrel or furnace; read contents and furnace progress.', position=POSITION),
     tool('transfer_container_item', 'Deposit/withdraw named items. Section defaults to storage; furnaces use input/fuel/output. Inspect first; output allows withdrawal only.',
          required=['position', 'direction', 'item', 'count'], position=POSITION, direction=choices('deposit', 'withdraw'),
@@ -222,15 +222,20 @@ DROP_ITEMS = {
 async def collect(post, args):
     block = args['block']
     drops = DROP_ITEMS.get(block, (block,))
-    gained, dug = {}, 0
+    gained, dug, failures = {}, 0, []
+
+    def progress():
+        return {'gained': dict(gained), 'blocks_dug': dug,
+                **({'candidate_failures': list(failures)} if failures else {})}
+
     try:
         found = await post('/find_blocks', types=[block], radius=args['radius'], limit=32)
     except HarnessError as error:
-        error.details = {**getattr(error, 'details', {}), 'gained': gained, 'blocks_dug': dug}
+        error.details = {**getattr(error, 'details', {}), **progress()}
         raise
     if not found['blocks']:
         error = HarnessError('no_candidates', 'No exposed candidates found for this registry block name in the search radius')
-        error.details = {'gained': gained, 'blocks_dug': dug}
+        error.details = progress()
         raise error
     for candidate in found['blocks']:
         try:
@@ -241,15 +246,25 @@ async def collect(post, args):
                 dug += 1
                 for item, amount in partial.get('gained', {}).items():
                     gained[item] = gained.get(item, 0) + amount
-            error.details = {**partial, 'gained': gained, 'blocks_dug': dug}
-            raise
-        dug += 1
-        for item, count in result['gained'].items():
-            gained[item] = gained.get(item, 0) + count
+            # Only candidate-local failures are recoverable. In particular, never
+            # retry a timeout, cancellation, death or an uncertain transport result.
+            recoverable = error.code in {
+                'path_not_found', 'out_of_reach', 'target_too_far', 'goal_not_reached',
+                'nothing_to_dig', 'undiggable', 'not_loaded',
+            } or (error.code == 'effect_unconfirmed' and partial.get('incomplete_stage') == 'pickup')
+            if isinstance(error, TransportError) or partial.get('interrupted_by') or not recoverable:
+                error.details = {**partial, **progress()}
+                raise
+            failures.append({'position': point(candidate['pos']), 'code': error.code,
+                             'message': str(error), 'details': partial})
+        else:
+            dug += 1
+            for item, count in result['gained'].items():
+                gained[item] = gained.get(item, 0) + count
         if sum(gained.get(item, 0) for item in drops) >= args['count']:
-            return {'block': block, 'gained': gained, 'blocks_dug': dug}
+            return {'block': block, **progress()}
     error = HarnessError('insufficient_drops', 'Candidate budget exhausted before collecting the requested drops')
-    error.details = {'gained': gained, 'blocks_dug': dug}
+    error.details = progress()
     raise error
 
 
