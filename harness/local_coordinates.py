@@ -1,4 +1,4 @@
-"""Local model I/O over canonical world-coordinate harness messages."""
+"""Role-specific model I/O over canonical world-coordinate harness messages."""
 import copy
 import hashlib
 import json
@@ -21,15 +21,16 @@ TOOL_POSITIONS = {
 }
 
 
-def coordinate_prompt(prompt):
-    fragment = (Path(__file__).resolve().parents[1] / 'configs/harness/prompts/local-coordinates.txt').read_text().strip()
+def coordinate_prompt(prompt, mode='task'):
+    filename = 'world-coordinates.txt' if mode == 'thinking' else 'local-coordinates.txt'
+    fragment = (Path(__file__).resolve().parents[1] / 'configs/harness/prompts' / filename).read_text().strip()
     return prompt.rstrip() + '\n\n' + fragment
 
 
 def _point(value):
     if isinstance(value, (list, tuple)) and len(value) == 3:
         value = dict(zip(AXES, value))
-    _coordinates(value, block=False)
+    _coordinates(value, block=False, horizontal=True)
     return value
 
 
@@ -40,13 +41,15 @@ def _dimension_key(field):
 class DecisionCoordinates:
     """One decision's frame and references, reconstructed from its raw messages.
 
-    Canonical history and pending requests remain in world coordinates. Only
-    the messages passed to a model and its native response use local positions.
+    Canonical history and pending requests remain in world coordinates.
+    Thinking sees world positions; Task and Interrupt see local positions.
     Foreign locations remain private world positions and have opaque references
     in model input; references can be copied into structured handoffs.
     """
-    def __init__(self, messages):
+    def __init__(self, messages, mode='task'):
         self.raw_messages = messages
+        self.mode = mode
+        self.local = mode != 'thinking'
         self.observation = None
         for message in reversed(messages):
             if message.get('role') != 'user':
@@ -90,17 +93,16 @@ class DecisionCoordinates:
                 if _point(item) == _point(value['position']):
                     continue
             if key in POSITION_FIELDS and item is not None:
-                horizontal = isinstance(item, dict) and set(item) == {'x', 'z'}
-                point = _point({**item, 'y': 0} if horizontal else item)
-                stored = {axis: point[axis] for axis in ('x', 'z')} if horizontal else point
+                point = _point(item)
                 location_dimension = value.get(_dimension_key(key), dimension)
-                if location_dimension != self.frame.dimension:
-                    result[key + '_ref'] = self._reference(location_dimension, stored)
+                if not self.local:
+                    result[key] = copy.deepcopy(item)
+                elif location_dimension != self.frame.dimension:
+                    result[key + '_ref'] = self._reference(location_dimension, point)
                     result[_dimension_key(key)] = location_dimension
                 else:
-                    local = self.frame.to_local(point)
-                    result[key] = ({axis: local[axis] for axis in ('x', 'z')} if horizontal else
-                                   list(local.values()) if isinstance(item, (list, tuple)) else local)
+                    local = self.frame.to_local(point, horizontal=True)
+                    result[key] = list(local.values()) if isinstance(item, (list, tuple)) else local
             elif key in JSON_FIELDS and isinstance(item, str):
                 try:
                     decoded = json.loads(item)
@@ -128,7 +130,14 @@ class DecisionCoordinates:
                 except (ValueError, TypeError):
                     pass
                 else:
-                    message['content'] = json.dumps(self.project(content, dimension), ensure_ascii=False, separators=(',', ':'))
+                    projected = self.project(content, dimension)
+                    if (self.mode == 'task' and isinstance(content, dict)
+                            and content.get('kind') == 'observation'
+                            and isinstance(content.get('state'), dict)
+                            and 'position' in content['state']):
+                        # Preserve this observation's own world position, including in history.
+                        projected['state']['global_position'] = copy.deepcopy(content['state']['position'])
+                    message['content'] = json.dumps(projected, ensure_ascii=False, separators=(',', ':'))
             messages.append(message)
         return messages
 
@@ -156,9 +165,9 @@ class DecisionCoordinates:
                 result[field] = copy.deepcopy(location['position'])
                 result[_dimension_key(field)] = location['dimension']
             elif key in POSITION_FIELDS and item is not None:
-                if value.get(_dimension_key(key), dimension) != self.frame.dimension:
+                if self.local and value.get(_dimension_key(key), dimension) != self.frame.dimension:
                     raise ValueError('Use a location reference for a different dimension')
-                point = self.frame.to_world(_point(item))
+                point = self.frame.to_world(_point(item), horizontal=True) if self.local else _point(item)
                 result[key] = list(point.values()) if isinstance(item, (list, tuple)) else point
             elif key in JSON_FIELDS and isinstance(item, str):
                 try:
@@ -180,6 +189,8 @@ class DecisionCoordinates:
                 raise ValueError('Tool arguments must be an object')
             name = call['function']['name']
             payload_chars = len(args['payload']) if name == 'switch_mode' and isinstance(args.get('payload'), str) else None
+            if name == 'switch_mode' and not self.local and args.get('mode') == 'task' and args.get('payload') is None:
+                raise ValueError('Thinking to Task requires a structured contract with target_position or explicit null')
             if name == 'switch_mode' and args.get('payload') is not None:
                 try:
                     payload = json.loads(args['payload'])
@@ -187,6 +198,9 @@ class DecisionCoordinates:
                     raise ValueError('Handoff payload must be a JSON object with structured locations') from error
                 if not isinstance(payload, dict):
                     raise ValueError('Handoff payload must be a JSON object')
+                if not self.local and args.get('mode') == 'task':
+                    from .task_conditions import validate_task_handoff
+                    validate_task_handoff(payload)
                 payload = self._handoff(payload)
                 payload['_coordinate_dimension'] = payload.get('dimension', self.frame.dimension)
                 args['payload'] = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
@@ -208,10 +222,10 @@ class DecisionCoordinates:
 
 
 def model_request(messages, *, log, mode, turn):
-    decision = DecisionCoordinates(messages)
+    decision = DecisionCoordinates(messages, mode=mode)
     local = decision.messages()
     log('harness_model_request_local', dict(mode=mode, turn=turn, messages=copy.deepcopy(local),
-        coordinate_version=COORDINATE_VERSION))
+        coordinate_version=COORDINATE_VERSION, coordinate_space='local' if decision.local else 'world'))
     return decision, local
 
 
@@ -235,5 +249,5 @@ class LocalCoordinateModel:
         decision, local = model_request(messages, log=self.log, mode=self.mode, turn=None)
         reply = await self.model.complete(local, tools)
         self.log('harness_model_response_local', dict(mode=self.mode, reply=copy.deepcopy(reply),
-            coordinate_version=COORDINATE_VERSION))
+            coordinate_version=COORDINATE_VERSION, coordinate_space='local' if decision.local else 'world'))
         return {**reply, 'message': resolve_model_message(decision, reply['message'])}

@@ -9,8 +9,9 @@ import math
 import time
 import uuid
 
-from harness.runner import ControllerTransition, HarnessError, HarnessState, Mode, run_harness
+from harness.runner import ControllerTransition, HarnessError, HarnessState, Mode, TransportError, run_harness, validate_message
 from harness.local_coordinates import model_request, resolve_model_message
+from harness.task_conditions import evaluate_conditions, payload_conditions
 from .interface import model_tools
 
 
@@ -40,9 +41,74 @@ class GameClock:
 
 
 class TaskLifecycle:
-    def __init__(self, clock, max_decisions=64, max_seconds=600):
+    def __init__(self, clock, max_decisions=64, max_seconds=600, *, on_finish=None, unassigned_evidence=None):
         self.clock, self.max_decisions, self.max_seconds = clock, max_decisions, max_seconds
         self.current = None
+        self.records, self.raw_progress_events = [], []
+        self.inventory_high_water = None
+        self.pending_death = False
+        self.on_finish, self.unassigned_evidence = on_finish, unassigned_evidence
+
+    def finish(self, end_kind, reason, *, normal_return=False):
+        task = self.current
+        if not task or 'end_kind' in task:
+            return
+        task.update(status='returned', end_kind=end_kind, end_reason=reason,
+                    return_reason=reason, normal_return=normal_return,
+                    ended_game_seconds=self.clock.now(),
+                    elapsed_game_seconds=max(0., self.clock.now()-task['started_game_seconds']),
+                    reward_status='pending_external_score')
+        self.records.append(copy.deepcopy(task))
+        if self.on_finish: self.on_finish(task)
+
+    def record_evidence(self, source, contribution_id, fact):
+        """Register a grounded contribution; this does not assign it a score."""
+        if source not in ('observation', 'tool_result', 'progress_event') or not isinstance(contribution_id, str) or not contribution_id:
+            raise ValueError('Invalid environment evidence source or contribution ID')
+        if not isinstance(fact, dict) or not fact:
+            raise ValueError('Environment evidence requires a fact object')
+        json.dumps(fact, allow_nan=False)
+        if self.current is None or 'end_kind' in self.current:
+            if self.unassigned_evidence: self.unassigned_evidence(source, contribution_id, fact)
+            return
+        self.current['environment_evidence'].append(dict(evidence_id=uuid.uuid4().hex,
+            contribution_id=contribution_id, task_id=self.current['task_id'], source=source,
+            fact=copy.deepcopy(fact)))
+
+    def observe(self, observation):
+        if not isinstance(observation, dict):
+            return
+        task = self.current
+        if task and 'end_kind' not in task:
+            task.setdefault('initial_observation', copy.deepcopy(observation))
+            task['final_observation'] = copy.deepcopy(observation)
+            task['progress'] = {k: copy.deepcopy(observation[k]) for k in
+                               ('inventory', 'position', 'health', 'dimension') if k in observation}
+            task['condition_assessment'] = evaluate_conditions(task['success_conditions'], observation)
+        inventory = observation.get('inventory')
+        if self.pending_death:
+            self.pending_death = False
+            self.finish('death', 'death')
+        if not isinstance(inventory, dict) or any(not isinstance(name, str) or
+                type(count) is not int or count < 0 for name, count in inventory.items()):
+            return
+        if self.inventory_high_water is None:
+            self.inventory_high_water = copy.deepcopy(inventory)
+            return
+        for name, count in inventory.items():
+            previous = self.inventory_high_water.get(name, 0)
+            for unit in range(previous+1, count+1):
+                self.record_evidence('observation', f'inventory:{name}:{unit}',
+                    dict(item=name, inventory_high_water=unit))
+            self.inventory_high_water[name] = max(previous, count)
+
+    def progress_events(self, events):
+        self.raw_progress_events.extend(copy.deepcopy(events))
+        for event in events:
+            if event.get('kind') == 'milestone':
+                self.record_evidence('progress_event', 'milestone:'+event['id'], event)
+            elif event.get('kind') == 'death' and event.get('component') == 'base':
+                self.pending_death = True
 
     def transition(self, event):
         source, target = event['from'], event['to']
@@ -52,11 +118,18 @@ class TaskLifecycle:
                 return
             self.current = dict(task_id=uuid.uuid4().hex, contract=event['payload'], status='active',
                 started_game_seconds=self.clock.now(), decisions=0, progress={}, last_results=[],
-                max_decisions=self.max_decisions, max_seconds=self.max_seconds)
+                max_decisions=self.max_decisions, max_seconds=self.max_seconds,
+                assignment_id=uuid.uuid4().hex, assigned_by_turn=event.get('turn'), assigned_by_mode=source,
+                success_conditions=payload_conditions(event['payload']), environment_evidence=[], environment_results=[],
+                condition_assessment=evaluate_conditions(payload_conditions(event['payload']), None))
             try: contract = json.loads(event['payload'])
             except (TypeError, ValueError): contract = {}
-            budget = contract.get('budget', {}) if isinstance(contract, dict) else {}
-            if isinstance(budget, dict):
+            # Older model handoffs used resources_limit. Honor both fields so
+            # a stated limit cannot silently fall back to the larger defaults.
+            for field in ('budget', 'resources_limit'):
+                budget = contract.get(field, {}) if isinstance(contract, dict) else {}
+                if not isinstance(budget, dict):
+                    continue
                 for name in ('max_decisions', 'max_seconds'):
                     requested = budget.get(name)
                     if type(requested) is int and requested > 0:
@@ -64,8 +137,14 @@ class TaskLifecycle:
         elif self.current and source == 'task' and target == 'interrupt':
             self.current['status'] = 'suspended'
         elif self.current and target == 'thinking' and source in ('task', 'interrupt'):
-            self.current.update(status='returned', return_reason=event.get('reason', 'model_handoff'),
-                                return_payload=event['payload'])
+            reason = event.get('reason', 'model_handoff')
+            exhausted = reason == 'task_budget_expired'
+            self.current['return_payload'] = event['payload']
+            if exhausted:
+                self.current['budget_limiter'] = ('decisions' if self.current['decisions'] >=
+                    self.current['max_decisions'] else 'time')
+            self.finish('budget_exhausted' if exhausted else 'returned', reason,
+                        normal_return=source == 'task' and not exhausted)
             # A model's outcome label is not environment-verified success.
 
     def expired(self):
@@ -83,7 +162,8 @@ class TaskLifecycle:
             try: value = json.loads(message['content'])
             except (TypeError, ValueError): continue
             if isinstance(value, dict) and value.get('kind') == 'observation':
-                value['logical_task'] = {k: copy.deepcopy(task[k]) for k in ('task_id', 'contract', 'status', 'progress')}
+                value['logical_task'] = {k: copy.deepcopy(task[k]) for k in
+                    ('task_id', 'contract', 'status', 'progress', 'condition_assessment')}
                 value['logical_task'].update(decisions=task['decisions'],
                     decisions_remaining=max(0, task['max_decisions']-task['decisions']),
                     seconds_remaining=max(0., task['max_seconds']-(self.clock.now()-task['started_game_seconds'])))
@@ -94,6 +174,7 @@ class TaskLifecycle:
     def record(self, result):
         if self.current and self.current['status'] in ('active', 'suspended'):
             self.current['last_results'] = [*self.current['last_results'], copy.deepcopy(result)][-8:]
+            self.current['environment_results'].append(copy.deepcopy(result))
 
 
 class FragmentCollector:
@@ -114,6 +195,12 @@ class FragmentCollector:
         self.generation_budget = generation_budget or (lambda: 110)
         self.reward, self.observation, self.progress = 0., None, None
         self.fragment, self.index, self.sample_index = None, 0, 0
+        self.world_episode_id = uuid.uuid4().hex
+        self.thinking_steps, self.decision_evidence, self.valid_prefix = [], [], None
+        self.behavior_versions = {m.value: p.version for m, p in policies.items()}
+        if self.mode == Mode.THINKING:
+            self.tasks.on_finish = self._retain_prefix
+            self.tasks.unassigned_evidence = self._decision_evidence
         self.world_done, self.stop_reason = False, None
         self.candidate = None
         self.base_log, self.base_progress = options.log, options.progress
@@ -124,7 +211,7 @@ class FragmentCollector:
             def __init__(self, mode): self.mode = mode
             async def complete(self, messages, tools):
                 return await owner.complete(self.mode, messages, tools)
-            def accept(self): owner.candidate = None
+            def accept(self): owner.accept_candidate()
             def discard(self): owner.discard_candidate()
 
         for name, config in options.modes.items():
@@ -132,28 +219,107 @@ class FragmentCollector:
         if options.interrupts and any(not callable(getattr(policy, 'sample_async', None)) for policy in policies.values()):
             raise ValueError('Interrupt-enabled collection requires cancellable async policies')
 
-    def discard_candidate(self):
+    def accept_candidate(self):
+        if self.candidate is not None:
+            sample = self.candidate[3]
+            if self.fragment['steps'] and self.fragment['steps'][-1]['sample'] is sample:
+                self.fragment['steps'][-1]['accepted'] = True
+        self.candidate = None
+
+    def _decision_evidence(self, source, contribution_id, fact):
+        if self.thinking_steps and self.thinking_steps[-1].get('accepted'):
+            self.decision_evidence.append(dict(evidence_id=uuid.uuid4().hex,
+                contribution_id=contribution_id, decision_id=self.thinking_steps[-1]['decision_id'],
+                task_id=None, source=source, fact=copy.deepcopy(fact)))
+
+    def _retain_prefix(self, task):
+        if task['end_kind'] not in ('returned', 'budget_exhausted', 'death', 'world_completed'):
+            return
+        self._capture_prefix(reason='retained_task_prefix', final_task_id=task['task_id'],
+                             success=task['end_kind'] == 'world_completed')
+
+    def retain_thinking_tail(self):
+        """Freeze an unaffected pure-Thinking tail before close/finalize polls.
+
+        A Task marked returned by collector truncation is still affected; its
+        status alone must never turn the discarded assignment into a valid tail.
+        """
+        task = self.tasks.current
+        if task and task.get('end_kind') not in ('returned', 'budget_exhausted', 'death', 'world_completed'):
+            return
+        self._capture_prefix(reason='retained_thinking_prefix',
+            final_task_id=task['task_id'] if task else None,
+            success=self.stop_reason == 'kill_dragon' or bool(task and task.get('end_kind') == 'world_completed'))
+
+    def _capture_prefix(self, *, reason, final_task_id, success):
+        steps = copy.deepcopy([step for step in self.thinking_steps if step.get('accepted')])
+        if not steps: return
+        # The selected evidence boundary needs no synthetic action or value.
+        last = steps[-1]
+        before = last.get('environment_reward_before', last.get('_reward_before', self.reward))
+        last.pop('_reward_before', None)
+        last['transition'] = dict(reward=self.reward-before, observation=copy.deepcopy(self.observation),
+            components=dict(global_progress_delta=self.reward-before), terminated=True, truncated=False,
+            reason=reason, success=success,
+            game_seconds=max(0., self.clock.now()-last['game_seconds_before']))
+        self.valid_prefix = dict(steps=steps, logical_tasks=copy.deepcopy(self.tasks.records),
+            raw_progress_events=copy.deepcopy(self.tasks.raw_progress_events),
+            decision_evidence=copy.deepcopy(self.decision_evidence),
+            final_observation=copy.deepcopy(self.observation), game_seconds=self.clock.now(),
+            final_task_id=final_task_id, reason=reason)
+
+    def discard_candidate(self, reason='event_before_dispatch'):
         if self.candidate is None: return
         previous, reward_before, transition, sample, task = self.candidate
         if self.fragment['steps'] and self.fragment['steps'][-1]['sample'] is sample:
-            self.fragment['steps'].pop()
+            removed = self.fragment['steps'].pop()
+            if self.mode == Mode.THINKING and self.thinking_steps and self.thinking_steps[-1] is removed:
+                self.thinking_steps.pop()
             if previous is not None:
                 previous.pop('transition', None)
                 if transition is not None: previous['transition'] = transition
                 if reward_before is not None: previous['_reward_before'] = reward_before
         if task is not None: task['decisions'] -= 1
         self.base_log('generation_discarded', dict(policy_version=sample['policy_version'],
-            sampling_seed=sample.get('sampling_seed'), reason='event_before_dispatch', eligible_for_update=False))
+            sampling_seed=sample.get('sampling_seed'), reason=reason, eligible_for_update=False))
         self.candidate = None
 
     def log(self, kind, data):
-        if kind == 'harness_transition': self.tasks.transition(data)
+        if kind == 'harness_transition':
+            self.tasks.transition(data)
+            if (data['from'] == 'thinking' and self.mode == Mode.THINKING and self.fragment
+                    and self.fragment['steps']):
+                step = self.fragment['steps'][-1]
+                if step.get('accepted') and step.get('harness_turn') == data.get('turn'):
+                    step['handoff_target'] = data['to']
+            if (data['to'] == 'task' and self.mode == Mode.THINKING
+                    and self.fragment and self.fragment['steps']):
+                step = self.fragment['steps'][-1]
+                if data['from'] == 'thinking' and step.get('harness_turn') == data.get('turn') and step.get('accepted'):
+                    step.update(issued_task_id=self.tasks.current['task_id'],
+                                assignment_id=self.tasks.current['assignment_id'])
+                    self.tasks.current['assigned_by_decision_id'] = step['decision_id']
+                elif (not self.tasks.current.get('assigned_by_decision_id') and step.get('accepted')
+                        and step.get('handoff_target') == 'interrupt' and not step['invalid_reasons']):
+                    self.tasks.current.setdefault('origin_thinking_decision_id', step['decision_id'])
         if kind == 'harness_tool_result': self.tasks.record(data['result'])
+        if self.mode == Mode.THINKING and data.get('mode') == 'thinking' and self.thinking_steps:
+            step = self.thinking_steps[-1]
+            if kind == 'harness_tool_result':
+                result = data['result']
+                step['environment_results'].append(copy.deepcopy(result))
+                code = result.get('error', {}).get('code')
+                if code in ('multiple_calls', 'duplicate_call_id', 'unknown_tool', 'invalid_arguments',
+                            'same_mode', 'invalid_task_conditions'):
+                    step['invalid_reasons'].append(code)
+            elif kind == 'harness_model_output_error':
+                step['invalid_reasons'].append(data['error']['code'])
         self.base_log(kind, data)
 
     async def read_progress(self):
         self.progress = await self.base_progress() if self.base_progress else dict(reward=0.)
         self.reward += self.progress['reward']
+        self.tasks.progress_events(self.progress.get('events', []))
         return self.progress
 
     def _finish_previous(self, *, terminal=False, reason='next_decision', game_seconds=None):
@@ -174,9 +340,7 @@ class FragmentCollector:
         observer = self.options.modes[Mode(self.runtime.pending_request['mode'])].observe
         if observer: self.observation = await observer()
         await self.read_progress()
-        if self.tasks.current:
-            self.tasks.current['progress'] = {k: copy.deepcopy(self.observation[k])
-                for k in ('inventory', 'position', 'health', 'dimension') if k in self.observation}
+        self.tasks.observe(self.observation)
         messages = copy.deepcopy(messages)
         for message in reversed(messages):
             if message['role'] != 'user': continue
@@ -216,6 +380,9 @@ class FragmentCollector:
             terminated=terminal, truncated=not terminal, terminal_for_learning=terminal, bootstrap_value=bootstrap,
             reason=reason, success=reason == 'kill_dragon', final_observation=copy.deepcopy(self.observation),
             task_state=copy.deepcopy(self.tasks.current), global_progress=copy.deepcopy(self.progress),
+            logical_tasks=copy.deepcopy(self.tasks.records), reward_mode='legacy_environment_progress',
+            raw_progress_events=copy.deepcopy(self.tasks.raw_progress_events),
+            external_reward_status='not_connected',
             harness_turns=self.runtime.turns, mode_switches=self.runtime.switches,
             world_done=self.world_done, game_seconds=self.clock.now())
         self.index += 1
@@ -228,13 +395,20 @@ class FragmentCollector:
         return self.tasks.context(messages)
 
     async def complete(self, mode, messages, tools):
+        if self.mode == Mode.THINKING and self.behavior_versions != {m.value:p.version for m,p in self.policies.items()}:
+            raise ValueError('Thinking collection behavior versions changed before segment scoring')
         self.observation = copy.deepcopy(self.runtime.pending_request['observation'])
+        self.tasks.observe(self.observation)
         task = self.tasks.current
         task_ended = self.mode == Mode.TASK and task and task['status'] == 'returned'
         stop = self.stop()
         success = self.progress and 'kill_dragon' in self.progress.get('completed', [])
         if stop or success:
             self.world_done, self.stop_reason = True, 'kill_dragon' if success else stop
+            self.tasks.finish('world_completed' if success else 'world_truncated', self.stop_reason)
+        if not self.world_done and mode == Mode.TASK and task and task.get('end_kind') == 'death':
+            raise ControllerTransition(Mode.THINKING, json.dumps(dict(task_id=task['task_id'],
+                end_reason='death', condition_assessment=task['condition_assessment'])), 'task_death')
         if not self.world_done and mode == Mode.TASK and self.tasks.expired():
             payload = json.dumps(dict(overall_goal=self.goal, task_id=task['task_id'], outcome='budget_expired',
                 confirmed_progress=task['progress'], recent_results=task['last_results']), ensure_ascii=False)
@@ -270,9 +444,18 @@ class FragmentCollector:
         else:
             sample = policy.sample(ids, model_tools(tools), sample_seed,
                 reference=False, max_time=self.generation_budget())
+        # Preserve the provider output even when the collection deadline won
+        # the race with generation. Such a reply was never a model decision.
+        self.base_log('generation', dict(mode=mode.value, sample=sample, task_id=task['task_id'] if task else None))
+        stop = self.stop()
+        if stop:
+            self.base_log('generation_discarded', dict(policy_version=sample['policy_version'],
+                sampling_seed=sample.get('sampling_seed'), reason=stop, eligible_for_update=False))
+            self.world_done, self.stop_reason = True, stop
+            self.tasks.finish('world_truncated', stop)
+            raise WorldBoundary(stop)
         if mode == Mode.TASK and task:
             task['decisions'] += 1
-            task['progress'] = {k: copy.deepcopy(self.observation[k]) for k in ('inventory', 'position', 'health', 'dimension') if k in self.observation}
         if mode == self.mode:
             previous = self.fragment['steps'][-1] if self.fragment['steps'] else None
             reward_before = previous.get('_reward_before') if previous is not None else None
@@ -284,24 +467,33 @@ class FragmentCollector:
                     if not task: raise ValueError('Task collection requires a logical task contract')
                     self.fragment.update(task_id=task['task_id'], logical_task_id=task['task_id'],
                                          task_contract=task['contract'])
-            self.fragment['steps'].append(dict(messages=copy.deepcopy(model_messages), sample=sample,
-                _reward_before=self.reward, game_seconds_before=before,
-                logical_task_id=task['task_id'] if task else None))
+            step = dict(messages=copy.deepcopy(model_messages), sample=sample,
+                observation_before=copy.deepcopy(self.observation),
+                _reward_before=self.reward, environment_reward_before=self.reward, game_seconds_before=before,
+                harness_turn=self.runtime.turns,
+                decision_id=uuid.uuid4().hex, accepted=False, environment_results=[], invalid_reasons=[],
+                logical_task_id=task['task_id'] if task else None)
+            self.fragment['steps'].append(step)
+            if mode == Mode.THINKING: self.thinking_steps.append(step)
             self.candidate = (previous, reward_before, transition, sample, task if mode == Mode.TASK else None)
         elif mode == Mode.TASK and task:
             # Frozen Task decisions still consume the same logical-task budget;
             # a reply revoked before dispatch must undo that count as well.
             self.candidate = (None, None, None, sample, task)
-        self.base_log('generation', dict(mode=mode.value, sample=sample, task_id=task['task_id'] if task else None))
         if sample['parse_error'] or not sample['message'].get('tool_calls'):
             raise HarnessError('invalid_model_output', 'Emit one complete function call. No action was executed; '+
                                (sample['parse_error'] or 'Generation ended without a function call.'))
-        return dict(message=resolve_model_message(decision, sample['message']) if decision else sample['message'])
+        message = resolve_model_message(decision, sample['message']) if decision else sample['message']
+        try: validate_message(message)
+        except HarnessError as error:
+            raise HarnessError('invalid_model_output', str(error)) from error
+        return dict(message=message)
 
     async def collect(self):
         if self.world_done: raise WorldBoundary(self.stop_reason)
         policy = self.policies[self.mode]
         self.fragment = dict(role='survival-'+self.mode.value, episode_id=uuid.uuid4().hex,
+            world_episode_id=self.world_episode_id,
             task_id=self.goal, fixture_id=self.world_id, fixture_sha256=self.world_id,
             split='train', policy_version=policy.version, interface_sha256=self.interface_sha256,
             fragment_index=self.index, steps=[], reward=0.,
@@ -311,7 +503,19 @@ class FragmentCollector:
             result = await run_harness(self.options, self.goal, state=self.runtime)
         except FragmentBoundary:
             return self.fragment
+        except Exception as error:
+            reason = getattr(error, 'code', str(error))
+            if not isinstance(error, WorldBoundary):
+                if reason == 'run_budget': self.tasks.finish('world_truncated', reason)
+                elif self.mode == Mode.TASK or isinstance(error, TransportError):
+                    self.tasks.finish('infrastructure_failure', reason)
+            raise
+        finally:
+            # Includes run_harness timeout and external cancellation before
+            # dispatch. Accepted or already-started actions clear candidate.
+            self.discard_candidate(reason='collection_ended_before_dispatch')
         self.world_done, self.stop_reason = True, result['reason']
+        self.tasks.finish('world_truncated', self.stop_reason)
         raise WorldBoundary(self.stop_reason)
 
     def snapshot(self):
@@ -320,7 +524,11 @@ class FragmentCollector:
         return copy.deepcopy(dict(schema_version=1, interface_sha256=self.interface_sha256,
             world_id=self.world_id, mode=self.mode.value, policy_versions={m.value:p.version for m,p in self.policies.items()},
             harness=self.runtime.snapshot(), task=self.tasks.current, game_seconds=self.clock.now(),
-            reward=self.reward, progress=self.progress, index=self.index, sample_index=self.sample_index))
+            reward=self.reward, progress=self.progress, index=self.index, sample_index=self.sample_index,
+            task_records=self.tasks.records, raw_progress_events=self.tasks.raw_progress_events,
+            inventory_high_water=self.tasks.inventory_high_water,
+            world_episode_id=self.world_episode_id, thinking_steps=self.thinking_steps,
+            decision_evidence=self.decision_evidence, valid_prefix=self.valid_prefix))
 
     def restore(self, value, *, live_observation):
         if value.get('schema_version') != 1 or value['interface_sha256'] != self.interface_sha256:
@@ -339,5 +547,12 @@ class FragmentCollector:
         self.runtime = HarnessState.restore(value['harness'])
         self.clock.elapsed, self.clock.paused = value['game_seconds'], True
         self.tasks.current = copy.deepcopy(value['task'])
+        self.tasks.records = copy.deepcopy(value.get('task_records', []))
+        self.tasks.raw_progress_events = copy.deepcopy(value.get('raw_progress_events', []))
+        self.tasks.inventory_high_water = copy.deepcopy(value.get('inventory_high_water'))
         self.reward, self.progress = value['reward'], copy.deepcopy(value['progress'])
         self.index, self.sample_index = value['index'], value['sample_index']
+        self.world_episode_id = value.get('world_episode_id', self.world_episode_id)
+        self.thinking_steps = copy.deepcopy(value.get('thinking_steps', []))
+        self.decision_evidence = copy.deepcopy(value.get('decision_evidence', []))
+        self.valid_prefix = copy.deepcopy(value.get('valid_prefix'))

@@ -156,18 +156,42 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime['max_new_tokens'], 2048)
         self.assertEqual(inference_policy(saved, inference_settings()), saved)
         # Replay the observed input length through the real pre-dispatch check.
-        tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **k: [1]*6177)
-        policy = SimpleNamespace(config=saved, tokenizer=tokenizer)
+        template_flags = []
+        def template(*args, **kwargs):
+            template_flags.append(kwargs['enable_thinking'])
+            return [1]*6177
+        tokenizer = SimpleNamespace(apply_chat_template=template)
+        policy = SimpleNamespace(config=saved, tokenizer=tokenizer, enable_thinking=True)
         with self.assertRaises(ContextBudgetError):
             HFPolicy.encode(policy, [], [])
         policy.config = runtime
         self.assertEqual(len(HFPolicy.encode(policy, [], [])), 6177)
+        self.assertEqual(len(VLLMPolicy.encode(policy, [], [])), 6177)
+        self.assertTrue(all(template_flags))
         tokenizer.apply_chat_template = lambda *a, **k: [1]*(131072-2048+1)
         with self.assertRaises(ContextBudgetError):
             HFPolicy.encode(policy, [], [])
         for value in (True, 8192.5, 1023, 131073):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 inference_settings(dict(max_context_tokens=value))
+
+    async def test_resources_limit_replans_within_the_world_turn_budget(self):
+        game = GameDouble()
+        contract = dict(subgoal='collect logs', resources_limit=dict(max_decisions=15, max_seconds=120))
+        policies = {m: FrozenPolicy(m, game, contract=contract) for m in Mode}
+        session = rollout(game, policies)
+        session.c['max_turns'] = 20
+        session.options.max_turns = 21
+        session.tasks.max_decisions = 64
+        ending = await session.evaluate()
+        self.assertEqual(ending['reason'], 'world_turn_budget')
+        returns = [d for k,d in game.events if k == 'harness_transition'
+                   and d.get('reason') == 'task_budget_expired']
+        self.assertEqual(len(returns), 1)
+        self.assertEqual(policies[Mode.THINKING].n, 2)
+        task_ids = [d['task_id'] for k,d in game.events if k == 'generation' and d['mode'] == 'task']
+        self.assertEqual(task_ids.count(task_ids[0]), 15)
+        self.assertNotEqual(task_ids[0], task_ids[-1])
 
     async def test_global_cutoff_during_the_last_world_is_incomplete_but_world_timeout_completes(self):
         for episode_seconds, remaining, expected in ((600,.05,'incomplete'),(1,5,'completed')):

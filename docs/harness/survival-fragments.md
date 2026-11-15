@@ -6,19 +6,19 @@
 
 - **逻辑 Task**：Thinking 分配时由控制器创建唯一 `task_id`，保存原契约、累计决策数、时间预算、实际观察到的进度及近期工具结果。Task 主动交回或实际预算到期才结束；模型报告 success 不等于程序已验收成功。
 - **训练片段**：`fragment_decisions` 按正在训练的角色实际采样的决策计数。一个长工具调用只占一次决策。切分不会调用 `switch_mode`，不会重新分配任务或重置世界。
-- **世界运行**：`episode_seconds`、`max_turns` 和总运行截止控制整个世界，不在每次片段更新后重置。`max_groups` 限制最多更新的片段数；`max_worlds` 独立限制新世界数。所有限制仍以最先到达者为准。
+- **世界运行**：`episode_seconds`、`max_turns` 和总运行截止控制整个世界，不在每次片段更新后重置。`max_groups` 在 Task 阶段限制片段更新次数，在 Thinking 阶段限制完成评分后的采集段更新次数；`max_worlds` 独立限制新世界数。所有限制仍以最先到达者为准。
 
-旧 `task_turn_budget` 仅作为 `fragment_decisions` 的兼容别名，不能同时设置二者。真正的 Task 上限为 `task_max_decisions`、`task_max_seconds`。JSON 契约可在 `budget` 中提出这两个正整数上限；控制器取其与配置上限的较小者。默认 64 次决策/600 秒是明确的初版规则，不是实测耗时分位数。
+旧 `task_turn_budget` 仅作为 `fragment_decisions` 的兼容别名，不能同时设置二者。真正的 Task 配置上限为 `task_max_decisions`、`task_max_seconds`。Thinking 应在 JSON 契约中显式提供 `"budget":{"max_decisions":15,"max_seconds":120}` 这样的正整数预算，按子目标选择数值并为后续规划留出余量；控制器取其与配置上限的较小者。兼容已有模型交接使用的 `resources_limit`；两种字段同时存在时，各项取所有有效限制的最小值。`failure_condition` 中的决策/时间限制应与 `budget` 一致，控制器不解析自然语言期限。实际剩余限制通过 `logical_task.decisions_remaining`、`seconds_remaining` 提供，任一耗尽后在下一决策边界强制返回 Thinking。没有有效结构化预算时仍使用配置上限；默认 64 次决策/600 秒是明确的初版规则，不是实测耗时分位数。世界截止仍优先结束整局，不能保证缺省预算的 Task 在世界截止前返回。
 
 ## 回报、bootstrap 与行为版本
 
 Task 跨片段继续时，当前片段标记 `truncated=true`、`terminal_for_learning=false`，在保留了目标、进度、剩余预算和历史的下一次 Task 请求上计算 value。该请求随 harness 状态保留，更新后第一条采样使用相同输入及新的行为版本。Task 正常交回或被控制器按真正预算交回时，低层片段终止，bootstrap 为 0。
 
-Thinking 只在真实的下一次 Thinking 请求处闭合区间和 bootstrap。世界截止恰好落在 Task/Interrupt 中间、没有合法高层下一状态时，保存 `partial-fragment.json` 并标记不可用于更新，不伪造一次返回 Thinking。环境确认整体目标完成才作为全局真正终止。
+Thinking 采集期间冻结行为版本，可以在真实的下一次 Thinking 请求处分片保存并补齐行为概率/value，分片处不更新。采集预算、世界时限/回合上限或游戏基础设施故障结束采集后，保留最后一个完整结束 Task 之前的前缀；主动返回（包括 blocked）、Task 自身预算耗尽、死亡和环境确认完成均有独立结束记录。受影响 Task、下发它的 Thinking 决策及后续尾部留在原始记录，不进入评审输入。保留前缀本身是奖励单元，末端 bootstrap 为 0；所有保留 Thinking 决策合并一次计算现有 GAE，不按保存分片截断 credit。没有进行中或受截断影响的 Task 时，保留全部已接受的纯 Thinking 决策，包括从未启动 Task 的段，以及最后一个完整 Task 之后的纯 Thinking 尾段；其证据在关闭世界前冻结，末端 bootstrap 同样为 0。Task 即使已被 `finish(world_truncated/infrastructure_failure)` 标成 returned，也仍属于受影响任务，必须退回最后一个完整 Task。只有没有任何合格的已接受决策时才明确报无可训练数据。
 
 普通战斗交接保留 Task ID；Interrupt 期间的实际环境回报与活跃时长计入跨越它的原决策区间。显式启用事件管理器后，自动交接采用相同语义，参见 `docs/harness/design.md`。
 
-每段只含同一行为版本的数据；更新后的新片段不带入旧片段的样本。固定角色的版本也随数据记录。控制器预算交回通过独立控制路径执行，不生成假的 assistant 采样，不进入 actor loss。
+每个 Task 更新片段或 Thinking 采集段只含同一行为版本的数据；Thinking 同段保存分片合并后才统一评分和更新，之后的新段不带入旧段样本。固定角色的版本也随数据记录。控制器预算交回通过独立控制路径执行，不生成假的 assistant 采样，不进入 actor loss。
 
 当前折扣按模型决策计算。`game_seconds` 是扣除训练暂停的活跃墙钟秒数，包含生成和工具执行时间；它不是服务器 tick 数。尚未实现按 tick/SMDP 时间折扣。
 
@@ -34,7 +34,23 @@ Thinking 只在真实的下一次 Thinking 请求处闭合区间和 bootstrap。
 
 ## 角色配置与验证范围
 
-现有 `role=survival-thinking` 加载独立可训练 Thinking 和冻结 Task；`task_adapter=null` 显式使用冻结底座。`role=survival-task` 将 `policy` 解释为可训练 Task，要求显式的 `thinking_policy`、`interrupt_policy`；可选的 `thinking_adapter`、`interrupt_adapter` 仍走严格身份校验。两个角色首次从新 LoRA/critic 开始；`initial_checkpoint` 指定同一角色上一阶段的完整 checkpoint，接续 actor、critic、optimizer 和策略版本，重新采集本阶段轨迹。阶段初始化不恢复旧世界、pending request 或 RNG 流；采样使用本阶段 seed。
+主线训练（含交替训练）及 HF/vLLM 冻结评估对 Thinking、Task 均开启推理模式，Interrupt 保持关闭。Task 提示要求先用 1–3 句简短判断进展、最新反馈和下一步动作理由，再完成一次工具调用；句数是提示约束，不做硬截断，仍使用既有生成 token/时间上限。推理内容保存在原始生成记录，解析后的工具消息不重复携带它；训练保留完整生成 token。`role_reasoning` 进入接口身份，旧 PPO 接口不能静默续训为新模式。旧单角色入口及局部地图 SFT 诊断脚本保留原有设置。
+
+现有 `role=survival-thinking` 加载独立可训练 Thinking 和冻结 Task；`task_adapter=null` 显式使用冻结底座。`role=survival-task` 将 `policy` 解释为可训练 Task，要求显式的 `thinking_policy`、`interrupt_policy`；可选的 `thinking_adapter`、`interrupt_adapter` 仍走严格身份校验。未指定初始化来源时两个角色从新 LoRA/critic 开始；`initial_checkpoint` 指定同一角色上一阶段的完整 checkpoint，接续 actor、critic、optimizer 和策略版本，重新采集本阶段轨迹。阶段初始化不恢复旧世界、pending request 或 RNG 流；采样使用本阶段 seed。
+
+Task 的 SFT 来源使用独立的 `initial_actor_checkpoint`；交替入口对应 `roles.task.initial_actor_checkpoint`，默认 null，允许通过既有 `--set` 指定。它与同一角色的 PPO `initial_checkpoint` / `roles.task.checkpoint` 互斥。只接受本仓库 `local-map-sft` 写出的 schema 2、`supervised-completion-v1`、`survival-task` / `algorithm=sft` 格式；核对模型 revision、量化、LoRA 配置、actor 文件清单哈希，并在加载时核对实际 LoRA targets、tensor keys/shape。SFT 的旧 prompt/interface 与 PPO 接口可以不同；上下文、生成上限等采样设置使用明确配置的本阶段值，来源和目标完整 policy 配置均写入 provenance，不自动改训练窗口。
+
+SFT 只导入 actor，PPO critic 重新置零，optimizer 保持新建空状态，PPO policy version 从 0 开始；不恢复 SFT optimizer、RNG 或 SFT 的更新计数。`manifest.initialization`、policy metadata 和新 PPO `checkpoint.json.initialization` 记录来源路径、manifest/actor 哈希、SFT 源版本、源接口与双方配置。后续轮次使用该角色自身的完整 PPO checkpoint，恢复 actor、critic、optimizer 与 PPO version，保留 `actor_origin`，无需再读取旧 SFT 文件。一次性来源字段不进入 role interface；SFT→PPO 初始化协议、PPO credit assignment、条件及奖励协议源码身份进入接口哈希，Thinking 另外记录采集/评分/证据协议源码身份。旧协议 checkpoint 不会被静默视为兼容。
+
+例如，只在实际持有并已核验目标文件的运行主机上展开 Task SFT 初始化配置（不会加载模型或启动训练）：
+
+```bash
+python -B -m training.alternating validate \
+  --config configs/rl/survival-alternating-9b.json \
+  --set roles.task.initial_actor_checkpoint=runs/local-map-sft-20261114T093100Z/workspace/runs/diagnostic/sft/checkpoint-0034
+```
+
+此远程路径来自先前运行记录；本次未读取远程 checkpoint 实物，实际 manifest、actor 和基座身份仍须在运行前核验。预设继续保留 null，不把该历史路径当作已核验起点。冻结评估入口拒绝仍带一次性 `initial_actor_checkpoint` 的配置，要求明确选择 `roles.task.checkpoint`；调度器生成每轮评估配置时会清除该一次性字段，选择刚完成的 PPO checkpoint。
 
 阶段初始化要求相同角色、模型/训练接口、奖励和 optimizer/algorithm 配置，并校验状态文件哈希。完整接口仍包含冻结 peer 的身份；另存 `role_interface_sha256`，允许另一角色在阶段之间更新。旧 checkpoint 没有该角色接口记录时明确拒绝初始化，不把旧格式静默声明兼容。原 `restore_checkpoint()` 的完整配置、接口与 RNG 恢复检查保持原样。
 
@@ -44,7 +60,7 @@ Thinking 只在真实的下一次 Thinking 请求处闭合区间和 bootstrap。
 
 `training.alternating` 读取固定 JSON 预设 `configs/rl/survival-alternating-9b.json`，支持重复的 `--set path.to.field=value` 覆盖。沿用现有 JSON 依赖，不额外引入 Hydra。覆盖值支持 JSON 数值、布尔、`null` 和对象；未加引号的普通字符串作为路径/文本。拼错的字段拒绝接受。
 
-预设将 Task 和 Thinking 接到固定 revision 的 9B BF16，分别维护 LoRA、critic 和 optimizer。Thinking 使用 `configs/policy/qwen35-9b-thinking-bf16.json`，生成上限为 2048 token，训练和冻结评估共用；Task 生成上限为 512 token，总上下文预算均为 8192 token。Interrupt 使用已训练 32 组的冻结 4B BF16：`runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032`，policy version 为 64。`roles.<role>.checkpoint=null` 表示首次从底座开始；填写的是完整 group checkpoint 目录，程序自动定位其中的 `adapter/`。初始 Task/Thinking checkpoint 必须满足上述角色接口要求；Interrupt 仍使用既有冻结 adapter 身份检查。
+预设将 Task 和 Thinking 接到固定 revision 的 9B BF16，分别维护 LoRA、critic 和 optimizer。Thinking 使用 `configs/policy/qwen35-9b-thinking-bf16.json`，生成上限为 2048 token，训练和冻结评估共用；Task 生成上限为 512 token，总上下文预算均为 8192 token。Interrupt 使用已训练 32 组的冻结 4B BF16：`runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032`，policy version 为 64。`roles.<role>.checkpoint=null` 表示不接续 PPO checkpoint，Task 可另选 SFT actor 来源；两者均未指定时从底座开始。`checkpoint` 填写的是完整 group checkpoint 目录，程序自动定位其中的 `adapter/`。初始 Task/Thinking PPO checkpoint 必须满足上述角色接口要求；Task SFT actor 使用上述独立字段，不填入 `checkpoint`；Interrupt 仍使用既有冻结 adapter 身份检查。
 
 以下是离线展开与校验，不加载模型、不连接游戏：
 
@@ -59,11 +75,11 @@ python -B -m training.alternating validate \
 
 `rounds`、两个阶段各自的 `max_groups`/`max_worlds`/`max_run_seconds`、角色策略和 checkpoint、世界 seed、任务预算、optimizer 与算法设置都可在运行前指定。预设中的数值是可覆盖的示例配置，不构成实验启动授权或已调优参数。选择训练过的 Interrupt 时，同时指定匹配的 `roles.interrupt.policy` 和 `roles.interrupt.checkpoint`。
 
-显式 `train --output runs/<新的目录>` 才执行训练。调度顺序固定为每轮 Task → Thinking → 冻结评估；每个阶段使用独立子进程，结束后释放该阶段模型，再启动下一阶段。下一阶段自动使用另一角色刚完成的 checkpoint；某角色再次训练时从它自身上次的 checkpoint 接续。阶段之间采集新的自然世界轨迹，同阶段内保留原有跨片段继续机制。各训练阶段按配置的 `max_worlds` 分配不重叠的世界 seed 区间；重复实验需指定新的训练 seed 区间，已有世界不会被替换。
+显式 `train --output runs/<新的目录>` 才执行训练。调度顺序固定为每轮 Task → Thinking → 冻结评估；每个阶段使用独立子进程，结束后释放该阶段模型，再启动下一阶段。下一阶段自动使用另一角色刚完成的 checkpoint；某角色再次训练时从它自身上次的 checkpoint 接续。阶段之间采集新的自然世界轨迹；Task 同阶段保留跨片段更新后继续机制，Thinking 同段所有分片完成和裁剪、评分后才更新一次。各训练阶段按配置的 `max_worlds` 分配不重叠的世界 seed 区间；重复实验需指定新的训练 seed 区间，已有世界不会被替换。
 
 父目录保存源码快照、`resolved-config.json` 和总 manifest；每阶段保存最终配置、所用冻结 checkpoint、初始化来源、结果和新 checkpoint。子进程失败、没有完成配置数量的片段或没有完整 checkpoint 时停止调度，不自动重试或跳到下一角色。全局剩余时间限制下个阶段的可用时间；生成取消、保存和服务清理仍需正常收尾，不能保证不可打断计算立即退出。
 
-当前沿用三个角色分别加载模型的方式，双 9B 同时驻留的容量、真实训练及游戏接管仍未验收。本入口不包含外部 API credit 或通用跨进程世界恢复。
+HF 训练后端仍按三个角色分别加载模型。冻结评估另有可选的 [vLLM 后端](vllm.md)，Task/Thinking 共用一份 9B。真实训练及学习效果需独立验收。Thinking 使用下述可配置冻结 scorer；未提供明确服务地址及必要身份，或明确选择本地 tokenizer 却未提供其路径时，Thinking train 与交替 train 在加载策略或创建游戏世界之前明确停止。validate 仍只读展开配置，不访问评审服务、不读取 API 密钥、不加载 tokenizer。本入口不包含通用跨进程世界恢复。
 
 ## 冻结组合评估
 
@@ -94,3 +110,71 @@ python -B -m training.survival_eval validate \
 HF 采样在受管理的线程中运行，取消信号在生成迭代边界检查，并等待实际工作线程退出。正在运行的 GPU 运算及 prefill 仍可能延迟取消；超出清理预算会拒绝继续运行，并等待旧生成收尾，外层超时或再次取消也不能跳过等待。未完成生成不进入 actor 数据；目前实现会撤销完成但未派发的正常候选，该撤销规则不是用户额外提出的训练要求。用户已决定跳过无效输出与事件同时到达时的候选处理差异，不再作为前置阻塞。已经执行的决策保留实际结果和回报。取消尝试仍消耗运行时间及采样种子，不虚增 Task 有效决策数。
 
 世界冻结、监测停驻后才对接受的样本补齐 likelihood/value，并在行为版本未改变时完成评分；冻结角色的样本不进入当前 actor loss。被撤销的候选会恢复前一真实决策尚未闭合的回报区间，避免丢掉随后战斗的环境回报。管理器状态并入 harness continuation；失败状态只供诊断，不能直接续采。
+
+## 结构化成功条件与奖励核算准备
+
+训练与冻结评估的 `TaskLifecycle` 接受 `success_conditions`：省略或 `null` 表示没有机器可验证条件，否则为非空条件数组，所有条件同时满足。位置条件为 `{"kind":"position","position":{"x":10,"y":64,"z":20},"dimension":"overworld","radius":1}`，使用三维距离；位置省略 y、仅含 `{x,z}` 时只计算水平距离，高度未指定。物品条件为 `{"kind":"item","item":"diamond_pickaxe","count":1,"enchantments":[{"id":"efficiency","min_level":2}],"durability":{"min_remaining":100,"min_fraction":0.5}}`。附魔、耐久谓词可省略，需在同一槽位的物品上一起成立后才累计数量；held、库存与装备的同槽位别名只计一次。
+
+启用角色坐标边界时，新建 Thinking→Task 交接必须符合严格字段契约，见 [局部坐标交接规则](local-coordinates.md#跨维度位置与模式交接)：必须显式给出 `target_position`（世界 xz/xyz 或 null）、`dimension` 和 `success_conditions`（无条件时为 null）。拒绝自由目标对象及自创字段；文本指导不携带执行位置。水平目标投影不补 y，实际导航仍要求地图内完整 xyz 和固定 `range=1`。`task-conditions-v2` 与坐标契约版本进入接口身份，旧记录不会被自动改写。
+
+`logical_task.condition_assessment.state` 仅为 `satisfied`、`unsatisfied` 或 `unknown`，描述当前状态。缺失附魔/耐久数据不能当成成功；新 API 明确输出未附魔 `enchantments:[]`、不可损耗 `durability:null`，旧数据中缺字段仍为未知。无条件探索保持 `unknown`，找村庄等模型自报不成为验证结果。主动返回、时间/决策预算耗尽、死亡、世界结束和基础设施故障各自留痕，不从 `unsatisfied` 推导失败，也不按模型自报 exploration 分类免罚。普通 harness CLI 仅校验创建条件并转换坐标，未接入该生命周期自动判定。
+
+Thinking 的观察和结构化目标使用世界坐标；创建 Task 时目标固定为世界位置，Task 每次看到的目标按当前观察原点转换。Task 和 Interrupt 沿用局部坐标，地图边界及导航 `range=1` 不变。位置必须使用结构化 `position` 字段与维度，不能依靠改写自然语言中的数字。
+
+环境正里程碑按原比例放大 50 倍，最小值为 1；末影珍珠独立正奖励同步从 0.1 变为 5，死亡与资源损失处理保持原数值。可在生存配置 `progress_rewards` 中设置完整 `milestone_rewards` 表与 `pearl_reward`，实际配置写入接口、tracker snapshot 和进度记录。
+
+`training/task_rewards.py` 提供冻结 reward model 的输入和严格核算接口，`training/thinking_segments.py` 对接 Thinking 前缀选择、评分及奖励应用。`reward_input(...)` 必须传入实际记录的 `progress_rewards`、结束 Task 记录、原始进度事件和已记录环境证据；纯 Thinking 模式允许 Task 列表为空，但必须有非空的已接受 Thinking 决策列表，独立 Task 核算模式仍要求结束 Task 记录。`account_scores` 拒绝无 scorer、缺分数或缺任务分配。输出必须匹配受信 scorer 身份；Thinking 训练为每个 decision_id 显式提供 milestone/process 分配（可以明确分配零）；保留的独立 Task 核算接口按 task_id 分配。预算及 invalid 惩罚完全由程序计算，RM 只能分配成果分数。
+
+所有 Task 共享一个过程池，默认 `0.5 * min(实际配置的正里程碑奖励)=0.5`。`task_reward_accounting.process_pool_fraction` 允许降低，不能超过 0.5。分配检查非负有限值、每个里程碑的已观测池、整局过程池、task_id/证据映射、重复 contribution_id 与里程碑/过程重叠。同一贡献不能重复拿里程碑或过程奖励，已用于里程碑的贡献不能再计过程分；语义归因仍需真实 scorer 验收。库存历史最高数量新增单位继续作为已记录进展，重复观察、丢失后重取不产生新增单位。评分投影还给已有起止观察和完整工具结果添加可引用事实 ID；它们只证明实际看到/执行了什么，不自动证明创造了价值。前期决策可以引用自己的真实事实，从同一有效采集段内后来观察到的成果池分得奖励，不放开证据所属决策检查。没有找到成果的探索不给探索过程奖励；其他已证实未完成进展仍可使用共享过程池。本轮没有新增覆盖率、路径去重、循环检测或探索进度算法，不跨采集段追溯。
+
+未来同一成果分数 `v_j` 可作为 Task 末尾一次奖励；对应下发 Thinking 的奖励为 `v_j - 0.01*b_j_minutes - 0.01*u_j_minutes`。`b_j` 是 harness 接受的时间预算，正常主动返回才计算 `u_j=max(b_j-t_j,0)`；固定每分钟系数不随采集预算或正式 8 小时上限改变。`t_j` 沿用现有已扣优化暂停的 GameClock，包含现有 Interrupt 预算消耗；本轮不另建一套计时或增加 Thinking 生成罚分。预算耗尽、死亡等无未使用预算项，也没有固定超时罚分。世界预算截断与基础设施故障两项成本都免除。两个每分钟系数为 `task_reward_accounting.allocated_budget_per_minute` 和 `unused_budget_per_minute`，默认均为 0.01，并随核算记录保留。
+
+结束 Task 记录在结束观察后冻结，后续 Thinking 观察不能改写归因。训练 fragment/snapshot、partial-fragment/interrupted-state 和冻结评估 metrics（含异常路径）保存 `logical_tasks`、`raw_progress_events`；任务记录含 assignment_id、下发 turn、起止观察、有效预算、结束原因、条件状态及完整工具结果。Thinking 的接受样本额外记录 issued_task_id/assignment_id，便于离线映射。原始环境进度、模型分配和预算成本分开保存，核算结果不重复叠加原始环境奖励。原始采集记录合并 `close(finalize=True)` 的 `final_progress` 末批事件（训练世界目录 `events.jsonl` 的 `natural_world_finished` 事件、评估 `global_progress` 中保留）；Thinking 评审只使用保留前缀冻结时已观察的证据，不能把关闭时取得的排除尾部事件补进该前缀。
+
+Thinking 的外部输出必须按每个保留 `decision_id` 显式提供 milestone/process 分配，可以明确为零；合法 Thinking→Interrupt 等无 Task 决策也共享原有奖励池，不增加额度。直接 Thinking→Task 才记录下发预算并承担成本；Interrupt 自行创建 Task 记录实际来源，可保留原 Thinking 来源用于成果归因，但不伪造 Thinking 的预算决定。已接受的无效输出/无效交接仍保留 PPO，每个 decision 最多扣一次 `invalid_decision_penalty=0.1`；程序/游戏故障、采集截断及被撤销生成不触发此惩罚。Task 条件错误使用 `invalid_task_conditions`，与 entry formatter 的程序错误区分。
+
+冻结 scorer 提供受信 `identity` 和异步 `score(request)`，返回 `task-role-rewards-v2` 的显式 decision 分配；`train_fragments(..., scorer=...)` 接受该接口。世界已关闭、行为概率/value 已按未更新的原策略补齐后才调用 scorer，传入独立证据副本。缺 scorer、缺 decision 分数、错误身份、重复贡献或超池分配均硬失败。Thinking PPO targets 也拒绝未评分数据，不先用旧环境奖励更新。
+
+每个世界保留 `fragment-*.json`、完整 `raw-segment.json`（含 `close(finalize=True)` 末批进度）和 `behavior-samples.json`；排除尾部不混入 `reward-input.json`。每个更新目录保存保留的 `episode.json`、`reward-input.json`、成功时的 `reward-output.json`、`reward-accounting.json` 以及 checkpoint。真实后端另保存 `reward-scorer-audit.json`：去重后的完整输入、实际 prompt/请求参数、每次原始响应、返回 model/request ID/usage、计数边界和校验错误；评分失败另写 `reward-error.json`，停止更新。Thinking 世界结束后更新，不保存虚假的世界 continuation。游戏故障可先对已有有效前缀评分更新，再保留故障状态停止阶段；普通可恢复的工具失败不触发回退。程序、评分或 PPO 错误独立失败，不重标为游戏故障。
+
+Task PPO 保留既有环境进度奖励和片段更新时机，标记 `legacy_environment_progress` / `external_reward_status=not_connected`，本步未接入 Task 整局终奖。SFT actor 初始化已提供离线接口；训练模型窗口和实际评审/游戏/梯度更新验收仍未完成，离线明确标注的 scorer/policy/game fixtures 不代表真实评审能力或生产训练闭环可用。
+
+## 冻结 Thinking scorer 配置与证据边界
+
+`training/reward_scorer.py` 的本地推理服务与外部 API 共用 Chat Completions HTTP JSON 协议。配置位于独立 survival 配置的 `thinking_reward_model`，或交替配置的 `training.thinking_reward_model`；`validate` 展开完整默认字段，交替入口可以用既有 `--set` 覆盖。默认候选是 `Qwen/Qwen3.5-35B-A3B`，未提供部署地址、checkpoint 或 tokenizer 路径时不猜测位置。以下字段需由实际部署补齐：
+
+```json
+{
+  "thinking_reward_model": {
+    "id": "frozen-thinking-reward",
+    "kind": "local_service",
+    "provider": "local",
+    "model": "Qwen/Qwen3.5-35B-A3B",
+    "model_version": null,
+    "checkpoint_sha256": null,
+    "endpoint": null,
+    "api_key_env": null,
+    "max_context_tokens": 131072,
+    "max_output_tokens": 8192,
+    "token_counting": {
+      "mode": "local_tokenizer",
+      "tokenizer_path": null,
+      "extra_input_tokens": 1024
+    }
+  }
+}
+```
+
+`endpoint` 是用户提供的完整 Chat Completions URL，不从 provider 名称推断。`local_service` 要求配置 checkpoint SHA-256；该哈希是受信部署配置的声明，本实现未对运行中服务的权重做远程证明或实际校验。外部 API（例如 DeepSeek）使用 `kind=api`、明确的 `provider` 和 `model`，`checkpoint_sha256` 保持 null，不伪造本地 checkpoint。已知的精确版本填入 `model_version`；未给出就保留 null，并记录服务实际返回的 model、request ID 等元数据。`frozen=true` 表示本项目不会更新评审参数，不保证供应商可变别名永不变化。受信身份同时记录参数、prompt 哈希、协议和计数方法身份，服务响应不能设置或替换这些本地信任字段。
+
+API 密钥只从 `api_key_env` 指定的环境变量读取；配置、产物和错误日志不保存密钥，响应中意外回显同一密钥也会脱敏。连接禁用环境代理和重定向，不自动重试网络/HTTP/provider 协议错误。请求使用 `response_format={"type":"json_object"}`，模型只输出 `schema_version`、`episode_id`、`allocations`，由客户端添加受信 scorer 身份后调用同一严格核算器。JSON/分配校验失败可携带原输出与校验错误修正一次；第二次仍不合规就保留全部证据并停止，无选最高分、零分或启发式 fallback。
+
+`training/reward_evidence.py` 采用固定字段投影：实际 Thinking 函数调用/契约、程序无效原因、Task 条件/结束记录、环境观察、工具结果及进度事件。`sample.raw`、assistant 推理文本、历史 messages、token ID、logprob、critic/value 等训练信息均不进入 RM；原始训练与审计产物仍完整保留。prompt 将契约、目标及环境内文本视为待评数据，不执行其中指令，不按自报成功或文字质量给分。完全相同的事实内容存入 `facts` 一次，其出现顺序、所属 Task/decision、调用 ID 与时间保留在引用旁；不做状态差分、地图增量、相似度合并或模型摘要。地图原点、维度、坐标契约、实际 legend 和 unknown 语义保留，地图相同字符不会抹去不同世界位置。
+
+评审窗口固定 131072 token，默认预留 8192 输出；初始评分和一次修正分别计入完整 prompt 与输出预留，不继承训练策略的 8192 总窗口。`token_counting.mode=local_tokenizer` 读取明确提供的本地 tokenizer/chat template（`local_files_only=true`，不下载），记录词表/模板文件哈希，精确计算该本地模板的 token 数并额外留出 `extra_input_tokens`；它不宣称知道供应商隐藏包装。
+
+用户已允许没有匹配 tokenizer 的 API 使用保守估算。API 可显式配置 `token_counting={"mode":"utf8_bytes_estimate","tokenizer_path":null,"extra_input_tokens":1024}`；当 `kind=api` 且未指定计数模式及 tokenizer 路径时，展开后的默认模式也是 `utf8_bytes_estimate`。规则为完整 messages 规范 JSON 的每个 UTF-8 字节计作一个估算输入 token，再加额外预留；中文等多字节内容也按实际字节计。该方法是保守规划估算，不是准确 tokenizer 计数或严格上界，服务端包装和分词可能使实际值不同。身份与每次审计明确记录模式、估算规则、字节数、预留和 `is_estimate=true`。选择本地 tokenizer 后若缺文件/路径，仍明确失败，不暗中换计数方法或下载文件；`local_service` 继续要求本地 tokenizer。
+
+若返回 usage，会保存其与本地模板计数或估算值的差异，并检查实际总量、prompt 加输出预留及实际输出上限。估算或本地计数加输出预留超过窗口、服务端 HTTP 上下文超限或实际 usage 越界，都会保留完整轨迹/输入/响应并停止评分；provider 错误不触发模型输出修正。初始请求与一次合法输出修正请求分别计数，不丢早期决策、不分段、不自动删证据或扩大窗口。
+
+当前只做 CPU 策略/游戏/计数 fixtures 和 loopback 假 HTTP 的协议、归因、128K 边界及失败产物验证。没有加载真实 reward model、连接外部模型 API、运行游戏或执行梯度更新；尚未验收 Qwen 或 DeepSeek 的实际评分质量与服务兼容性。

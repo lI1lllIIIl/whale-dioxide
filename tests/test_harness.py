@@ -53,6 +53,31 @@ TOOL = {'name': 'local_tool', 'description': 'Test-only local tool', 'parameters
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reentry_has_one_current_entry_and_keeps_prior_feedback_as_history(self):
+        from harness.runner import ControllerTransition
+        for controlled in (False, True):
+            with self.subTest(controlled=controlled):
+                turns = 0
+                async def task(messages, _):
+                    nonlocal turns
+                    turns += 1
+                    if turns == 1:
+                        return switch('leave', 'thinking', 'previous task results')
+                    entries = [json.loads(m['content']) for m in messages if m['role'] == 'user']
+                    current = [e for e in entries if e.get('kind') == 'mode_entry']
+                    self.assertEqual(len(current), 1)
+                    self.assertEqual(current[0]['payload'], 'new task')
+                    historical = [e for e in entries if e.get('kind') == 'historical_mode_entry']
+                    self.assertEqual(historical[0]['payload'], 'old task')
+                    self.assertTrue(any(m.get('tool_call_id') == 'leave' for m in messages))
+                    return reply()
+                async def thinking(*_):
+                    if controlled:
+                        raise ControllerTransition(Mode.TASK, 'new task', 'fixture')
+                    return switch('return', 'task', 'new task')
+                config = options(task=ModelDouble(task), thinking=ModelDouble(thinking))
+                await run_harness(config, 'old task')
+
     async def test_all_six_transitions_and_self_rejection(self):
         for source in Mode:
             for target in Mode:
@@ -313,7 +338,7 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
                                                    'teleported': False, 'pos': [1, 64, 2]})
         progress = await game.progress(finalize=True)
         self.assertEqual(progress['deaths'], 1)
-        self.assertAlmostEqual(progress['reward'], -.03)
+        self.assertAlmostEqual(progress['reward'], .95)
         self.assertEqual(progress['completed'], ['crafting_table'])
         await game.close()
         await game.close()

@@ -1,0 +1,5 @@
+All positions in Thinking observations and structured handoffs use absolute world xyz coordinates. Include the dimension with every target. Axes remain east=+X, up=+Y, north=-Z regardless of yaw. A target may specify world xz with y omitted when height is unknown, or explicit null when no fixed destination is known.
+
+In local_map, origin is an absolute world block position. Row j and column i in layer dy correspond to world origin + (i-radius, dy, j-radius); the center cell is the map origin in layer dy=0. North is up and east is right. Legend: .=air, 土=soil, 木=wood, 石=stone, 矿=ore, 叶=leaves, 水=water, 熔=lava, 火=fire, ?=unexpressed/unloaded. Symbols do not establish traversability, safety or harvestability; ? is not air. Map symbols are categories, not exact registry names or proof of a particular resource.
+
+Put target locations in the declared structured fields of the Task contract, with their dimension. Text guidance and map rows/columns do not supply target coordinates. Delegate resource inspection, movement and other game actions to Task; use its verified results to revise the plan.

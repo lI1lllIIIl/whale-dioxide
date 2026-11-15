@@ -1,15 +1,32 @@
 """Rollout reward from standard advancement, inventory and event responses."""
 import copy
+import math
 import time
 from .game_tools import point
 
 MILESTONES = {
-    'story/root': ('crafting_table', .02), 'story/upgrade_tools': ('stone_pickaxe', .03),
-    'story/iron_tools': ('iron_pickaxe', .05), 'story/obtain_armor': ('iron_armor', .05),
-    'story/shiny_gear': ('diamond_armor', .03), 'nether/root': ('enter_nether', .08),
-    'nether/find_fortress': ('find_fortress', .10), 'nether/obtain_blaze_rod': ('blaze_rod', .10),
-    'story/follow_ender_eye': ('find_stronghold', .14), 'end/kill_dragon': ('kill_dragon', .30),
+    'story/root': ('crafting_table', 1.), 'story/upgrade_tools': ('stone_pickaxe', 1.5),
+    'story/iron_tools': ('iron_pickaxe', 2.5), 'story/obtain_armor': ('iron_armor', 2.5),
+    'story/shiny_gear': ('diamond_armor', 1.5), 'nether/root': ('enter_nether', 4.),
+    'nether/find_fortress': ('find_fortress', 5.), 'nether/obtain_blaze_rod': ('blaze_rod', 5.),
+    'story/follow_ender_eye': ('find_stronghold', 7.), 'end/kill_dragon': ('kill_dragon', 15.),
 }
+PEARL_REWARD = 5.
+
+
+def reward_settings(value=None):
+    value = {} if value is None else value
+    if not isinstance(value, dict) or not set(value) <= {'milestone_rewards', 'pearl_reward'}:
+        raise ValueError('Invalid progress reward settings')
+    defaults = {name: reward for name, reward in MILESTONES.values()}
+    rewards = value.get('milestone_rewards', defaults)
+    if not isinstance(rewards, dict) or set(rewards) != set(defaults):
+        raise ValueError('Configure exactly the supported milestone reward IDs')
+    pearl = value.get('pearl_reward', PEARL_REWARD)
+    if any(type(reward) not in (int, float) or not math.isfinite(reward) or reward <= 0
+           for reward in [*rewards.values(), pearl]):
+        raise ValueError('Progress rewards must be finite and positive')
+    return dict(milestone_rewards=copy.deepcopy(rewards), pearl_reward=pearl)
 STRATEGIC_VALUE = {
     'blaze_rod': .04, 'blaze_powder': .02, 'ender_pearl': .015, 'ender_eye': .04,
     'diamond': .01, 'diamond_pickaxe': .05, 'iron_pickaxe': .02, 'diamond_helmet': .03,
@@ -20,7 +37,8 @@ STRATEGIC_VALUE = {
 
 
 class GameProgress:
-    def __init__(self):
+    def __init__(self, rewards=None):
+        self.reward_config = reward_settings(rewards)
         self.cursor = 0
         self.started = time.time() * 1000
         self.credited = {}
@@ -87,7 +105,7 @@ class GameProgress:
                 self.last_inventory = {}
             if event['type'] == 'pickup':
                 if event['item'] == 'ender_pearl':
-                    credit('ender_pearl', .10, 'pickup')
+                    credit('ender_pearl', self.reward_config['pearl_reward'], 'pickup')
                 if self.pending and event['t'] <= self.pending['deadline']:
                     item = event['item']
                     previous = self.pending['recovered'].get(item, 0)
@@ -98,13 +116,14 @@ class GameProgress:
             if not identifier.startswith('minecraft:') or identifier[10:] not in MILESTONES:
                 continue
             item, reward = MILESTONES[identifier[10:]]
+            reward = self.reward_config['milestone_rewards'][item]
             completed = advancement.get('completed_at')
             if isinstance(completed, (int, float)) and completed < self.started:
                 self.credited.setdefault(item, None)
             else:
                 credit(item, reward, 'advancement', advancement=identifier)
         if inventory.get('ender_pearl', 0):
-            credit('ender_pearl', .10, 'inventory')
+            credit('ender_pearl', self.reward_config['pearl_reward'], 'inventory')
         if status.get('alive'):
             self.last_inventory = inventory
             self.dimension = status['dimension']
@@ -119,4 +138,4 @@ class GameProgress:
         reward = sum(change.get('reward', change.get('weight', 0)) for change in changes)
         self.total += reward
         return dict(reward=reward, total_reward=self.total, deaths=self.deaths, completed=list(self.credited),
-                    events=changes, recovery=recovery)
+                    events=changes, recovery=recovery, reward_config=copy.deepcopy(self.reward_config))

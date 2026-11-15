@@ -89,6 +89,7 @@ class FrozenRollout:
 
     async def read_progress(self):
         self.progress = await self.base_progress()
+        self.tasks.progress_events(self.progress.get('events', []))
         return self.progress
 
     def check_time_budget(self):
@@ -100,12 +101,16 @@ class FrozenRollout:
 
     async def complete(self, mode, messages, tools):
         self.task_decision = None
+        self.tasks.observe(self.runtime.pending_request['observation'])
         if self.progress and 'kill_dragon' in self.progress.get('completed',[]):
             raise EvaluationBoundary('kill_dragon')
         self.check_time_budget()
         if self.runtime.turns >= self.c['max_turns']:
             raise EvaluationBoundary('world_turn_budget')
         task = self.tasks.current
+        if mode == Mode.TASK and task and task.get('end_kind') == 'death':
+            raise ControllerTransition(Mode.THINKING, json.dumps(dict(task_id=task['task_id'],
+                end_reason='death', condition_assessment=task['condition_assessment'])), 'task_death')
         if mode == Mode.TASK and self.tasks.expired():
             payload = json.dumps(dict(overall_goal=self.c['goal'],task_id=task['task_id'],
                 outcome='budget_expired',confirmed_progress=task['progress'],recent_results=task['last_results']),
@@ -149,9 +154,13 @@ class FrozenRollout:
 
     async def evaluate(self):
         self.run_deadline = time.monotonic()+self.options.run_timeout_seconds
+        end_reason = 'infrastructure_failure'
         try:
-            return await run_harness(self.options,self.c['goal'],state=self.runtime)
+            result = await run_harness(self.options,self.c['goal'],state=self.runtime)
+            end_reason = result['reason']
+            return result
         except EvaluationBoundary as boundary:
+            end_reason = str(boundary)
             return dict(reason=str(boundary),mode=self.runtime.mode.value,
                         turns=self.runtime.turns,switches=self.runtime.switches)
         except HarnessError as error:
@@ -160,9 +169,12 @@ class FrozenRollout:
             # cleanup finishes after both deadlines have passed.
             reason = ('evaluation_time_budget' if self.options.run_timeout_seconds < self.c['episode_seconds']
                       else 'world_time_budget')
+            end_reason = reason
             return dict(reason=reason,mode=self.runtime.mode.value,
                         turns=self.runtime.turns,switches=self.runtime.switches)
         finally:
+            self.tasks.finish('world_completed' if end_reason == 'kill_dragon' else
+                'infrastructure_failure' if end_reason == 'infrastructure_failure' else 'world_truncated', end_reason)
             self.world_done = True
             self.clock.pause()
 
@@ -175,7 +187,9 @@ class FrozenRollout:
             interrupt_entries=sum(t['to']=='interrupt' for t in transitions),
             automatic_interrupts=sum(t.get('reason')=='event_interrupt' for t in transitions),
             interrupt_returns=sum(t['from']=='interrupt' for t in transitions),
-            task_state=copy.deepcopy(self.tasks.current))
+            task_state=copy.deepcopy(self.tasks.current), logical_tasks=copy.deepcopy(self.tasks.records),
+            raw_progress_events=copy.deepcopy(self.tasks.raw_progress_events),
+            external_reward_status='not_connected')
 
 
 class EvaluationWorld(SurvivalWorld):
@@ -206,6 +220,9 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
                            level_name=world.level)
         except BaseException as error:
             episode.update(status='failed',error=repr(error))
+            if world.collector:
+                world.collector.tasks.finish('infrastructure_failure', getattr(error, 'code', type(error).__name__))
+                episode['metrics'] = world.collector.metrics()
             raise
         finally:
             try: await world.close()
@@ -260,7 +277,7 @@ def run(c, out):
                         policies = await runtime.load(c)
                     else:
                         policies = {mode:HFPolicy(c['policy' if mode==Mode.TASK else mode.value+'_policy'],c['seed'],
-                            trainable=False,enable_thinking=mode==Mode.THINKING,
+                            trainable=False,enable_thinking=mode in (Mode.THINKING, Mode.TASK),
                             adapter_dir=local_path(c[mode.value+'_adapter']) if c[mode.value+'_adapter'] else None)
                             for mode in Mode}
                         for policy in policies.values():

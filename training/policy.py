@@ -8,6 +8,7 @@ from pathlib import Path
 from scripts.local_model_server import eos_ids, parse_tools
 from .config import ROOT, local_path, read_policy
 from .objective import completion_logprobs, completion_statistics, PPO_CREDIT_VERSION
+from .checkpoint import sft_actor_checkpoint, sft_actor_provenance
 
 
 class ContextBudgetError(RuntimeError):
@@ -106,14 +107,28 @@ class HFPolicy:
         if not self.trainable: raise ValueError('Training resume requires a trainable policy')
         self._load_adapter(directory, evaluation=False)
 
-    def _load_adapter(self, directory, evaluation):
+    def load_sft_actor(self, directory):
+        """Import Task actor weights into a fresh PPO policy and critic."""
+        if not self.trainable or self.value_head is None or self.version != 0:
+            raise ValueError('SFT actor import requires a fresh trainable PPO policy')
+        record = sft_actor_checkpoint(directory, self.config)
+        self._load_adapter(local_path(str(directory))/'adapter', evaluation=False, actor_only=True)
+        import torch
+        torch.nn.init.zeros_(self.value_head.weight); torch.nn.init.zeros_(self.value_head.bias)
+        self.value_head.requires_grad_(True); self.value_head.eval()
+        self.version = 0
+        provenance = sft_actor_provenance(directory, record, self.config)
+        self.metadata['training_initialization'] = provenance
+        return provenance
+
+    def _load_adapter(self, directory, evaluation, *, actor_only=False):
         from peft import get_peft_model_state_dict, set_peft_model_state_dict
         from safetensors.torch import load_file
         directory = local_path(str(directory))
         checkpoint = json.loads((directory.parent / 'checkpoint.json').read_text())
-        if self.value_head is not None and checkpoint.get('credit_assignment') != PPO_CREDIT_VERSION:
+        if not actor_only and self.value_head is not None and checkpoint.get('credit_assignment') != PPO_CREDIT_VERSION:
             raise ValueError('PPO checkpoint uses incompatible token-level credit assignment')
-        if checkpoint['config']['policy'] != self.config:
+        if not actor_only and checkpoint['config']['policy'] != self.config:
             raise ValueError('Evaluation policy configuration differs from checkpoint')
         for key in ['model', 'revision', 'quantization', 'lora_targets', 'lora_r', 'lora_alpha']:
             if checkpoint['base'][key] != self.metadata[key]: raise ValueError('Checkpoint base/adapter identity mismatch: ' + key)
@@ -130,6 +145,7 @@ class HFPolicy:
         if result.unexpected_keys: raise ValueError('Unexpected checkpoint keys')
         if evaluation: self.model.requires_grad_(False)
         self.model.eval()
+        if actor_only: return
         if self.value_head is not None:
             import torch
             critic = directory/'value_head.pt'

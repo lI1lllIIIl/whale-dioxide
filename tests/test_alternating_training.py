@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from training.alternating import launch_stage, load_config, run, stage_config, stage_plan
 from training.survival_eval import evaluation_config
@@ -88,7 +89,9 @@ with patch('training.survival_eval.run',return_value=result): main()
             (directory/'manifest.json').write_text(json.dumps(result))
         with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-alternating-') as directory:
             out = Path(directory)/'schedule'
-            result = run(c,out,launch=child)
+            # Explicit capability fixture: no production reward model exists.
+            with patch('training.alternating.configured_scorer'):
+                result = run(c,out,launch=child)
             saved = json.loads((out/'manifest.json').read_text())
             resolved = json.loads((out/'resolved-config.json').read_text())
             self.assertEqual(resolved,c)

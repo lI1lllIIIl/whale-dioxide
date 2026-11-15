@@ -10,15 +10,19 @@ import sys
 import time
 
 from training.config import ROOT, local_path, read_policy
-from training.checkpoint import digest
+from training.checkpoint import digest, sft_actor_checkpoint
 from training.survival import validate_config, interface, stage_checkpoint
 from training.survival_eval import evaluation_config, validate_evaluation
 from harness.local_map import settings as map_settings
+from training.thinking_segments import configured_scorer
+from training.reward_scorer import settings as scorer_settings
 
 
 def load_config(path, overrides=(), *, for_evaluation=False):
     c = json.loads(Path(path).read_text())
+    c['roles']['task'].setdefault('initial_actor_checkpoint', None)
     c['training']['local_map'] = map_settings(c['training'].get('local_map'))
+    c['training']['thinking_reward_model'] = scorer_settings(c['training'].get('thinking_reward_model'))
     for override in overrides:
         key, separator, raw = override.partition('=')
         if not separator: raise ValueError('Use --set path.to.field=value')
@@ -34,6 +38,7 @@ def load_config(path, overrides=(), *, for_evaluation=False):
         except json.JSONDecodeError: value = raw
         target[parts[-1]] = value
     c['training']['local_map'] = map_settings(c['training'].get('local_map'))
+    c['training']['thinking_reward_model'] = scorer_settings(c['training'].get('thinking_reward_model'))
     if c['schema_version'] != 1: raise ValueError('Expected alternating configuration schema 1')
     for key in ('rounds', 'max_run_seconds'):
         if type(c[key]) is not int or c[key] < 1:
@@ -43,6 +48,13 @@ def load_config(path, overrides=(), *, for_evaluation=False):
     validate_evaluation(c['evaluation'])
     for role in ('task', 'thinking', 'interrupt'):
         c['roles'][role]['policy'] = read_policy(c['roles'][role]['policy'])
+    actor_source = c['roles']['task']['initial_actor_checkpoint']
+    if actor_source is not None and c['roles']['task']['checkpoint'] is not None:
+        raise ValueError('Task SFT actor initialization and PPO checkpoint are mutually exclusive')
+    if actor_source is not None:
+        if for_evaluation:
+            raise ValueError('initial_actor_checkpoint is training-only; evaluation requires roles.task.checkpoint')
+        sft_actor_checkpoint(actor_source, c['roles']['task']['policy'])
     # Check both stage configurations without inventing future checkpoint paths.
     for role in ('task', 'thinking'):
         validate_config(stage_config(c, role, {r:None for r in c['roles']}, 0, c['world_seed_start']))
@@ -69,6 +81,8 @@ def stage_config(c, role, checkpoints, index, world_seed):
     stage.update(role='survival-'+role, policy=c['roles'][role]['policy'],
         seed=c['seed']+index, world_seed_start=world_seed,
         initial_checkpoint=checkpoints[role],
+        initial_actor_checkpoint=(c['roles']['task'].get('initial_actor_checkpoint')
+            if role == 'task' and not checkpoints[role] else None),
         interrupt_policy=c['roles']['interrupt']['policy'],
         interrupt_adapter=(str(Path(checkpoints['interrupt'])/'adapter') if checkpoints['interrupt'] else None))
     peer = 'thinking' if role == 'task' else 'task'
@@ -108,6 +122,11 @@ def launch_stage(command, *, cwd, check):
 
 def run(c, out, *, launch=launch_stage):
     """Each child owns its models/server; successful stages hand off exact checkpoints."""
+    # Check the later Thinking stage before starting the first Task child.
+    # Preflight RM configuration/tokenizer/key before the first Task child.
+    # No RM request is made; validate remains read-only.
+    configured_scorer(stage_config(c, 'thinking', {r:e['checkpoint'] for r,e in c['roles'].items()},
+                                  0, c['world_seed_start']))
     out = Path(out).resolve()
     if out == ROOT/'runs' or not out.is_relative_to(ROOT/'runs'):
         raise ValueError('Use a fresh runs/ output')
@@ -143,6 +162,7 @@ def run(c, out, *, launch=launch_stage):
                 saved_config = copy.deepcopy(c)
                 for r, checkpoint in manifest['checkpoints'].items():
                     saved_config['roles'][r]['checkpoint'] = checkpoint
+                saved_config['roles']['task']['initial_actor_checkpoint'] = None
                 saved_config['evaluation']['max_run_seconds'] = stage['max_run_seconds']
             config_path.write_text(json.dumps(saved_config,indent=2)+'\n')
             directory = out/name
@@ -150,6 +170,7 @@ def run(c, out, *, launch=launch_stage):
                          config=str(config_path.relative_to(ROOT)),
                          output=str(directory.relative_to(ROOT)),
                          initial_checkpoint=stage.get('initial_checkpoint'),
+                         initial_actor_checkpoint=stage.get('initial_actor_checkpoint'),
                          frozen_checkpoints={r:p for r,p in manifest['checkpoints'].items() if r != role})
             manifest['stages'].append(entry); save()
             result_path = directory/'manifest.json'

@@ -6,12 +6,21 @@ import { Vec3 } from 'vec3'
 import type { Bot } from 'mineflayer'
 import { readConfig } from '../src/config.ts'
 import { AgentAdvancements } from '../src/environment/http-advancements.ts'
-import { AgentEvents, getEntities } from '../src/environment/http-observe.ts'
+import { AgentEvents, getEntities, itemPayload } from '../src/environment/http-observe.ts'
 import { createAgentHttpServer } from '../src/environment/http.ts'
 import { MineflayerGame } from '../src/environment/mineflayer.ts'
 import { modelObservation } from '../src/agent/context.ts'
 import { ActionError } from '../src/runtime/errors.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
+
+test('item payload distinguishes known absence from unknown durability and includes empty enchantments', () => {
+  const item = { name: 'stone', type: 1, count: 1, metadata: 0, slot: 9 } as any
+  assert.deepEqual(itemPayload(item)?.enchantments, [])
+  assert.equal(itemPayload(item)?.durability, null)
+  const unknown = itemPayload({ ...item, name: 'diamond_pickaxe', maxDurability: 1561 })
+  assert.equal(Object.hasOwn(unknown!, 'durability'), false)
+  assert.deepEqual(itemPayload({ ...item, maxDurability: 1561, durabilityUsed: 61 })?.durability, [1500, 1561])
+})
 
 test('HTTP and legacy observations include every tracked entity within 32 blocks without rounding coordinates', () => {
   const origin = new Vec3(.125, 64, -.375)
@@ -82,18 +91,19 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   let sneaking = false
   const chats: string[] = []
   let navigations = 0
+  let nextPosition: Vec3 | undefined
   const bot = Object.assign(new EventEmitter(), {
     entity: { position: new Vec3(0, 64, 0), onGround: true },
     inventory: { slots: Array(46).fill(null) },
     health: 20, game: {}, time: {}, experience: {}, entities: {}, currentWindow: null as Window | null,
-    pathfinder: { goto: async () => { navigations++ } },
+    pathfinder: { goto: async () => { navigations++; if (nextPosition) bot.entity.position = nextPosition } },
     world: { raycast: () => ({ position: anvil }) },
     _client: Object.assign(new EventEmitter(), { write: (_packet: string, value: { name: string }) => { names.push(value.name) } }),
     supportFeature: () => false,
     getControlState: () => sneaking,
     setControlState: (_key: string, value: boolean) => { sneaking = value },
     chat: (message: string) => chats.push(message),
-    registry: { blocksByName: { oak_log: { id: 1 } }, blocks: {} },
+    registry: { blocksByName: { oak_log: { id: 1 }, stone: { id: 2 } }, blocks: {} },
     blockAt: (point: Vec3) => {
       if (point.floored().equals(anvil)) return { ...log, name: 'anvil', position: anvil }
       if (point.equals(target) || point.equals(buried)) return { ...log, position: point }
@@ -150,11 +160,24 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.equal((await request('GET', 'status')).payload.error.code, 'not_connected')
   assert.equal((await request('POST', 'connect')).payload.ok, true)
   const navigate = { x: 0, y: 64, z: 0, range: 1 }
-  assert.equal((await request('POST', 'move_to', navigate)).payload.ok, true)
+  const stayed = await request('POST', 'move_to', navigate)
+  assert.equal(stayed.payload.ok, true)
+  assert.deepEqual(stayed.payload.result, { pos: [0, 64, 0], already_within_range: true, moved_distance: 0, distance_to_target: 0 })
   assert.equal(navigations, 1)
+  nextPosition = new Vec3(2, 64, 0)
+  const moved = (await request('POST', 'move_to', { x: 3, y: 64, z: 0, range: 1 })).payload.result
+  assert.deepEqual(moved, { pos: [2, 64, 0], already_within_range: false, moved_distance: 2, distance_to_target: 1 })
+  nextPosition = undefined
+  bot.entity.position = new Vec3(0, 64, 0)
   assert.equal((await request('GET', 'status')).payload.result.ready, true)
   const { blocks } = (await request('POST', 'find_blocks', { types: ['oak_log'] })).payload.result
   assert.deepEqual(blocks.map((block: { pos: number[] }) => block.pos), [[2, 64, 1]])
+  assert.deepEqual((await request('POST', 'find_blocks', { types: ['stone'] })).payload.result.blocks, [])
+  for (const type of ['木', '石', 'Oak Log', 'wood', 'toString']) {
+    const invalid = (await request('POST', 'find_blocks', { types: [type] })).payload
+    assert.equal(invalid.error.code, 'unknown_block')
+    assert.equal(invalid.error.block, type)
+  }
   assert.deepEqual((await request('POST', 'get_block', { pos: blocks[0].pos })).payload.result, {
     name: 'oak_log', pos: [2, 64, 1], properties: { axis: 'y' }, diggable: true, hardness: 2, harvest_tool_ok: true,
   })

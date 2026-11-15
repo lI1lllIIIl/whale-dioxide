@@ -1,5 +1,6 @@
 """Explicit offline policy/game doubles; these are not Minecraft or learning acceptance."""
 import copy
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 from harness.game_progress import GameProgress
 from harness.runner import HarnessOptions, Mode, ModeOptions
 from training.algorithms import ppo_targets, update_group
-from training.fragments import FragmentCollector, GameClock, WorldBoundary
+from training.fragments import FragmentCollector, GameClock, TaskLifecycle, WorldBoundary
 from training.rollout import validate_group
 from training.survival import SurvivalWorld, load_config, interface, train_fragments
 from training.checkpoint import digest, load_continuation
@@ -44,8 +45,12 @@ class GameDouble:
 
 
 class PolicyDouble:
-    def __init__(self, mode, game, *, finish_after=None, interrupt_at=None):
+    def __init__(self, mode, game, *, finish_after=None, interrupt_at=None, contract=None):
         self.mode, self.game, self.finish_after, self.interrupt_at = mode, game, finish_after, interrupt_at
+        self.contract = contract if contract is not None else dict(overall_goal='survive', subgoal='collect logs',
+            target_position=None, dimension='overworld', success_conditions=None, return_conditions=None,
+            confirmed_facts=[], next_action='gather', fallback='return to Thinking',
+            budget=dict(max_decisions=64, max_seconds=600))
         self.version = 0; self.n = 0; self.requests = []; self.value_requests = []
         self.trainable = True
 
@@ -61,7 +66,7 @@ class PolicyDouble:
         self.n += 1; self.game.t += .5
         self.requests.append(copy.deepcopy(self.last_messages))
         if self.mode == Mode.THINKING:
-            name, args = 'switch_mode', dict(mode='task', payload=json.dumps(dict(subgoal='collect logs')))
+            name, args = 'switch_mode', dict(mode='task', payload=json.dumps(self.contract))
         elif self.mode == Mode.INTERRUPT:
             self.game.reward += .125
             name, args = 'switch_mode', dict(mode='task', payload='resume the existing contract')
@@ -88,7 +93,92 @@ def collector(game, *, mode=Mode.TASK, limit=2, policies=None, **kwargs):
     return result, policies
 
 
+class TaskBudgetTests(unittest.TestCase):
+    def test_contract_budgets_are_clamped_and_expire_by_either_limit(self):
+        cases = [
+            ({'budget': {'max_decisions': 15, 'max_seconds': 120}}, (15, 120)),
+            ({'resources_limit': {'max_decisions': 15, 'max_seconds': 120}}, (15, 120)),
+            ({'budget': {'max_decisions': 20, 'max_seconds': 90},
+              'resources_limit': {'max_decisions': 15, 'max_seconds': 120}}, (15, 90)),
+            ({'resources_limit': {'max_decisions': 100, 'max_seconds': 900}}, (64, 600)),
+            ({'budget': None, 'resources_limit': {'max_decisions': 15, 'max_seconds': 120}}, (15, 120)),
+            ({'budget': {'max_decisions': True, 'max_seconds': -1},
+              'resources_limit': {'max_decisions': '15', 'max_seconds': 0}}, (64, 600)),
+        ]
+        for contract, (decisions, seconds) in cases:
+            with self.subTest(contract=contract):
+                game = GameDouble()
+                tasks = TaskLifecycle(GameClock(clock=lambda: game.t))
+                tasks.transition({'from': 'thinking', 'to': 'task', 'payload': json.dumps(contract)})
+                self.assertEqual((tasks.current['max_decisions'], tasks.current['max_seconds']),
+                                 (decisions, seconds))
+                tasks.current['decisions'] = decisions - 1
+                game.t = seconds - .01
+                self.assertFalse(tasks.expired())
+                tasks.current['decisions'] += 1
+                self.assertTrue(tasks.expired())
+                tasks.current['decisions'] -= 1
+                game.t = seconds
+                self.assertTrue(tasks.expired())
+
+
 class FragmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_reply_before_dispatch_rolls_back_task_decision(self):
+        game = GameDouble()
+        class CancelledPolicy(PolicyDouble):
+            def sample(self, *args, **kwargs):
+                sample = super().sample(*args, **kwargs)
+                asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+                return sample
+        policies = {m:(CancelledPolicy if m == Mode.TASK else PolicyDouble)(m, game) for m in Mode}
+        session, _ = collector(game, policies=policies)
+        with self.assertRaises(asyncio.CancelledError):
+            await session.collect()
+        self.assertEqual(game.gathers, 0)
+        self.assertEqual(session.tasks.current['decisions'], 0)
+        self.assertEqual(session.fragment['steps'], [])
+        self.assertIsNone(session.candidate)
+        discarded = [d for kind, d in game.events if kind == 'generation_discarded']
+        self.assertEqual(discarded[-1]['reason'], 'collection_ended_before_dispatch')
+        self.assertFalse(discarded[-1]['eligible_for_update'])
+
+    async def test_deadline_during_task_generation_excludes_issuing_thinking(self):
+        from training.thinking_segments import NoTrainablePrefix, retained_episode
+        game = GameDouble()
+        class DeadlinePolicy(PolicyDouble):
+            def sample(self, *args, **kwargs):
+                sample = super().sample(*args, **kwargs)
+                game.t += 5
+                sample.update(finish_reason='time_limit', engine_finish_reason='abort', eos_reached=False)
+                return sample
+        policies = {m:(DeadlinePolicy if m == Mode.TASK else PolicyDouble)(m, game) for m in Mode}
+        session, _ = collector(game, mode=Mode.THINKING, policies=policies,
+            stop=lambda: 'world_time_budget' if game.t >= 5 else None)
+        with self.assertRaisesRegex(WorldBoundary, 'world_time_budget'):
+            await session.collect()
+        session.retain_thinking_tail()
+        self.assertEqual(game.gathers, 0)
+        self.assertEqual(session.tasks.current['decisions'], 0)
+        self.assertEqual(session.tasks.current['end_kind'], 'world_truncated')
+        self.assertEqual(len(session.thinking_steps), 1)
+        with self.assertRaises(NoTrainablePrefix):
+            retained_episode(session, collection_reason='world_time_budget')
+
+    async def test_resources_limit_returns_task_before_default_budget(self):
+        game = GameDouble()
+        contract = dict(subgoal='collect logs', resources_limit=dict(max_decisions=15, max_seconds=120))
+        policies = {m: PolicyDouble(m, game, contract=contract) for m in Mode}
+        session, policies = collector(game, limit=20, policies=policies)
+        result = await session.collect()
+        self.assertEqual(policies[Mode.TASK].n, 15)
+        self.assertEqual(len(result['steps']), 15)
+        self.assertTrue(result['terminal_for_learning'])
+        self.assertEqual(result['task_state']['return_reason'], 'task_budget_expired')
+        self.assertEqual(result['task_state']['max_seconds'], 120)
+        observation = json.loads(policies[Mode.TASK].requests[0][-1]['content'])
+        self.assertEqual(observation['logical_task']['decisions_remaining'], 15)
+        self.assertLessEqual(observation['logical_task']['seconds_remaining'], 120)
+
     async def test_long_task_continues_after_updates_with_same_contract_and_exact_bootstrap_request(self):
         game = GameDouble(); session, policies = collector(game)
         session.options.local_coordinates = True
@@ -163,7 +253,7 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
             stop=lambda: 'world_budget' if game.gathers >= 2 else None)
         with self.assertRaisesRegex(WorldBoundary, 'world_budget'): await session.collect()
         self.assertEqual(policies[Mode.THINKING].n, 1)
-        self.assertEqual(session.tasks.current['status'], 'active')
+        self.assertEqual(session.tasks.current['end_kind'], 'world_truncated')
         self.assertNotIn('bootstrap_value', session.fragment)
         self.assertNotIn('transition', session.fragment['steps'][-1])
 
@@ -295,6 +385,9 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, 'checkpoint write failed'):
                     await train_fragments(config, policies, None, Path(directory), failed_manifest,
                                           dict(sha256='test'), time.monotonic()+1000)
+                interrupted = json.loads((Path(directory)/'world-0000/interrupted-state.json').read_text())
+                self.assertEqual(interrupted['logical_tasks'][-1]['end_kind'], 'infrastructure_failure')
+                self.assertIn('raw_progress_events', interrupted)
         self.assertEqual(failed_manifest['optimizer_steps'], 1)
         self.assertEqual(failed_manifest['applied_optimizer_steps_before_error'], 1)
         self.assertEqual(failed_manifest['groups'][0]['checkpoint_status'], 'saving')
@@ -302,6 +395,16 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProgressPauseTests(unittest.TestCase):
+    def test_thinking_interface_does_not_expose_task_coordinate_mechanics(self):
+        c = load_config('configs/rl/train-survival-thinking-ppo-qwen35.json')
+        prompt = interface(c)['prompts']['thinking']
+        self.assertEqual(interface(c)['role_reasoning'], dict(thinking=True, task=True, interrupt=False))
+        self.assertIn('absolute world xyz', prompt)
+        self.assertIn('Task capabilities', prompt)
+        self.assertIn('inspect_block:', prompt)
+        for phrase in ('local frame', 'local xyz', 'local grid', 'translated into', 'range=1'):
+            self.assertNotIn(phrase, prompt)
+
     def test_optimizer_pause_does_not_consume_death_recovery_budget(self):
         tracker = GameProgress(); tracker.pending = dict(deadline=200000, dimension='overworld',
             position=dict(x=0,y=64,z=0), before={}, recovered={})
@@ -319,7 +422,7 @@ class ProgressPauseTests(unittest.TestCase):
         self.assertEqual(c['fragment_decisions'], 8)
         self.assertEqual(c['task_max_decisions'], 64)
         self.assertNotIn('task_turn_budget', c)
-        self.assertEqual(interface(c)['version'], 'survival-role-fragments-local-v6')
+        self.assertEqual(interface(c)['version'], 'survival-role-fragments-local-v6-thinking-prefix-v1')
 
     def test_legacy_budget_field_is_only_a_fragment_limit(self):
         c = json.loads(Path('configs/rl/train-survival-thinking-ppo-qwen35.json').read_text())

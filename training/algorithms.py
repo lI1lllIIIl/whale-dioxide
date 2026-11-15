@@ -17,6 +17,10 @@ def trainable_parameters(policy):
 
 
 def ppo_targets(episode, settings):
+    if episode.get('role') == 'survival-thinking' and (
+            episode.get('reward_mode') != 'external_thinking_decisions' or
+            episode.get('external_reward_status') != 'scored'):
+        raise ValueError('Thinking PPO requires complete external scores for the retained segment')
     rewards, values = [], []
     for step in episode['steps']:
         sample = step['sample']

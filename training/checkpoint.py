@@ -7,6 +7,54 @@ from .config import local_path
 from .objective import PPO_CREDIT_VERSION
 
 
+SFT_CREDIT_VERSION = 'supervised-completion-v1'
+ACTOR_INITIALIZATION_VERSION = 'task-sft-actor-to-ppo-v1'
+
+
+def sft_actor_checkpoint(directory, policy_config):
+    """Validate only the actor artifacts of the repository's Task SFT format.
+
+    SFT optimizer/RNG and its old prompt/behavior contract are provenance,
+    never PPO training state or compatibility evidence.
+    """
+    directory = local_path(str(directory))
+    record = json.loads((directory/'checkpoint.json').read_text())
+    saved = record.get('config', {})
+    if (record.get('schema_version') != 2 or record.get('experiment') != 'local-map-sft' or
+            record.get('credit_assignment') != SFT_CREDIT_VERSION or
+            saved.get('role') != 'survival-task' or saved.get('algorithm') != {'name': 'sft'}):
+        raise ValueError('Actor initialization requires a Task local-map SFT checkpoint')
+    source_policy = saved.get('policy', {})
+    for key in ('model', 'family', 'revision', 'model_dir', 'quantization', 'lora_r', 'lora_alpha'):
+        if key not in source_policy or source_policy[key] != policy_config[key]:
+            raise ValueError('SFT actor policy identity differs: '+key)
+    for key in ('model', 'revision', 'quantization', 'lora_r', 'lora_alpha'):
+        if record.get('base', {}).get(key) != source_policy[key]:
+            raise ValueError('SFT actor base identity differs: '+key)
+    if type(record.get('policy_version')) is not int or record['policy_version'] < 0:
+        raise ValueError('Invalid SFT source policy version')
+    artifacts = record.get('artifacts_sha256', {})
+    required = {'adapter/adapter_model.safetensors', 'adapter/adapter_config.json'}
+    if not isinstance(artifacts, dict) or not required <= artifacts.keys():
+        raise ValueError('Incomplete SFT actor artifact manifest')
+    for name, expected in artifacts.items():
+        if not name.startswith('adapter/'): continue
+        path = (directory/name).resolve()
+        if (not path.is_relative_to(directory/'adapter') or not path.is_file() or digest(path) != expected):
+            raise ValueError('SFT actor artifact mismatch: '+name)
+    return record
+
+
+def sft_actor_provenance(directory, record, policy_config):
+    directory = local_path(str(directory))
+    return dict(mode=ACTOR_INITIALIZATION_VERSION, checkpoint=str(directory.relative_to(local_path('.'))),
+        checkpoint_manifest_sha256=digest(directory/'checkpoint.json'),
+        actor_sha256=record['artifacts_sha256']['adapter/adapter_model.safetensors'],
+        source_policy_version=record['policy_version'], policy_version=0,
+        source_interface_sha256=record.get('interface_sha256'), source_policy=record['config']['policy'],
+        target_policy=policy_config, critic='fresh_zero_initialized', optimizer='fresh', rng='stage_seed')
+
+
 def digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -56,6 +104,8 @@ def save_checkpoint(directory, policy, optimizer, config, interface_sha256, next
     record = {'schema_version': 2,
               'credit_assignment': PPO_CREDIT_VERSION if config['algorithm']['name'] == 'ppo' else 'episode-grpo-v1',
               'base': policy.metadata, 'policy_version': policy.version,
+              **({'initialization': policy.metadata['training_initialization']}
+                 if 'training_initialization' in policy.metadata else {}),
               'config': config, 'interface_sha256': interface_sha256, 'next_group': next_group,
               **({'reward_source_sha256': digest(local_path(config['reward_source']))}
                  if config.get('role') in ('survival-thinking', 'survival-task', 'interrupt') else

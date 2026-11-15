@@ -67,7 +67,7 @@ def read_config(path):
         prompts[mode] = (path.parent/entry['prompt_file']).read_text().strip()
         if not prompts[mode]:
             raise ValueError('Empty mode prompt')
-        prompts[mode] = coordinate_prompt(prompts[mode])
+        prompts[mode] = coordinate_prompt(prompts[mode], mode.value)
     if config.get('interrupts', {}).get('enabled') and not config['modes']['interrupt']['observe']:
         raise ValueError('Event interrupts require automatic interrupt observations')
     return config, environment_path, environment, prompts, tools

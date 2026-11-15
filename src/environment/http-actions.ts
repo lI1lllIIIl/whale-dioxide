@@ -110,6 +110,22 @@ export class AgentActions {
     if (target && hasPosition(body)) throw badArgs('Choose either coordinates or entity_id')
     const horizontal = !target && !Object.hasOwn(body, 'pos') && !Object.hasOwn(body, 'y')
     const point = target?.position ?? position(horizontal ? { ...body, y: bot.entity.position.y } : body)
+    const start = vector(bot.entity.position)
+    const goal = target ? new GoalFollow(target, range) :
+      horizontal ? new GoalNearXZ(Math.floor(point.x), Math.floor(point.z), range) : new GoalNear(Math.floor(point.x), Math.floor(point.y), Math.floor(point.z), range)
+    const distance = () => {
+      if (mount) {
+        const current = bot.entity.position, destination = target?.position ?? point
+        return Math.hypot(current.x - destination.x, current.z - destination.z)
+      }
+      const current = vector(bot.entity.position).floored(), destination = vector(target?.position ?? point).floored()
+      return horizontal ? Math.hypot(current.x - destination.x, current.z - destination.z) : current.distanceTo(destination)
+    }
+    const alreadyWithinRange = mount ? Math.hypot(start.x - point.x, start.z - point.z) <= Math.max(range, 0.15) :
+      goal.isEnd(start.floored() as unknown as Parameters<typeof goal.isEnd>[0])
+    const feedback = () => ({ already_within_range: alreadyWithinRange,
+      moved_distance: from === bot.game.dimension ? start.distanceTo(vector(bot.entity.position)) : null,
+      distance_to_target: from === bot.game.dimension ? distance() : null })
     if (mount) {
       const started = Date.now()
       const speed = /boat/.test(mount.name ?? '') ? 8 : mount.name === 'strider' ? 4 : mount.name === 'pig' ? 5 : 9
@@ -121,7 +137,7 @@ export class AgentActions {
           const delta = vector(current).minus(vector(bot.entity.position))
           const dist = Math.hypot(delta.x, delta.z)
           if (dist <= Math.max(range, 0.15)) {
-            return { drove: true, vehicle: entityRef(mount), pos: pos(bot.entity.position), dist: round(dist), ms: Date.now() - started }
+            return { drove: true, vehicle: entityRef(mount), pos: pos(bot.entity.position), dist: round(dist), ms: Date.now() - started, ...feedback() }
           }
           await bot.lookAt(new Vec3(current.x, bot.entity.position.y + 1.62, current.z), true)
           this.check(signal)
@@ -130,12 +146,10 @@ export class AgentActions {
         }
       } finally { if (vehicle(bot) === mount) bot.moveVehicle(0, 0) }
     }
-    const goal = target ? new GoalFollow(target, range) :
-      horizontal ? new GoalNearXZ(Math.floor(point.x), Math.floor(point.z), range) : new GoalNear(Math.floor(point.x), Math.floor(point.y), Math.floor(point.z), range)
     await this.go(goal, signal)
     if (target) this.entity(target.id)
     const to = bot.game.dimension
-    return { pos: pos(bot.entity.position), ...(from === to ? {} : { dimension_changed: { from, to } }) }
+    return { pos: pos(bot.entity.position), ...feedback(), ...(from === to ? {} : { dimension_changed: { from, to } }) }
   }
 
   async dismount(signal: AbortSignal) {

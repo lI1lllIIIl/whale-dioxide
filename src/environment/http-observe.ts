@@ -37,7 +37,8 @@ export function itemPayload(item: Item | null | undefined, slot?: number) {
   const blockEntity = data?.BlockEntityTag?.value as Record<string, { value?: unknown }> | undefined
   return { name: view.name, count: view.count, slot: slot ?? item.slot,
     ...(view.durability?.remaining != null ? { durability: [view.durability.remaining, view.durability.maximum] } : {}),
-    ...(view.enchants.length ? { enchantments: view.enchants } : {}),
+    ...(view.durability === null ? { durability: null } : {}),
+    enchantments: view.enchants,
     ...(item.customName ? { custom_name: item.customName } : {}),
     ...(data?.Potion?.value ? { potion: data.Potion.value } : {}),
     ...(blockEntity?.Patterns?.value ? { banner_patterns: blockEntity.Patterns.value } : {}),

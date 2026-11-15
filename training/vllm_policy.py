@@ -217,10 +217,10 @@ class VLLMPolicies:
                     raise ValueError('vLLM did not load the selected adapter')
                 metadata = dict(model=config['model'], revision=config['revision'], quantization='none',
                     compute_dtype='bfloat16', backend='vllm', vllm=importlib.metadata.version('vllm'),
-                    thinking=m==Mode.THINKING, max_context_tokens=configs[m]['max_context_tokens'],
+                    thinking=m in (Mode.THINKING, Mode.TASK), max_context_tokens=configs[m]['max_context_tokens'],
                     max_new_tokens=configs[m]['max_new_tokens'], base_weights_verified=True,
                     shared_engine_modes=[v.value for v in modes], evaluated_adapter=evaluated)
-                policies[m] = VLLMPolicy(configs[m], tokenizer, engine, thinking=m==Mode.THINKING,
+                policies[m] = VLLMPolicy(configs[m], tokenizer, engine, thinking=m in (Mode.THINKING, Mode.TASK),
                     adapter=adapter, saved=saved, metadata=metadata, log=self.log)
             self.log('vllm_engine_ready', dict(modes=[m.value for m in modes], model=config['model'],
                                              load_seconds=time.monotonic()-load_started))

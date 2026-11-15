@@ -112,6 +112,7 @@ class GameClient:
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
                 'inventory_items': inventory['items'], 'empty_slots': inventory['empty_slots'],
                 'held_item': (inventory['held'] or {}).get('name'),
+                'offhand_item': inventory.get('offhand'),
                 'local_map': local_map,
                 'entity_scan': dict(radius=32, origin=point(scan.get('origin', status['pos'])),
                                     distance='3d', scope='client_tracked'),

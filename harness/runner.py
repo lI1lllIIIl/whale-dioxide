@@ -159,6 +159,12 @@ class HarnessState:
 
 
 def entry_messages(options, entry):
+    if entry.target == Mode.TASK:
+        from .task_conditions import payload_conditions
+        try:
+            payload_conditions(entry.payload)
+        except ValueError as error:
+            raise HarnessError('invalid_task_conditions', str(error)) from error
     if options.validate_entry:
         options.validate_entry(entry)
     messages = options.format_entry(entry)
@@ -240,14 +246,33 @@ async def run_harness(options: HarnessOptions, payload: str | None = None, *, st
             runtime.interrupt_state = manager.snapshot(diagnostic=True)
 
 
+def reenter_session(session, delivered, payload):
+    """Replace the active entry; retain the former entry as historical evidence."""
+    historical = []
+    for message in session.initial:
+        try:
+            value = json.loads(message['content'])
+        except (TypeError, ValueError):
+            value = None
+        if not isinstance(value, dict):
+            value = dict(content=message['content'])
+        historical.append(dict(role='user', content=json.dumps(
+            {**value, 'kind': 'historical_mode_entry'}, ensure_ascii=False)))
+    if session.history:
+        session.history[-1] = [*historical, *session.history[-1]]
+    elif historical:
+        session.history.append(historical)
+    session.memory.invalidate('mode_reentry')
+    session.initial = copy.deepcopy(delivered)
+    session.entry_payload = payload
+
+
 def controller_switch(options, runtime, source, target, payload, reason, turn):
     """Commit a controller transition without an invented assistant sample."""
     entry = Entry(source, target, payload)
     delivered = entry_messages(options.modes[target], entry)
     if target in runtime.sessions and target != Mode.INTERRUPT:
-        runtime.sessions[target].memory.invalidate('mode_reentry')
-        runtime.sessions[target].pending.extend(delivered)
-        runtime.sessions[target].entry_payload = payload
+        reenter_session(runtime.sessions[target], delivered, payload)
     else:
         runtime.sessions[target] = Session(delivered, entry_payload=payload)
     runtime.mode, runtime.switches, runtime.turns = target, runtime.switches+1, turn+1
@@ -339,9 +364,7 @@ async def _run(options, payload, runtime):
             entry = Entry(mode, target, handoff.payload)
             delivered = entry_messages(options.modes[target], entry)
             if target in sessions:
-                sessions[target].memory.invalidate('mode_reentry')
-                sessions[target].pending.extend(delivered)
-                sessions[target].entry_payload = handoff.payload
+                reenter_session(sessions[target], delivered, handoff.payload)
             else:
                 sessions[target] = Session(delivered, entry_payload=handoff.payload)
             machine.switch(target)
@@ -485,9 +508,7 @@ async def _run(options, payload, runtime):
             continue
         if entry:
             if entry.target in sessions and entry.target != Mode.INTERRUPT:
-                sessions[entry.target].memory.invalidate('mode_reentry')
-                sessions[entry.target].pending.extend(target_messages)
-                sessions[entry.target].entry_payload = entry.payload
+                reenter_session(sessions[entry.target], target_messages, entry.payload)
             else:
                 sessions[entry.target] = Session(target_messages, entry_payload=entry.payload)
             machine.switch(entry.target)

@@ -13,6 +13,13 @@ from harness.local_coordinates import DecisionCoordinates, LocalCoordinateModel,
 from harness.runner import HarnessOptions, HarnessState, Mode, ModeOptions, run_harness
 
 
+def assignment(target=None, dimension='overworld', **changes):
+    return dict(dict(overall_goal='survive', subgoal='inspect target', target_position=target,
+        dimension=dimension, success_conditions=None, return_conditions=None, confirmed_facts=[],
+        next_action='inspect the target', fallback='return to Thinking',
+        budget=dict(max_decisions=15, max_seconds=120)), **changes)
+
+
 def observation(x=24.5, dimension='overworld'):
     return dict(position=dict(x=x, y=88, z=7.5), pos=[x, 88, 7.5], dimension=dimension,
                 connected=True, alive=True, ready=True, health=20, inventory={},
@@ -37,6 +44,64 @@ def arguments(reply):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_task_retains_own_world_position_across_movement_and_dimension_change(self):
+        old = observation(x=-.25)
+        old['local_map']['origin'][0] = -1
+        current = observation(x=26.5, dimension='the_nether')
+        raw = request(old) + request(current)
+        original = copy.deepcopy(raw)
+        rendered = DecisionCoordinates(raw, mode='task').messages()
+        for source, entry in zip((old, current), rendered):
+            state = json.loads(entry['content'])['state']
+            self.assertEqual(state['global_position'], source['position'])
+            self.assertEqual(state['dimension'], source['dimension'])
+        self.assertEqual(json.loads(rendered[-1]['content'])['state']['position'], dict(x=.5, y=0, z=.5))
+        for mode in ('thinking', 'interrupt'):
+            state = json.loads(DecisionCoordinates(request(current), mode=mode).messages()[-1]['content'])['state']
+            self.assertNotIn('global_position', state)
+        self.assertEqual(raw, original)
+
+    def test_thinking_task_contract_rejects_free_targets_and_preserves_horizontal_location(self):
+        thinking = DecisionCoordinates(request(), mode='thinking')
+        target = dict(x=27, z=7)
+        native = message('switch_mode', dict(mode='task', payload=json.dumps(assignment(target))))
+        original = copy.deepcopy(native)
+        canonical = json.loads(arguments(thinking.resolve_message(native))['payload'])
+        self.assertEqual(native, original)
+        self.assertEqual(canonical['target_position'], target)
+        for x, expected in [(24.5, 3), (26.5, 1)]:
+            raw = [dict(role='user', content=json.dumps(dict(kind='mode_entry', payload=json.dumps(canonical)))),
+                   *request(observation(x=x))]
+            local = json.loads(json.loads(DecisionCoordinates(raw).messages()[0]['content'])['payload'])
+            self.assertEqual(local['target_position'], dict(x=expected, z=0))
+            self.assertNotIn('y', local['target_position'])
+            restored = DecisionCoordinates(request(observation(x=x))).resolve_message(message(
+                'switch_mode', dict(mode='thinking', payload=json.dumps(local))))
+            self.assertEqual(json.loads(arguments(restored)['payload'])['target_position'], target)
+        unknown = json.loads(arguments(thinking.resolve_message(message('switch_mode',
+            dict(mode='task', payload=json.dumps(assignment())))))['payload'])
+        self.assertIsNone(unknown['target_position'])
+        self.assertIsNone(unknown['success_conditions'])
+        foreign = DecisionCoordinates(request(observation(dimension='the_nether')))
+        projected = foreign.project(canonical)
+        self.assertNotIn('target_position', projected)
+        self.assertIn('target_position_ref', projected)
+        returned = foreign.resolve_message(message('switch_mode', dict(mode='thinking', payload=json.dumps(projected))))
+        self.assertEqual(json.loads(arguments(returned)['payload'])['target_position'], target)
+        for payload in (None, 'go to map row 2 column 0', json.dumps(dict(subgoal='go north')),
+                        json.dumps(assignment(target, world_approx=[27, 88, 7])),
+                        json.dumps(assignment(target, confirmed_facts=dict(position_x=27))),
+                        json.dumps(assignment(target, next_action=dict(map_origin=[27, 88, 7]))),
+                        json.dumps(assignment([27, 88, 7])), json.dumps(assignment(dict(x=27))),
+                        json.dumps(assignment(dict(x=27, y=None, z=7))),
+                        json.dumps(assignment(dict(x=True, z=7))),
+                        json.dumps(assignment(dict(x=float('inf'), z=7)))):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                thinking.resolve_message(message('switch_mode', dict(mode='task', payload=payload)))
+        # An inherited horizontal target does not relax any actual tool schema.
+        with self.assertRaises(ValueError):
+            DecisionCoordinates(request()).resolve_message(message('navigate', dict(position=dict(x=1, z=0))))
+
     def test_complete_input_projects_observations_feedback_and_memory_without_mutating_raw_data(self):
         state = observation()
         state.update(nearby_entities=[dict(id=7, name='cow', type='animal', position=dict(x=25.125, y=88.5, z=6.25))],
@@ -53,6 +118,7 @@ class ProjectionTests(unittest.TestCase):
         rendered = DecisionCoordinates(raw).messages()
         value = json.loads(rendered[-1]['content'])
         self.assertEqual(value['state']['position'], dict(x=.5, y=0, z=.5))
+        self.assertEqual(value['state']['global_position'], state['position'])
         self.assertNotIn('pos', value['state'])
         self.assertEqual(value['state']['local_map']['origin'], [0, 0, 0])
         cow = value['state']['nearby_entities']['sectors']['NE']['cow']['nearest'][0]
@@ -124,12 +190,18 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             nonlocal task_turn
             seen.append((mode, copy.deepcopy(messages)))
             fresh = json.loads(messages[-1]['content'])
-            self.assertEqual(fresh['state']['local_map']['origin'], [0, 0, 0])
+            if mode == Mode.TASK:
+                self.assertEqual(fresh['state']['global_position'], state['position'])
+            self.assertEqual(fresh['state']['local_map']['origin'],
+                             [26, 88, 7] if mode == Mode.THINKING else [0, 0, 0])
             if mode in (Mode.THINKING, Mode.INTERRUPT):
                 entry = next(json.loads(m['content']) for m in messages if m['role'] == 'user'
                              and json.loads(m['content']).get('kind') == 'mode_entry')
                 payload = json.loads(entry['payload'])
-                self.assertEqual(payload['chest']['position'], dict(x=1, y=0, z=0))
+                self.assertEqual(payload['chest']['position'],
+                                 dict(x=27, y=88, z=7) if mode == Mode.THINKING else dict(x=1, y=0, z=0))
+                if mode == Mode.THINKING:
+                    payload = assignment(payload['chest']['position'])
                 return dict(message=message('switch_mode', dict(mode='task', payload=json.dumps(payload)), 'return-' + mode.value))
             task_turn += 1
             if task_turn == 1:

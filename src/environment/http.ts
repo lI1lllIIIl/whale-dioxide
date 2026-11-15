@@ -47,7 +47,12 @@ function findBlocks({ bot }: MineflayerGame, body: Body) {
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) throw badArgs('limit must be a positive integer')
   if (properties !== undefined && !isObject(properties)) throw badArgs('properties must be an object')
   if (mature !== undefined && typeof mature !== 'boolean') throw badArgs('mature must be a boolean')
-  const ids = types === undefined ? null : new Set(types.map(name => bot.registry.blocksByName[name]?.id))
+  const ids = types === undefined ? null : new Set(types.map(name => {
+    if (!Object.hasOwn(bot.registry.blocksByName, name)) {
+      throw new ActionError('unknown_block', 'Use an exact registry block name, e.g. oak_log; map symbols and display names are not names', { block: name })
+    }
+    return bot.registry.blocksByName[name]!.id
+  }))
   const origin = bot.entity.position
   const positions = bot.findBlocks({
     matching: block => block !== null && !air.has(block.name) && (!ids || ids.has(block.type)),
