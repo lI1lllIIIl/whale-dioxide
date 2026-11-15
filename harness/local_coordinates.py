@@ -119,8 +119,12 @@ class DecisionCoordinates:
         for original in self.raw_messages:
             message = copy.deepcopy(original)
             dimension = message.pop('_coordinate_dimension', self.frame.dimension)
-            for call in message.get('tool_calls', []):
+            for call in message.get('tool_calls') or []:
                 binding = call.pop('_coordinate_frame', {})
+                if binding.get('unresolved'):
+                    # Rejected native API output is historical provider text,
+                    # including incomplete JSON, and was never a world action.
+                    continue
                 args = json.loads(call['function']['arguments'])
                 call['function']['arguments'] = json.dumps(self.project(args, binding.get('dimension', dimension)),
                                                          ensure_ascii=False, separators=(',', ':'))
@@ -183,7 +187,7 @@ class DecisionCoordinates:
     def resolve_message(self, message):
         """Keep the sampled message unchanged; resolve a dispatch-only copy."""
         resolved = copy.deepcopy(message)
-        for call in resolved.get('tool_calls', []):
+        for call in resolved.get('tool_calls') or []:
             args = json.loads(call['function']['arguments'])
             if not isinstance(args, dict):
                 raise ValueError('Tool arguments must be an object')
@@ -237,6 +241,13 @@ def resolve_model_message(decision, message):
         raise HarnessError('invalid_model_output', str(error) + '; no action was executed') from error
 
 
+def unresolved_model_message(message):
+    result = copy.deepcopy(message)
+    for call in result.get('tool_calls') or []:
+        call['_coordinate_frame'] = {'unresolved': True}
+    return result
+
+
 class LocalCoordinateModel:
     """Coordinate boundary for the ordinary ChatModel three-mode entrypoint."""
     def __init__(self, model, *, mode, log):
@@ -246,8 +257,22 @@ class LocalCoordinateModel:
         return getattr(self.model, name)
 
     async def complete(self, messages, tools):
+        from .runner import HarnessError
         decision, local = model_request(messages, log=self.log, mode=self.mode, turn=None)
-        reply = await self.model.complete(local, tools)
+        try:
+            reply = await self.model.complete(local, tools)
+        except HarnessError as error:
+            if hasattr(error, 'model_reply'):
+                error.model_message = unresolved_model_message(error.model_reply['message'])
+                self.log('harness_model_response_local', dict(mode=self.mode, reply=copy.deepcopy(error.model_reply),
+                    coordinate_version=COORDINATE_VERSION, coordinate_space='local' if decision.local else 'world'))
+            raise
         self.log('harness_model_response_local', dict(mode=self.mode, reply=copy.deepcopy(reply),
             coordinate_version=COORDINATE_VERSION, coordinate_space='local' if decision.local else 'world'))
-        return {**reply, 'message': resolve_model_message(decision, reply['message'])}
+        try:
+            message = resolve_model_message(decision, reply['message'])
+        except HarnessError as error:
+            if getattr(self.model, 'provider', None) == 'deepseek':
+                error.model_message = unresolved_model_message(reply['message'])
+            raise
+        return {**reply, 'message': message}

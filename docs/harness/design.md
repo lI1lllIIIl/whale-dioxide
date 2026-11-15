@@ -10,6 +10,8 @@
 - `src/environment/http.ts`：本地 Agent API 服务，复用 Mineflayer 和调度器。Harness 只调用 v1.3 标准路由，在 Python 侧组合观察、采集、熔炼和奖励计算。
 - `harness/cli.py`：配置、日志、连接及运行入口。
 
+DeepSeek 原生 API、Thinking／Task API 与本地 Interrupt 的混合冻结评估，以及云端取消边界见 [DeepSeek API 接入](deepseek-api.md)。
+
 默认在 `127.0.0.1` 启动免认证服务。使用现有服务时，将 `AIMC_GAME_API_URL` 设为完整的 API Base URL（含 `/api/v1`），需要认证时用 `AIMC_GAME_API_TOKEN` 提供 Bearer Token。
 
 ```mermaid

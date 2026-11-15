@@ -10,7 +10,6 @@ adapter is used.
 import argparse
 import asyncio
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,7 @@ import time
 import traceback
 import urllib.request
 
+from scripts.minecraft_assets import server_command, SERVER_SHA256
 from harness.cli import feedback
 from harness.config import read_config
 from harness.game import GameClient
@@ -87,7 +87,7 @@ def main():
             raise ValueError('Instance-11 world already exists; refusing to reuse it')
         if not any(line.strip() == 'eula=true' for line in (SERVER / 'eula.txt').read_text().splitlines()):
             raise ValueError('The project server assets must carry the prior EULA consent')
-        record['server_jar_sha256'] = hashlib.sha256((SERVER / 'server.jar').read_bytes()).hexdigest()
+        record['server_jar_sha256'] = SERVER_SHA256
         properties = '\n'.join([
             'server-ip=127.0.0.1', 'server-port=25576', 'online-mode=false',
             'level-name=world', 'level-seed=20261110', 'level-type=minecraft:flat',
@@ -98,8 +98,7 @@ def main():
         ]) + '\n'
         (SERVER / 'server.properties').write_text(properties)
         stream = (directory / 'minecraft-console.log').open('x'); streams.append(stream)
-        java = subprocess.Popen([str(ROOT / '.runtime/java17/bin/java'), '-XX:ActiveProcessorCount=2',
-                                 '-Xms512M', '-Xmx2G', '-jar', 'server.jar', 'nogui'],
+        java = subprocess.Popen(server_command(ROOT, SERVER),
                                 cwd=SERVER, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT,
                                 text=True)
         processes.append(java)

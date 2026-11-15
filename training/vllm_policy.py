@@ -17,12 +17,19 @@ from training.policy import HFPolicy
 def inference_settings(value=None):
     result = dict(backend='hf', gpu_memory_utilization=dict(task=.6, interrupt=.3),
                   enforce_eager=False, enable_prefix_caching=True, max_context_tokens=None)
+    if isinstance(value, dict) and 'api_models' in value:
+        result['api_models'] = None
     if value is not None:
         if not isinstance(value, dict) or set(value)-set(result):
             raise ValueError('Unknown evaluation inference configuration')
         result.update(copy.deepcopy(value))
-    if result['backend'] not in ('hf', 'vllm'):
-        raise ValueError('evaluation.inference.backend must be hf or vllm')
+    if result['backend'] not in ('hf', 'vllm', 'api'):
+        raise ValueError('evaluation.inference.backend must be hf, vllm or api')
+    if result['backend'] == 'api':
+        from training.api_policy import api_models
+        result['api_models'] = api_models(result.get('api_models'))
+    elif 'api_models' in result:
+        raise ValueError('api_models requires evaluation.inference.backend=api')
     memory = result['gpu_memory_utilization']
     if not isinstance(memory, dict) or set(memory) != {'task', 'interrupt'} or any(
             isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)

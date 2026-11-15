@@ -3,19 +3,67 @@ import asyncio
 import copy
 import os
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from .runner import HarnessError, validate_message
+
+
+def validate_model_options(options):
+    """Validate HTTP settings without reading credentials or opening a connection."""
+    required = {'endpoint_env', 'model_env', 'timeout_ms', 'max_completion_tokens'}
+    optional = {'provider', 'thinking', 'reasoning_effort', 'cancellation', 'api_key_env', 'api_key_file'}
+    if not isinstance(options, dict) or not required <= set(options) or set(options)-required-optional:
+        raise ValueError('Invalid model configuration fields')
+    provider = options.get('provider', 'openai')
+    if provider not in ('openai', 'deepseek'):
+        raise ValueError('model.provider must be openai or deepseek')
+    if len(set(options) & {'api_key_env', 'api_key_file'}) != 1:
+        raise ValueError('Specify exactly one of model.api_key_env and model.api_key_file')
+    for key in ('endpoint_env', 'model_env', 'api_key_env', 'api_key_file'):
+        if key not in options:
+            continue
+        if not isinstance(options[key], str) or not options[key].strip() or len(options[key]) > 1000:
+            raise ValueError('Invalid model '+key)
+    completion_limit = 16384 if provider == 'deepseek' else 8192
+    for key, low, high in (('timeout_ms', 1, 300000), ('max_completion_tokens', 1, completion_limit)):
+        if type(options[key]) is not int or not low <= options[key] <= high:
+            raise ValueError('Invalid model '+key)
+    if provider != 'deepseek' and any(key in options for key in ('thinking', 'reasoning_effort')):
+        raise ValueError('thinking and reasoning_effort require provider=deepseek')
+    if 'thinking' in options and options['thinking'] not in ('enabled', 'disabled'):
+        raise ValueError('model.thinking must be enabled or disabled')
+    if 'reasoning_effort' in options and options['reasoning_effort'] not in ('none', 'low', 'high', 'max'):
+        raise ValueError('Invalid DeepSeek reasoning_effort')
+    if options.get('thinking') == 'enabled' and options.get('reasoning_effort') == 'none':
+        raise ValueError('Enabled thinking conflicts with reasoning_effort=none')
+    if options.get('cancellation', 'acknowledged') not in ('acknowledged', 'client'):
+        raise ValueError('model.cancellation must be acknowledged or client')
+    if options.get('cancellation') == 'client' and provider != 'deepseek':
+        raise ValueError('Client-only cancellation is supported only for provider=deepseek')
 
 
 class ChatModel:
     def __init__(self, options, env=None, client=None):
         env = os.environ if env is None else env
         self.options = copy.deepcopy(options)
+        validate_model_options(options)
+        self.provider = options.get('provider', 'openai')
+        self.cancellation = options.get('cancellation', 'acknowledged')
         self.endpoint = env.get(options['endpoint_env'], '')
         self.model = env.get(options['model_env'], '')
-        self.key = env.get(options['api_key_env'])
+        if 'api_key_file' in options:
+            try:
+                self.key = Path(options['api_key_file']).expanduser().read_text(encoding='utf-8').strip()
+            except (OSError, ValueError, RuntimeError):
+                raise HarnessError('model_not_configured', 'Could not read model.api_key_file') from None
+            if not self.key:
+                raise HarnessError('model_not_configured', 'model.api_key_file is empty')
+        else:
+            self.key = env.get(options['api_key_env'])
         if not self.endpoint or not self.model:
             raise HarnessError('model_not_configured', f"Set {options['endpoint_env']} and {options['model_env']}")
+        if self.provider == 'deepseek' and not self.key:
+            raise HarnessError('model_not_configured', f"Set {options['api_key_env']}")
         parsed = urlsplit(self.endpoint)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise HarnessError('invalid_endpoint', 'Use a full HTTP(S) URL without embedded credentials or query parameters')
@@ -33,8 +81,12 @@ class ChatModel:
         return {'Authorization': 'Bearer ' + self.key} if self.key else {}
 
     async def prepare_cancellation(self):
-        """Require an acknowledged cancellation protocol for managed interrupts."""
+        """Verify the explicitly selected generation-cancellation capability."""
+        if self.cancellation == 'client': return
         if self.control_origin is not None: return
+        if self.provider == 'deepseek':
+            raise HarnessError('model_cancellation_unsupported',
+                'DeepSeek has no supported acknowledged remote-stop interface; client cancellation must be explicitly configured')
         import httpx
         url = urlsplit(self.endpoint)
         origin = urlunsplit((url.scheme, url.netloc, '', '', ''))
@@ -89,7 +141,18 @@ class ChatModel:
         import httpx  # Offline config/runner imports need no HTTP dependency.
         self._client()
         timeout = self.options['timeout_ms'] / 1000
-        body = {'model': self.model, 'messages': messages,
+        if self.provider == 'deepseek':
+            # DeepSeek strict tools require the beta endpoint and a restricted
+            # schema. Ordinary tools keep optional arguments and local checks.
+            body = {'model': self.model, 'messages': copy.deepcopy(messages),
+                    'tools': [{'type': 'function', 'function': {k: copy.deepcopy(v) for k, v in tool.items()
+                               if k != 'strict'}} for tool in tools],
+                    'tool_choice': 'auto', 'max_tokens': self.options['max_completion_tokens']}
+            for key in ('thinking', 'reasoning_effort'):
+                if key in self.options:
+                    body[key] = {'type': self.options[key]} if key == 'thinking' else self.options[key]
+        else:
+            body = {'model': self.model, 'messages': messages,
                 # Optional Agent API controls use ordinary JSON Schema;
                 # the game bridge still validates all supplied arguments.
                 'tools': [{'type': 'function', 'function': {**tool, 'strict':
@@ -119,9 +182,30 @@ class ChatModel:
             body = response.json()
             message = body['choices'][0]['message']
             validate_message(message)
+            if body.get('usage') is not None and not isinstance(body['usage'], dict):
+                raise ValueError('Invalid usage object')
         except (ValueError, TypeError, KeyError, IndexError) as error:
             raise HarnessError('invalid_model_response', 'Expected a valid Chat Completions response') from error
-        return {'message': message, 'usage': body.get('usage'), 'resolved_model': body.get('model'), 'response_id': body.get('id')}
+        reason = body['choices'][0].get('finish_reason')
+        result = {'message': message, 'usage': body.get('usage'), 'resolved_model': body.get('model'),
+                  'response_id': body.get('id'), 'finish_reason': reason}
+        if self.provider == 'deepseek' and reason not in ('stop', 'tool_calls'):
+            code = {'length': 'generation_token_limit', 'aborted': 'model_generation_aborted',
+                    'content_filter': 'model_content_filtered',
+                    'insufficient_system_resource': 'model_resource_exhausted'}.get(
+                        reason if isinstance(reason, str) else None, 'invalid_model_response')
+            detail = (' ended with '+reason if code != 'invalid_model_response' else ' did not finish successfully')
+            error = HarnessError(code, 'Model generation'+detail+'; no action was executed')
+            error.details = {'finish_reason': reason, 'engine_finish_reason': reason,
+                             'completion_tokens': (body.get('usage') or {}).get('completion_tokens')}
+            error.model_reply = result
+            error.model_message = copy.deepcopy(message)
+            raise error
+        return result
+
+    def cancellation_metadata(self):
+        return dict(mode=self.cancellation, remote_stop_confirmation_required=self.cancellation == 'acknowledged',
+                    remote_compute_or_billing_may_continue=self.cancellation == 'client')
 
     async def close(self):
         if self.owned and self.client is not None:

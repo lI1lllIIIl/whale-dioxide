@@ -15,6 +15,7 @@ import traceback
 import urllib.request
 import uuid
 
+from scripts.minecraft_assets import server_command, remove_local_binaries
 from harness.game import GameClient
 from harness.game_tools import TOOLS
 from harness.model import ChatModel
@@ -106,13 +107,19 @@ class OwnedRuntime:
                     child.kill(); child.wait(timeout=10)
         for stream in self.streams:
             stream.close()
+        if getattr(self, 'server', None) is not None:
+            if self.java is not None and self.java.poll() is None:
+                self.cleanup_errors.append('Server still running; runtime files were retained')
+            else:
+                try:
+                    remove_local_binaries(self.server)
+                except OSError as error:
+                    self.cleanup_errors.append('Runtime cleanup failed: '+str(error))
 
 
 def setup(runtime, continuing=False):
     if (SERVER / 'world').exists() and not continuing:
         raise ValueError('Dedicated world exists; refusing to overwrite or silently reuse it')
-    if hashlib.sha256((SERVER / 'server.jar').read_bytes()).hexdigest() != 'c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363':
-        raise ValueError('Official Minecraft 1.20.4 JAR checksum differs')
     if 'eula=true' not in (SERVER / 'eula.txt').read_text().splitlines():
         raise ValueError('Missing prior EULA consent in the project server assets')
     (SERVER / 'server.properties').write_text('\n'.join([
@@ -122,8 +129,8 @@ def setup(runtime, continuing=False):
         'view-distance=4', 'simulation-distance=4', 'max-players=2', 'generate-structures=false',
         'enable-rcon=false', 'max-tick-time=60000', 'initial-enabled-packs=vanilla',
     ]) + '\n')
-    runtime.java = runtime.start([str(ROOT / '.runtime/java17/bin/java'), '-XX:ActiveProcessorCount=2',
-        '-Xms512M', '-Xmx2G', '-jar', 'server.jar', 'nogui'], 'minecraft-console.log',
+    runtime.server = SERVER
+    runtime.java = runtime.start(server_command(ROOT, SERVER), 'minecraft-console.log',
         cwd=SERVER, stdin=subprocess.PIPE, text=True)
     runtime.ready(lambda: 'Done (' in (runtime.directory / 'minecraft-console.log').read_text(), runtime.java)
     for command in ['gamerule doMobSpawning false', 'gamerule doDaylightCycle false',

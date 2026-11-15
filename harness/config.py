@@ -8,6 +8,7 @@ from .runner import Mode
 from .interrupts import settings
 from .local_map import settings as map_settings
 from .local_coordinates import coordinate_prompt
+from .model import validate_model_options
 
 
 def exact(value, keys, name):
@@ -53,11 +54,13 @@ def read_config(path):
     for mode in Mode:
         entry = config['modes'][mode.value]
         exact(entry, 'model prompt_file tools observe', mode.value)
-        exact(entry['model'], 'endpoint_env model_env api_key_env timeout_ms max_completion_tokens', 'model')
-        for name in ['endpoint_env', 'model_env', 'api_key_env']:
-            text(entry['model'][name], name)
+        validate_model_options(entry['model'])
+        for name in ['endpoint_env', 'model_env', 'api_key_env', 'api_key_file']:
+            if name in entry['model']:
+                text(entry['model'][name], name)
         integer(entry['model']['timeout_ms'], 100, 300000, 'model timeout')
-        integer(entry['model']['max_completion_tokens'], 64, 8192, 'completion budget')
+        completion_limit = 16384 if entry['model'].get('provider') == 'deepseek' else 8192
+        integer(entry['model']['max_completion_tokens'], 64, completion_limit, 'completion budget')
         if entry['observe'] is not True:
             raise ValueError('Local-coordinate modes require automatic observations')
         selected = entry['tools']

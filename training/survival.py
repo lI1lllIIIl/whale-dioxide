@@ -117,7 +117,7 @@ def prepare_server(seed, *, level_name=None, lock_fd=None):
     if not server.exists():
         source=ROOT/'servers/aimc-1.20.4-9'
         server.mkdir()
-        for name in ['server.jar','eula.txt','ops.json','whitelist.json','banned-ips.json','banned-players.json']:
+        for name in ['eula.txt','ops.json','whitelist.json','banned-ips.json','banned-players.json']:
             shutil.copy2(source/name,server/name)
         props=(source/'server.properties').read_text()
         (server/'server.properties').write_text(props.replace('server-port=25574','server-port=25575'))

@@ -237,7 +237,7 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_evaluation_world_lifecycle_reuses_contract_and_preserves_repeat_seed_worlds(self):
         shared=load_config(ROOT/'configs/rl/survival-alternating-9b.json')
         c=evaluation_config(shared,{r:None for r in shared['roles']})
-        c.update(world_seeds=[11,11],max_turns=6)
+        c.update(world_seeds=[11,11],max_turns=6,max_context_chars=131072)
         games,levels=[],[]
         class Game(GameDouble):
             def __init__(self):
@@ -274,6 +274,7 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
                  patch('training.survival.controller'), \
                  patch('training.survival_eval.FrozenRollout',wraps=FrozenRollout) as rollouts:
                 await evaluate_worlds(c,policies,out,manifest,contract,time.monotonic()+5)
+            self.assertEqual(rollouts.call_args.args[0].max_context_chars, 131072)
             modes=rollouts.call_args.args[0].modes
             for mode in (Mode.TASK,Mode.INTERRUPT):
                 self.assertIn('use_item',{tool['name'] for tool in modes[mode].tools})

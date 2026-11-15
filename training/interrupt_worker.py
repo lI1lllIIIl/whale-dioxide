@@ -1,13 +1,13 @@
 """Owned Minecraft worker for generated interrupt scenes and frozen collection."""
 import asyncio
 from collections import Counter
-import hashlib
 import json
 import math
 from pathlib import Path
 import shutil
 import subprocess
 
+from scripts.minecraft_assets import server_command
 from harness.game import GameClient
 from scripts.experiments.interrupt_screen import OwnedRuntime, ROOT
 from training.interrupt_scenarios import MOBS, terrain, validate
@@ -96,12 +96,8 @@ class ScenarioRuntime(OwnedRuntime):
         self.server.mkdir()
         first_life_pack(self.server)
         source = ROOT / 'servers/aimc-1.20.4-11'
-        expected = 'c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363'
-        if hashlib.sha256((source/'server.jar').read_bytes()).hexdigest() != expected:
-            raise ValueError('Minecraft JAR checksum differs')
         if 'eula=true' not in (source/'eula.txt').read_text().splitlines():
             raise ValueError('Missing prior EULA consent')
-        shutil.copy2(source/'server.jar', self.server/'server.jar')
         shutil.copy2(source/'eula.txt', self.server/'eula.txt')
         properties = [f'server-port={self.game_port}', 'server-ip=127.0.0.1', 'online-mode=false',
             'level-name=world', 'level-seed=20261110', 'level-type=minecraft:flat', 'gamemode=survival',
@@ -112,8 +108,7 @@ class ScenarioRuntime(OwnedRuntime):
         config = json.loads((ROOT/'configs/text-interrupt-eval.json').read_text())
         config['server'].update(port=self.game_port, username=self.username)
         self.environment_path.write_text(json.dumps(config, indent=2)+'\n')
-        self.java = self.start([str(ROOT/'.runtime/java17/bin/java'), '-XX:ActiveProcessorCount=2',
-            '-Xms512M', '-Xmx2G', '-jar', 'server.jar', 'nogui'], 'minecraft-console.log',
+        self.java = self.start(server_command(ROOT, self.server, source=source/'server.jar'), 'minecraft-console.log',
             cwd=self.server, stdin=subprocess.PIPE, text=True)
         log = self.directory/'minecraft-console.log'
         self.ready(lambda: 'Done (' in log.read_text(), self.java)

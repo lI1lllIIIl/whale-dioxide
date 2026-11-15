@@ -15,12 +15,15 @@ from training.interface import model_tools
 from training.policy import HFPolicy
 from training.survival import SurvivalWorld, interface, prepare_server
 from harness.local_map import settings as map_settings
-from harness.local_coordinates import model_request, resolve_model_message
+from harness.local_coordinates import model_request, resolve_model_message, unresolved_model_message
 from training.vllm_policy import inference_policy, inference_settings
 
 
 def validate_evaluation(c):
     c['inference'] = inference_settings(c.get('inference'))
+    context_chars = c.get('max_context_chars', 24000)
+    if type(context_chars) is not int or not 1 <= context_chars <= 1000000:
+        raise ValueError('evaluation.max_context_chars must be an integer from 1 to 1000000')
     for key in ('max_run_seconds', 'episode_seconds', 'max_turns'):
         if type(c[key]) is not int or c[key] < 1:
             raise ValueError('evaluation.'+key+' must be a positive integer')
@@ -68,6 +71,9 @@ class FrozenRollout:
         owner = self
         class Model:
             def __init__(self, mode): self.mode = mode
+            async def prepare_cancellation(self):
+                prepare = getattr(owner.policies[self.mode], 'prepare_cancellation', None)
+                if prepare: await prepare()
             async def complete(self, messages, tools):
                 return await owner.complete(self.mode,messages,tools)
             def accept(self):
@@ -137,7 +143,8 @@ class FrozenRollout:
         self.base_log('generation',dict(mode=mode.value,sample=sample,eligible_for_update=False,
             task_id=task['task_id'] if task else None))
         self.check_time_budget()
-        if sample['parse_error'] or not sample['message'].get('tool_calls'):
+        if (sample['parse_error'] or not sample['message'].get('tool_calls')
+                or sample.get('backend') == 'api' and sample.get('finish_reason') in ('length', 'time_limit')):
             reason = sample.get('finish_reason')
             code = {'length':'generation_token_limit', 'time_limit':'generation_time_limit'}.get(
                 reason, 'invalid_model_output')
@@ -147,10 +154,22 @@ class FrozenRollout:
                        (sample['parse_error'] or 'Generation ended without a function call.'))
             error = HarnessError(code, message)
             error.details = dict(finish_reason=reason, engine_finish_reason=sample.get('engine_finish_reason'),
-                                 parse_error=sample['parse_error'], completion_tokens=len(sample.get('completion_ids', [])),
+                                 parse_error=sample['parse_error'], completion_tokens=(sample.get('usage') or {}).get('completion_tokens')
+                                     if sample.get('backend') == 'api' else len(sample.get('completion_ids', [])),
                                  generation_seconds=sample.get('generation_seconds'))
+            if sample.get('native_message'):
+                # A rejected generation is retained as provider history, never
+                # resolved or dispatched as a world action.
+                error.model_message = (unresolved_model_message(sample['message']) if decision else
+                                       copy.deepcopy(sample['message']))
             raise error
-        return dict(message=resolve_model_message(decision, sample['message']) if decision else sample['message'])
+        try:
+            message = resolve_model_message(decision, sample['message']) if decision else sample['message']
+        except HarnessError as error:
+            if sample.get('native_message'):
+                error.model_message = unresolved_model_message(sample['message'])
+            raise
+        return dict(message=message)
 
     async def evaluate(self):
         self.run_deadline = time.monotonic()+self.options.run_timeout_seconds
@@ -202,6 +221,7 @@ class EvaluationWorld(SurvivalWorld):
 
     def make_collector(self, options):
         options.max_turns = self.c['max_turns']+1
+        options.max_context_chars = self.c.get('max_context_chars', 24000)
         options.run_timeout_seconds = max(.001,min(self.c['episode_seconds'],self.deadline-time.monotonic()))
         return FrozenRollout(options,self.policies,dict(self.c,seed=self.c['seed']+self.index*100000))
 
@@ -265,6 +285,7 @@ def run(c, out):
         with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock') as lock_fd:
             async def evaluate():
                 runtime = None
+                api_policies = {}
                 try:
                     settings = inference_settings(c.get('inference'))
                     manifest['inference'] = settings; save()
@@ -276,19 +297,29 @@ def run(c, out):
                         runtime = VLLMPolicies(settings,log)
                         policies = await runtime.load(c)
                     else:
+                        if settings['backend'] == 'api':
+                            from training.api_policy import APIPolicy
+                            api_policies = {Mode(role): APIPolicy(options)
+                                            for role, options in settings['api_models'].items()}
+                            # Verify the selected cancellation guarantee before
+                            # loading local peers or opening a game world.
+                            if c.get('interrupts', {}).get('enabled'):
+                                for policy in api_policies.values(): await policy.prepare_cancellation()
                         policies = {mode:HFPolicy(c['policy' if mode==Mode.TASK else mode.value+'_policy'],c['seed'],
                             trainable=False,enable_thinking=mode in (Mode.THINKING, Mode.TASK),
                             adapter_dir=local_path(c[mode.value+'_adapter']) if c[mode.value+'_adapter'] else None)
-                            for mode in Mode}
+                            for mode in Mode if mode not in api_policies}
                         for policy in policies.values():
                             policy.config = inference_policy(policy.config, settings)
                             policy.metadata['max_context_tokens'] = policy.config['max_context_tokens']
                         if any(p.requires_grad for policy in policies.values() for p in policy.model.parameters()):
                             raise ValueError('Evaluation policies must have no gradients')
+                        policies.update(api_policies)
                     manifest.update(status='running',policies={m.value:p.metadata for m,p in policies.items()},
                                     policy_versions={m.value:p.version for m,p in policies.items()}); save()
                     await evaluate_worlds(c,policies,out,manifest,contract,deadline,lock_fd=lock_fd)
                 finally:
+                    for policy in api_policies.values(): await policy.close()
                     if runtime: runtime.close()
             asyncio.run(evaluate())
     except BaseException as error:

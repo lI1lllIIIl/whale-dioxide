@@ -179,6 +179,8 @@ def validate_message(message):
     if not isinstance(message, dict) or message.get('role') != 'assistant' or not (
             message.get('content') is None or isinstance(message.get('content'), str)):
         raise HarnessError('invalid_model_response', 'Expected an assistant message')
+    if 'reasoning_content' in message and message['reasoning_content'] is not None and not isinstance(message['reasoning_content'], str):
+        raise HarnessError('invalid_model_response', 'Invalid assistant reasoning_content')
     calls = message.get('tool_calls')
     if calls is None:
         calls = []
@@ -387,6 +389,13 @@ async def _run(options, payload, runtime):
             kind = 'model_output_error' if error.code == 'invalid_model_output' else 'generation_limit'
             feedback = {'kind': kind, 'code': error.code, 'message': str(error),
                         'hint': hints[error.code], **getattr(error, 'details', {})}
+            if getattr(error, 'model_message', None) is not None:
+                rejected = validate_message(error.model_message)
+                session.pending.append(copy.deepcopy(error.model_message))
+                for call in rejected:
+                    session.pending.append({'role': 'tool', 'tool_call_id': call['id'],
+                        'content': json.dumps({'status': 'failed', 'error': {'code': error.code,
+                            'message': 'Generation was rejected; no action was executed'}})})
             session.pending.append({'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)})
             options.log('harness_'+kind, {'mode': mode.value, 'turn': turn, 'error': feedback})
             runtime.turns, runtime.pending_request = turn + 1, None
@@ -410,15 +419,17 @@ async def _run(options, payload, runtime):
                             'message': f'{mode.value} mode cannot finish the harness with plain text.',
                             'hint': 'Call switch_mode with one complete native function call and a self-contained payload.'}
                 content = reply['message'].get('content')
-                if isinstance(content, str) and content:
-                    session.pending.append({'role': 'assistant', 'content': content})
+                if (isinstance(content, str) and content) or 'reasoning_content' in reply['message']:
+                    session.pending.append(copy.deepcopy(reply['message']))
                 session.pending.append({'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)})
                 options.log('harness_model_output_error', {'mode': mode.value, 'turn': turn, 'error': feedback})
                 continue
             return {'reason': 'model_finished', 'mode': mode.value, 'turns': turn + 1,
                     'switches': switches, 'text': reply['message'].get('content'),
                     **({'global_progress': global_progress} if options.progress else {})}
-        assistant = copy.deepcopy(reply['message']); assistant['content'] = None
+        assistant = copy.deepcopy(reply['message'])
+        if 'reasoning_content' not in assistant:
+            assistant['content'] = None
         # Memory is re-rendered separately; never copy it back into history.
         history_observation = {'kind': 'observation', 'state': clean(state)}
         if global_progress is not None: history_observation['global_progress'] = clean(global_progress)

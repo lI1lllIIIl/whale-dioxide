@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "seed": 20261112,
+  "world_seed_start": 2026111200,
+  "rounds": 2,
+  "max_run_seconds": 10800,
+  "roles": {
+    "task": {
+      "policy": "configs/policy/qwen35-9b-bf16.json",
+      "checkpoint": null
+    },
+    "thinking": {
+      "policy": "configs/policy/qwen35-9b-thinking-bf16.json",
+      "checkpoint": null
+    },
+    "interrupt": {
+      "policy": "configs/policy/qwen35-4b-interrupt-bf16.json",
+      "checkpoint": "runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032"
+    }
+  },
+  "stages": {
+    "task": {
+      "max_groups": 2,
+      "max_worlds": 2,
+      "max_run_seconds": 1800
+    },
+    "thinking": {
+      "max_groups": 2,
+      "max_worlds": 2,
+      "max_run_seconds": 1800
+    }
+  },
+  "evaluation": {
+    "inference": {
+      "backend": "api",
+      "gpu_memory_utilization": {
+        "task": 0.55,
+        "interrupt": 0.35
+      },
+      "max_context_tokens": 131072,
+      "enforce_eager": false,
+      "enable_prefix_caching": true,
+      "api_models": {
+        "task": {
+          "provider": "deepseek",
+          "endpoint_env": "DEEPSEEK_ENDPOINT",
+          "api_key_file": "~/.dsapi",
+          "timeout_ms": 120000,
+          "thinking": "enabled",
+          "reasoning_effort": "high",
+          "cancellation": "client",
+          "model_env": "AIMC_TASK_MODEL",
+          "max_completion_tokens": 2048
+        },
+        "thinking": {
+          "provider": "deepseek",
+          "endpoint_env": "DEEPSEEK_ENDPOINT",
+          "api_key_file": "~/.dsapi",
+          "timeout_ms": 120000,
+          "thinking": "enabled",
+          "reasoning_effort": "high",
+          "cancellation": "client",
+          "model_env": "AIMC_THINKING_MODEL",
+          "max_completion_tokens": 16384
+        }
+      }
+    },
+    "seed": 20261112,
+    "world_seeds": [
+      2026112200,
+      2026112201
+    ],
+    "max_run_seconds": 1800,
+    "episode_seconds": 600,
+    "max_turns": 60
+  },
+  "training": {
+    "local_map": {
+      "radius": 4,
+      "y_offsets": [
+        -1,
+        0,
+        1
+      ]
+    },
+    "split": "train",
+    "group_size": 1,
+    "environment": "configs/harness/survival-thinking-training.json",
+    "instance": 10,
+    "goal": "Survive in this natural Minecraft survival world and ultimately defeat the Ender Dragon. Start with your actual empty inventory. Choose short subgoals from observed evidence; return to planning after each subgoal. Never claim completion without the kill_dragon advancement.",
+    "episode_seconds": 1200,
+    "max_turns": 120,
+    "fragment_decisions": 8,
+    "task_max_decisions": 64,
+    "task_max_seconds": 600,
+    "reward_source": "harness/game_progress.py",
+    "optimizer": {
+      "learning_rate": 1e-05,
+      "clip_range": 0.2,
+      "kl_beta": 0.0,
+      "epochs_per_group": 1,
+      "max_grad_norm": 1.0
+    },
+    "algorithm": {
+      "name": "ppo",
+      "minibatch_episodes": 1,
+      "gamma": 1.0,
+      "gae_lambda": 0.95,
+      "value_coefficient": 0.5,
+      "value_clip_range": 0.2,
+      "normalize_advantages": false
+    },
+    "interrupts": {
+      "enabled": true,
+      "poll_ms": 200,
+      "drain_ms": 5000,
+      "quiet_ms": 2000,
+      "triggers": [
+        "entity_damage",
+        "hostile_hurt"
+      ]
+    }
+  }
+}

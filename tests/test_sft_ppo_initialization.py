@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from training.alternating import load_config, stage_config
-from training.checkpoint import (ACTOR_INITIALIZATION_VERSION, digest, restore_checkpoint,
+from training.checkpoint import (ACTOR_INITIALIZATION_VERSION, COORDINATE_SFT_CREDIT_VERSION, digest, restore_checkpoint,
                                  sft_actor_checkpoint)
 from training.config import ROOT
 from training.objective import PPO_CREDIT_VERSION
@@ -88,6 +88,21 @@ class SftInitializationTests(unittest.TestCase):
         self.assertNotIn('checkpoint_interface_sha256', policy.metadata)
         torch.load.assert_not_called(); optimizer.load_state_dict.assert_not_called()
         self.assertEqual(optimizer.state, {})
+
+    def test_coordinate_checkpoint_keeps_source_supervision_distinct_from_legacy(self):
+        for credit,supervision in [('supervised-completion-v1',None),
+                                  (COORDINATE_SFT_CREDIT_VERSION,dict(version=COORDINATE_SFT_CREDIT_VERSION))]:
+            with self.subTest(credit=credit):
+                self.record['credit_assignment']=credit
+                if supervision is None:self.record.pop('supervision',None)
+                else:self.record['supervision']=supervision
+                self.write_record()
+                self.assertEqual(sft_actor_checkpoint(self.source,self.stage['policy'])['credit_assignment'],credit)
+                policy,_,_,_,_,modules=self.dependency_fixtures()
+                with patch.dict(sys.modules,modules):
+                    provenance=initialize_actor(self.source,policy,SimpleNamespace(state={}),self.stage)
+                self.assertEqual(provenance['source_credit_assignment'],credit)
+                self.assertEqual(provenance['source_supervision'],supervision)
 
     def test_import_rejects_used_optimizer_and_tensor_shape_mismatch(self):
         policy, _, _, _, _, modules = self.dependency_fixtures(shape=(2,1))

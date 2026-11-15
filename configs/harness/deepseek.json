@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "environment": "../text-smoke.json",
+  "initial_mode": "thinking",
+  "max_turns": 24,
+  "history_turns": 3,
+  "max_context_chars": 100000,
+  "modes": {
+    "task": {
+      "model": {
+        "provider": "deepseek",
+        "endpoint_env": "DEEPSEEK_ENDPOINT",
+        "api_key_file": "~/.dsapi",
+        "timeout_ms": 120000,
+        "thinking": "enabled",
+        "reasoning_effort": "high",
+        "cancellation": "client",
+        "model_env": "AIMC_TASK_MODEL",
+        "max_completion_tokens": 2048
+      },
+      "prompt_file": "prompts/task.txt",
+      "observe": true,
+      "tools": [
+        "observe",
+        "inspect_block",
+        "find_blocks",
+        "navigate",
+        "collect_blocks",
+        "dig_block",
+        "craft",
+        "place_block",
+        "equip",
+        "use_item",
+        "interact",
+        "place_nearby",
+        "smelt",
+        "attack_entity",
+        "ranged_attack",
+        "ranged_attack_at",
+        "inspect_inventory",
+        "inspect_container",
+        "transfer_container_item"
+      ]
+    },
+    "thinking": {
+      "model": {
+        "provider": "deepseek",
+        "endpoint_env": "DEEPSEEK_ENDPOINT",
+        "api_key_file": "~/.dsapi",
+        "timeout_ms": 120000,
+        "thinking": "enabled",
+        "reasoning_effort": "high",
+        "cancellation": "client",
+        "model_env": "AIMC_THINKING_MODEL",
+        "max_completion_tokens": 16384
+      },
+      "prompt_file": "prompts/thinking.txt",
+      "observe": true,
+      "tools": []
+    },
+    "interrupt": {
+      "model": {
+        "endpoint_env": "AIMC_INTERRUPT_ENDPOINT",
+        "model_env": "AIMC_INTERRUPT_MODEL",
+        "api_key_env": "AIMC_INTERRUPT_API_KEY",
+        "timeout_ms": 120000,
+        "max_completion_tokens": 512
+      },
+      "prompt_file": "prompts/interrupt.txt",
+      "observe": true,
+      "tools": [
+        "observe",
+        "navigate",
+        "equip",
+        "use_item",
+        "attack_entity",
+        "ranged_attack"
+      ]
+    }
+  },
+  "interrupts": {
+    "enabled": true,
+    "poll_ms": 200,
+    "drain_ms": 5000,
+    "quiet_ms": 2000,
+    "triggers": [
+      "entity_damage",
+      "hostile_hurt"
+    ]
+  }
+}

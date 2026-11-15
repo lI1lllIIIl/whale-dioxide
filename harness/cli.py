@@ -46,8 +46,11 @@ async def run(config_path, payload, output):
                 events.write(json.dumps({'timestamp': datetime.now(timezone.utc).isoformat(), 'type': kind, 'data': data}, ensure_ascii=False)+'\n')
                 events.flush()
             snapshot = {'config': config, 'environment': environment, 'prompts': {m.value: p for m, p in prompts.items()},
-                        'local_map_format': LOCAL_MAP_VERSION, 'coordinates': coordinate_contract()}
+                        'local_map_format': LOCAL_MAP_VERSION, 'coordinates': coordinate_contract(),
+                        'model_cancellation': {m.value: model.cancellation_metadata() for m, model in models.items()}}
             (directory/'config.json').write_text(json.dumps(snapshot, indent=2, ensure_ascii=False)+'\n')
+            if config.get('interrupts', {}).get('enabled'):
+                for model in models.values(): await model.prepare_cancellation()
             game = await GameClient.start(environment_path, directory/'game-events.jsonl', timeout=max(
                 environment['runtime']['connect_timeout_ms'], environment['runtime']['tool_timeout_ms'])/1000 + 10,
                 local_map=config['local_map'])

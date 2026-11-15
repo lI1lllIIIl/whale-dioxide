@@ -22,7 +22,10 @@ def compact_turn(turn, fresh_observation=True):
     result = copy.deepcopy(turn)
     for message in result:
         if message.get('role') == 'assistant' and message.get('tool_calls'):
-            message['content'] = None
+            # Native reasoning providers need the complete assistant message
+            # beside every retained tool result, including reasoning_content.
+            if 'reasoning_content' not in message:
+                message['content'] = None
             continue
         if message.get('role') not in ('user', 'tool'):
             continue
@@ -48,7 +51,7 @@ def canonical_calls(messages):
     result = copy.deepcopy(messages)
     ids = {}
     for message in result:
-        for call in message.get('tool_calls', []):
+        for call in message.get('tool_calls') or []:
             identity = call.get('id')
             if identity is not None:
                 ids.setdefault(identity, 'history_'+str(len(ids)))

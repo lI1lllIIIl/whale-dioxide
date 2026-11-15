@@ -7,7 +7,9 @@ from .config import local_path
 from .objective import PPO_CREDIT_VERSION
 
 
-SFT_CREDIT_VERSION = 'supervised-completion-v1'
+SFT_CREDIT_VERSION = 'supervised-completion-v1'  # Legacy full-completion checkpoints.
+COORDINATE_SFT_CREDIT_VERSION = 'supervised-coordinate-tokens-v1'
+SFT_CREDIT_VERSIONS = frozenset((SFT_CREDIT_VERSION, COORDINATE_SFT_CREDIT_VERSION))
 ACTOR_INITIALIZATION_VERSION = 'task-sft-actor-to-ppo-v1'
 
 
@@ -21,7 +23,7 @@ def sft_actor_checkpoint(directory, policy_config):
     record = json.loads((directory/'checkpoint.json').read_text())
     saved = record.get('config', {})
     if (record.get('schema_version') != 2 or record.get('experiment') != 'local-map-sft' or
-            record.get('credit_assignment') != SFT_CREDIT_VERSION or
+            record.get('credit_assignment') not in SFT_CREDIT_VERSIONS or
             saved.get('role') != 'survival-task' or saved.get('algorithm') != {'name': 'sft'}):
         raise ValueError('Actor initialization requires a Task local-map SFT checkpoint')
     source_policy = saved.get('policy', {})
@@ -51,6 +53,8 @@ def sft_actor_provenance(directory, record, policy_config):
         checkpoint_manifest_sha256=digest(directory/'checkpoint.json'),
         actor_sha256=record['artifacts_sha256']['adapter/adapter_model.safetensors'],
         source_policy_version=record['policy_version'], policy_version=0,
+        source_credit_assignment=record['credit_assignment'],
+        source_supervision=record.get('supervision'),
         source_interface_sha256=record.get('interface_sha256'), source_policy=record['config']['policy'],
         target_policy=policy_config, critic='fresh_zero_initialized', optimizer='fresh', rng='stage_seed')
 
