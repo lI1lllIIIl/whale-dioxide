@@ -16,11 +16,13 @@ from training.policy import HFPolicy
 from training.survival import SurvivalWorld, interface, prepare_server
 from harness.local_map import settings as map_settings
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
+from harness.runtime_hints import settings as hint_settings, CONTEXT_CHARS
 from harness.model_coordinates import model_request, resolve_model_message, unresolved_model_message
 from training.vllm_policy import inference_policy, inference_settings
 
 
 def validate_evaluation(c):
+    if 'runtime_hints' in c: c['runtime_hints'] = hint_settings(c['runtime_hints'])
     c['inference'] = inference_settings(c.get('inference'))
     context_chars = c.get('max_context_chars', 24000)
     if type(context_chars) is not int or not 1 <= context_chars <= 1000000:
@@ -57,7 +59,10 @@ class FrozenRollout:
             raise ValueError('Evaluation requires all three policies to be frozen')
         self.options, self.policies, self.c = options, policies, c
         self.clock = clock or GameClock()
-        self.tasks = TaskLifecycle(self.clock,c['task_max_decisions'],c['task_max_seconds'])
+        self.tasks = TaskLifecycle(self.clock,c['task_max_decisions'],c['task_max_seconds'],goal=c['goal'],
+                                   runtime_hints=c.get('runtime_hints'), log=options.log)
+        if self.tasks.hints.enabled: options.context_reserve_chars = CONTEXT_CHARS
+        options.prepare_entry = self.tasks.prepare_entry
         self.runtime = HarnessState()
         self.world_done = False
         self.progress = None
@@ -116,14 +121,12 @@ class FrozenRollout:
             raise EvaluationBoundary('world_turn_budget')
         task = self.tasks.current
         if mode == Mode.TASK and task and task.get('end_kind') == 'death':
-            raise ControllerTransition(Mode.THINKING, json.dumps(dict(task_id=task['task_id'],
-                end_reason='death', condition_assessment=task['condition_assessment'])), 'task_death')
+            raise ControllerTransition(Mode.THINKING, None, 'task_death')
         if mode == Mode.TASK and self.tasks.expired():
-            payload = json.dumps(dict(overall_goal=self.c['goal'],task_id=task['task_id'],
-                outcome='budget_expired',confirmed_progress=task['progress'],recent_results=task['last_results']),
-                ensure_ascii=False)
-            raise ControllerTransition(Mode.THINKING,payload,'task_budget_expired')
-        messages = self.tasks.context(messages)
+            raise ControllerTransition(Mode.THINKING,None,'task_budget_expired')
+        if mode == Mode.TASK and self.tasks.hints.invalidated:
+            raise ControllerTransition(Mode.THINKING,None,self.tasks.hints.invalidated)
+        messages = self.tasks.context(messages, mode, session=self.runtime.sessions.get(mode))
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
         decision, model_messages = None, messages
         if self.options.coordinate_binding:
@@ -209,6 +212,7 @@ class FrozenRollout:
             interrupt_returns=sum(t['from']=='interrupt' for t in transitions),
             task_state=copy.deepcopy(self.tasks.current), logical_tasks=copy.deepcopy(self.tasks.records),
             raw_progress_events=copy.deepcopy(self.tasks.raw_progress_events),
+            runtime_hints=self.tasks.hints.snapshot(),
             external_reward_status='not_connected')
 
 

@@ -1,5 +1,7 @@
 # 持续世界中的 PPO 片段与逻辑任务
 
+Thinking/Task 可用的可选运行时知识与阶段提示、选择协议、开关、完整 advancement 进度及验证边界见 [运行时提示库](runtime-hints.md)。它与本文原有 Task→Thinking 精简交接共用 `TaskLifecycle`。
+
 `python -m training.survival validate --config ...` 只检查配置和已保存身份，不加载模型或连接游戏。`train` 是显式实验入口；本次实现和离线验证不授权启动它。原有 Interrupt 实验继续保持暂停。
 
 ## 三个独立边界
@@ -113,9 +115,11 @@ HF 采样在受管理的线程中运行，取消信号在生成迭代边界检�
 
 训练与冻结评估的 `TaskLifecycle` 接受 `success_conditions`：省略或 `null` 表示没有机器可验证条件，否则为非空条件数组，所有条件同时满足。位置条件为 `{"kind":"position","position":{"x":10,"y":64,"z":20},"dimension":"overworld","radius":1}`，使用三维距离；位置省略 y、仅含 `{x,z}` 时只计算水平距离，高度未指定。物品条件为 `{"kind":"item","item":"diamond_pickaxe","count":1,"enchantments":[{"id":"efficiency","min_level":2}],"durability":{"min_remaining":100,"min_fraction":0.5}}`。附魔、耐久谓词可省略，需在同一槽位的物品上一起成立后才累计数量；held、库存与装备的同槽位别名只计一次。
 
-启用角色坐标边界时，新建 Thinking→Task 交接必须符合严格字段契约，见 [世界坐标交接规则](world-coordinates.md#维度和交接)：必须显式给出 `target_position`（世界 xz/xyz 或 null）、`dimension` 和 `success_conditions`（无条件时为 null）。拒绝自由目标对象及自创字段；文本指导不携带执行位置。水平目标不补 y，可直接用于 navigate；导航接受整数世界 xz 或 xyz，省略 y 不限制最终高度，固定 range=1，不受字符地图半径或高度层限制。其他位置工具仍要求完整 xyz。`task-conditions-v2` 与坐标契约版本进入接口身份，旧记录不会被自动改写。
+启用角色坐标边界时，新建 Thinking→Task 交接必须符合严格字段契约，见 [世界坐标交接规则](world-coordinates.md#维度和交接)：必须显式给出 `target_position`（世界 xz/xyz 或 null）、`dimension` 和 `success_conditions`（无条件时为 null）。拒绝自由目标对象及自创字段；文本指导不携带执行位置。水平目标不补 y，可直接用于 navigate；导航接受整数世界 xz 或 xyz，省略 y 不限制最终高度，固定 range=1，不受字符地图半径或高度层限制。其他位置工具仍要求完整 xyz。`task-conditions-v3`（仅增加可选 `hint_ids`，见运行时提示库）与坐标契约版本进入接口身份，旧记录不会被自动改写。
 
 `logical_task.condition_assessment.state` 仅为 `satisfied`、`unsatisfied` 或 `unknown`，描述当前状态。缺失附魔/耐久数据不能当成成功；新 API 明确输出未附魔 `enchantments:[]`、不可损耗 `durability:null`，旧数据中缺字段仍为未知。无条件探索保持 `unknown`，找村庄等模型自报不成为验证结果。主动返回、时间/决策预算耗尽、死亡、世界结束和基础设施故障各自留痕，不从 `unsatisfied` 推导失败，也不按模型自报 exploration 分类免罚。普通 harness CLI 仅校验创建条件及世界位置格式，未接入该生命周期自动判定。
+
+训练与冻结评估使用 `current-state-task-return-v1` 交接。Task 主动返回 Thinking 时使用 `switch_mode(mode="thinking", payload=null)`；控制器将主动返回、预算耗尽和死亡统一生成 `kind=task_return` 报告，只包含 `overall_goal`、`task_id`、`end_reason`、`condition_state`。结束原因分别为 `model_handoff`、`task_budget_expired`、`death`，与达成标记独立。Task 模型原始返回仍存入生成日志，但不作为 Thinking 的交接内容。当前状态只由 Thinking 的新观察提供一次；达成标记按该观察重新计算，Thinking 观察不再重复附上完整 `logical_task` 合同和进度。历史交接只保留小报告，不附最近工具结果、寻路诊断或状态副本。完整执行结果继续保留在 Task 私有历史、运行日志和 `environment_results` 中，用于审计及训练归因；Thinking 上的新判定不改写已冻结的结束 Task 证据。Interrupt 的交接和恢复合同保持既有语义。
 
 Thinking、Task 和 Interrupt 的观察、历史、工具参数/返回及结构化目标统一为世界坐标，移动不改变目标。位置必须使用结构化字段与所属维度；距离、位移、朝向不是位置。导航复用现有 range=1 寻路行为，靠近不等于满足挖掘/交互或拾取条件。接口为 survival-role-fragments-world-v7（自动中断为 survival-role-fragments-interrupt-world-v7），权重加载不按该指纹拦截；旧轨迹按其记录的原始接口解释。
 

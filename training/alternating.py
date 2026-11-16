@@ -14,6 +14,7 @@ from training.checkpoint import sft_actor_checkpoint
 from training.survival import validate_config, interface, stage_checkpoint
 from training.survival_eval import evaluation_config, validate_evaluation
 from harness.local_map import settings as map_settings
+from harness.runtime_hints import settings as hint_settings
 from training.thinking_segments import configured_scorer
 from training.reward_scorer import settings as scorer_settings
 
@@ -22,6 +23,7 @@ def load_config(path, overrides=(), *, for_evaluation=False):
     c = json.loads(Path(path).read_text())
     c['roles']['task'].setdefault('initial_actor_checkpoint', None)
     c['training']['local_map'] = map_settings(c['training'].get('local_map'))
+    c['training']['runtime_hints'] = hint_settings(c['training'].get('runtime_hints'))
     c['training']['thinking_reward_model'] = scorer_settings(c['training'].get('thinking_reward_model'))
     for override in overrides:
         key, separator, raw = override.partition('=')
@@ -38,6 +40,7 @@ def load_config(path, overrides=(), *, for_evaluation=False):
         except json.JSONDecodeError: value = raw
         target[parts[-1]] = value
     c['training']['local_map'] = map_settings(c['training'].get('local_map'))
+    c['training']['runtime_hints'] = hint_settings(c['training'].get('runtime_hints'))
     c['training']['thinking_reward_model'] = scorer_settings(c['training'].get('thinking_reward_model'))
     if c['schema_version'] != 1: raise ValueError('Expected alternating configuration schema 1')
     for key in ('rounds', 'max_run_seconds'):

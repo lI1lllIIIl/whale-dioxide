@@ -9,11 +9,15 @@ import math
 import time
 import uuid
 
-from harness.runner import ControllerTransition, HarnessError, HarnessState, Mode, TransportError, run_harness, validate_message
+from harness.runner import ControllerTransition, Entry, HarnessError, HarnessState, Mode, TransportError, run_harness, validate_message
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
 from harness.model_coordinates import model_request, resolve_model_message
 from harness.task_conditions import evaluate_conditions, payload_conditions
+from harness.runtime_hints import RuntimeHints, CONTEXT_CHARS
 from .interface import model_tools
+
+
+TASK_RETURN_VERSION = 'current-state-task-return-v1'
 
 
 class FragmentBoundary(Exception):
@@ -42,13 +46,16 @@ class GameClock:
 
 
 class TaskLifecycle:
-    def __init__(self, clock, max_decisions=64, max_seconds=600, *, on_finish=None, unassigned_evidence=None):
+    def __init__(self, clock, max_decisions=64, max_seconds=600, *, goal=None, on_finish=None, unassigned_evidence=None,
+                 runtime_hints=None, log=lambda *_: None):
         self.clock, self.max_decisions, self.max_seconds = clock, max_decisions, max_seconds
+        self.goal = goal
         self.current = None
         self.records, self.raw_progress_events = [], []
         self.inventory_high_water = None
         self.pending_death = False
         self.on_finish, self.unassigned_evidence = on_finish, unassigned_evidence
+        self.hints = RuntimeHints(runtime_hints, log=log)
 
     def finish(self, end_kind, reason, *, normal_return=False):
         task = self.current
@@ -60,6 +67,7 @@ class TaskLifecycle:
                     elapsed_game_seconds=max(0., self.clock.now()-task['started_game_seconds']),
                     reward_status='pending_external_score')
         self.records.append(copy.deepcopy(task))
+        self.hints.returned(reason, task)
         if self.on_finish: self.on_finish(task)
 
     def record_evidence(self, source, contribution_id, fact):
@@ -80,6 +88,7 @@ class TaskLifecycle:
         if not isinstance(observation, dict):
             return
         task = self.current
+        self.hints.observe(observation, task)
         if task and 'end_kind' not in task:
             task.setdefault('initial_observation', copy.deepcopy(observation))
             task['final_observation'] = copy.deepcopy(observation)
@@ -118,13 +127,14 @@ class TaskLifecycle:
                 self.current['status'] = 'active'
                 return
             self.current = dict(task_id=uuid.uuid4().hex, contract=event['payload'], status='active',
-                started_game_seconds=self.clock.now(), decisions=0, progress={}, last_results=[],
+                started_game_seconds=self.clock.now(), decisions=0, progress={},
                 max_decisions=self.max_decisions, max_seconds=self.max_seconds,
                 assignment_id=uuid.uuid4().hex, assigned_by_turn=event.get('turn'), assigned_by_mode=source,
                 success_conditions=payload_conditions(event['payload']), environment_evidence=[], environment_results=[],
                 condition_assessment=evaluate_conditions(payload_conditions(event['payload']), None))
             try: contract = json.loads(event['payload'])
             except (TypeError, ValueError): contract = {}
+            self.hints.select(event['payload'], self.current)
             # Older model handoffs used resources_limit. Honor both fields so
             # a stated limit cannot silently fall back to the larger defaults.
             for field in ('budget', 'resources_limit'):
@@ -145,7 +155,7 @@ class TaskLifecycle:
                 self.current['budget_limiter'] = ('decisions' if self.current['decisions'] >=
                     self.current['max_decisions'] else 'time')
             self.finish('budget_exhausted' if exhausted else 'returned', reason,
-                        normal_return=source == 'task' and not exhausted)
+                        normal_return=source == 'task' and reason == 'model_handoff')
             # A model's outcome label is not environment-verified success.
 
     def expired(self):
@@ -154,15 +164,64 @@ class TaskLifecycle:
             (task['decisions'] >= task['max_decisions'] or
              self.clock.now() - task['started_game_seconds'] >= task['max_seconds']))
 
-    def context(self, messages):
+    def prepare_entry(self, entry, reason):
+        """Keep raw execution evidence in records, outside the planning handoff."""
+        task = self.current
+        if entry.source != Mode.TASK or entry.target != Mode.THINKING or not task:
+            return entry
+        report = dict(kind='task_return', overall_goal=self.goal, task_id=task['task_id'],
+            end_reason=task.get('end_reason', reason),
+            condition_state=task['condition_assessment']['state'])
+        return Entry(entry.source, entry.target, json.dumps(report, ensure_ascii=False, separators=(',', ':')))
+
+    def context(self, messages, mode=Mode.TASK, *, session=None):
         messages = copy.deepcopy(messages)
         task = self.current
+        # Replace any saved copy rather than accumulating hints in history/retries.
+        for message in reversed(messages) if self.hints.enabled and mode != Mode.INTERRUPT else []:
+            if message['role'] != 'user': continue
+            try: value = json.loads(message['content'])
+            except (TypeError, ValueError): continue
+            if isinstance(value, dict) and value.get('kind') == 'observation' and 'state' in value:
+                hints = self.hints.render(mode.value, value.get('state'), value.get('global_progress'), task)
+                if hints is not None: value['runtime_hints'] = hints
+                else: value.pop('runtime_hints', None)
+                message['content'] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+                break
         if not task: return messages
         for message in reversed(messages):
             if message['role'] != 'user': continue
             try: value = json.loads(message['content'])
             except (TypeError, ValueError): continue
             if isinstance(value, dict) and value.get('kind') == 'observation':
+                if mode == Mode.THINKING:
+                    # Assess against the very state Thinking sees, without
+                    # rewriting the frozen task/reward evidence after return.
+                    assessment = evaluate_conditions(task['success_conditions'], value.get('state'))
+                    for entry in messages:
+                        if entry['role'] != 'user': continue
+                        try:
+                            envelope = json.loads(entry['content'])
+                            if not isinstance(envelope, dict) or envelope.get('kind') != 'mode_entry': continue
+                            report = json.loads(envelope.get('payload'))
+                        except (TypeError, ValueError): continue
+                        if not isinstance(report, dict) or report.get('kind') != 'task_return' or report.get('task_id') != task['task_id']:
+                            continue
+                        report['condition_state'] = assessment['state']
+                        envelope['payload'] = json.dumps(report, ensure_ascii=False, separators=(',', ':'))
+                        entry['content'] = json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
+                        if session is not None:
+                            # Reentry history and interrupt source context must
+                            # retain the same report that Thinking actually saw.
+                            for initial in session.initial:
+                                try: prior = json.loads(initial['content'])
+                                except (TypeError, ValueError): continue
+                                if isinstance(prior, dict) and prior.get('kind') == 'mode_entry':
+                                    initial['content'] = entry['content']
+                            session.entry_payload = envelope['payload']
+                    value.pop('logical_task', None)
+                    message['content'] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+                    break
                 value['logical_task'] = {k: copy.deepcopy(task[k]) for k in
                     ('task_id', 'contract', 'status', 'progress', 'condition_assessment')}
                 value['logical_task'].update(decisions=task['decisions'],
@@ -174,7 +233,6 @@ class TaskLifecycle:
 
     def record(self, result):
         if self.current and self.current['status'] in ('active', 'suspended'):
-            self.current['last_results'] = [*self.current['last_results'], copy.deepcopy(result)][-8:]
             self.current['environment_results'].append(copy.deepcopy(result))
 
 
@@ -190,7 +248,10 @@ class FragmentCollector:
         self.goal, self.interface_sha256, self.limit = goal, interface_sha256, decisions
         self.world_id, self.seed = world_id, seed
         self.clock = clock or GameClock()
-        self.tasks = TaskLifecycle(self.clock, task_max_decisions, task_max_seconds)
+        self.tasks = TaskLifecycle(self.clock, task_max_decisions, task_max_seconds, goal=goal,
+                                   runtime_hints=options.runtime_hints, log=options.log)
+        if self.tasks.hints.enabled: options.context_reserve_chars = CONTEXT_CHARS
+        options.prepare_entry = self.tasks.prepare_entry
         self.runtime = HarnessState()
         self.stop, self.pause = stop or (lambda: None), pause
         self.generation_budget = generation_budget or (lambda: 110)
@@ -393,7 +454,7 @@ class FragmentCollector:
         raise FragmentBoundary()
 
     def _task_context(self, messages):
-        return self.tasks.context(messages)
+        return self.tasks.context(messages, self.runtime.mode, session=self.runtime.sessions.get(self.runtime.mode))
 
     async def complete(self, mode, messages, tools):
         if self.mode == Mode.THINKING and self.behavior_versions != {m.value:p.version for m,p in self.policies.items()}:
@@ -408,12 +469,11 @@ class FragmentCollector:
             self.world_done, self.stop_reason = True, 'kill_dragon' if success else stop
             self.tasks.finish('world_completed' if success else 'world_truncated', self.stop_reason)
         if not self.world_done and mode == Mode.TASK and task and task.get('end_kind') == 'death':
-            raise ControllerTransition(Mode.THINKING, json.dumps(dict(task_id=task['task_id'],
-                end_reason='death', condition_assessment=task['condition_assessment'])), 'task_death')
+            raise ControllerTransition(Mode.THINKING, None, 'task_death')
         if not self.world_done and mode == Mode.TASK and self.tasks.expired():
-            payload = json.dumps(dict(overall_goal=self.goal, task_id=task['task_id'], outcome='budget_expired',
-                confirmed_progress=task['progress'], recent_results=task['last_results']), ensure_ascii=False)
-            raise ControllerTransition(Mode.THINKING, payload, 'task_budget_expired')
+            raise ControllerTransition(Mode.THINKING, None, 'task_budget_expired')
+        if not self.world_done and mode == Mode.TASK and self.tasks.hints.invalidated:
+            raise ControllerTransition(Mode.THINKING, None, self.tasks.hints.invalidated)
         if self.fragment['steps']:
             if success or task_ended:
                 await self._boundary(messages, tools, terminal=True,
@@ -528,6 +588,7 @@ class FragmentCollector:
             reward=self.reward, progress=self.progress, index=self.index, sample_index=self.sample_index,
             task_records=self.tasks.records, raw_progress_events=self.tasks.raw_progress_events,
             inventory_high_water=self.tasks.inventory_high_water,
+            runtime_hints=self.tasks.hints.snapshot(),
             world_episode_id=self.world_episode_id, thinking_steps=self.thinking_steps,
             decision_evidence=self.decision_evidence, valid_prefix=self.valid_prefix))
 
@@ -551,6 +612,7 @@ class FragmentCollector:
         self.tasks.records = copy.deepcopy(value.get('task_records', []))
         self.tasks.raw_progress_events = copy.deepcopy(value.get('raw_progress_events', []))
         self.tasks.inventory_high_water = copy.deepcopy(value.get('inventory_high_water'))
+        if 'runtime_hints' in value: self.tasks.hints.restore(value['runtime_hints'])
         self.reward, self.progress = value['reward'], copy.deepcopy(value['progress'])
         self.index, self.sample_index = value['index'], value['sample_index']
         self.world_episode_id = value.get('world_episode_id', self.world_episode_id)

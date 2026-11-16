@@ -185,12 +185,15 @@ class GameClient:
         inventory = inventory_counts(await self._request('GET', '/inventory'))
         try:
             result = await self._post('/advancements', status='completed', include_recipes=False)
-            advancements = result['advancements'] if result.get('ready', True) else []
+            advancements_ready = result.get('ready', True)
+            advancements = result['advancements'] if advancements_ready else []
         except HarnessError as error:
             if error.code != 'not_ready':
                 raise
             advancements = []
-        progress = tracker.update(status, inventory, events, advancements, baseline=baseline, finalize=finalize)
+            advancements_ready = False
+        progress = tracker.update(status, inventory, events, advancements, baseline=baseline, finalize=finalize,
+                                  advancements_ready=advancements_ready)
         tracker.cursor = cursor
         return progress
 

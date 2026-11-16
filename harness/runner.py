@@ -73,11 +73,14 @@ class HarnessOptions:
     progress: Callable[[], Awaitable[Any]] | None = None
     interrupts: Any = None
     coordinate_binding: bool = False
+    prepare_entry: Callable[[Entry, str], Entry] = lambda entry, reason: entry
+    runtime_hints: dict | None = None
+    context_reserve_chars: int = 0
 
 
 SWITCH_TOOL = {
     'name': 'switch_mode',
-    'description': 'Hand off with a self-contained payload; mode histories are private. Follow the target contract described in your instructions.',
+    'description': 'Switch mode using the target contract in your instructions. Managed Task returns receive a controller-generated report; mode histories are private.',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['mode', 'payload'], 'properties': {
         'mode': {'type': 'string', 'enum': [mode.value for mode in Mode]},
         'payload': {'type': ['string', 'null'], 'maxLength': 8192},
@@ -272,12 +275,12 @@ def reenter_session(session, delivered, payload):
 
 def controller_switch(options, runtime, source, target, payload, reason, turn):
     """Commit a controller transition without an invented assistant sample."""
-    entry = Entry(source, target, payload)
+    entry = options.prepare_entry(Entry(source, target, payload), reason)
     delivered = entry_messages(options.modes[target], entry)
     if target in runtime.sessions and target != Mode.INTERRUPT:
-        reenter_session(runtime.sessions[target], delivered, payload)
+        reenter_session(runtime.sessions[target], delivered, entry.payload)
     else:
-        runtime.sessions[target] = Session(delivered, entry_payload=payload)
+        runtime.sessions[target] = Session(delivered, entry_payload=entry.payload)
     runtime.mode, runtime.switches, runtime.turns = target, runtime.switches+1, turn+1
     runtime.pending_request = None
     options.log('harness_transition', {'turn': turn, **entry.envelope(), 'origin': 'controller', 'reason': reason})
@@ -328,6 +331,7 @@ async def _run(options, payload, runtime):
         session.memory.observe(state)
         await checkpoint()
         retained = [compact_turn(batch, fresh_observation=bool(config.observe)) for batch in session.history[-options.history_turns:]]
+        context_reserve = options.context_reserve_chars if mode != Mode.INTERRUPT else 0
         fitted = False
         for facts in session.memory.views():
             observation = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
@@ -338,7 +342,7 @@ async def _run(options, payload, runtime):
             while True:
                 messages = [{'role': 'system', 'content': config.prompt}, *session.initial,
                             *[m for batch in retained for m in batch], *session.pending, *fresh]
-                if len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False)) <= options.max_context_chars:
+                if len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False)) <= options.max_context_chars - context_reserve:
                     fitted = True
                     break
                 if not retained: break
@@ -364,18 +368,9 @@ async def _run(options, payload, runtime):
             continue
         except ControllerTransition as handoff:
             target = machine.check(handoff.target)
-            entry = Entry(mode, target, handoff.payload)
-            delivered = entry_messages(options.modes[target], entry)
-            if target in sessions:
-                reenter_session(sessions[target], delivered, handoff.payload)
-            else:
-                sessions[target] = Session(delivered, entry_payload=handoff.payload)
+            controller_switch(options, runtime, mode, target, handoff.payload, handoff.reason, turn)
             machine.switch(target)
-            switches += 1
-            runtime.mode, runtime.switches, runtime.turns = target, switches, turn + 1
-            runtime.pending_request = None
-            options.log('harness_transition', {'turn': turn, **entry.envelope(),
-                'origin': 'controller', 'reason': handoff.reason})
+            switches = runtime.switches
             continue
         except HarnessError as error:
             hints = {
@@ -472,7 +467,7 @@ async def _run(options, payload, runtime):
                         await manager.poll()
                         fresh = await config.observe() if config.observe else {}
                         target, payload = manager.exit(target, payload, fresh)
-                    candidate = Entry(mode, target, payload)
+                    candidate = options.prepare_entry(Entry(mode, target, payload), 'model_handoff')
                     try: rendered = entry_messages(options.modes[target], candidate)
                     except Exception:
                         if manager and target == Mode.INTERRUPT: manager.abort_entry()

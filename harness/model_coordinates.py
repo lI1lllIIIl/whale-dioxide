@@ -34,6 +34,7 @@ def world_model_interface():
     from .game_tools import TOOLS
     from .runner import Mode, switch_tool
     from .entity_observation import ENTITY_OBSERVATION_VERSION
+    from .runtime_hints import contract as hint_contract
     root = Path(__file__).resolve().parents[1]
     sources = {}
     for name in ('harness/model_coordinates.py', 'harness/game_tools.py', 'harness/game.py', 'harness/navigation_feedback.py'):
@@ -42,7 +43,7 @@ def world_model_interface():
     return dict(coordinates=coordinate_contract(), tools=TOOLS,
         prompts={m.value:coordinate_prompt((root/f'configs/harness/prompts/{m.value}.txt').read_text().strip(), m.value)
                  for m in Mode}, switch_tools={m.value:switch_tool(m) for m in Mode},
-        observation_encoding=ENTITY_OBSERVATION_VERSION, sources_sha256=sources)
+        observation_encoding=ENTITY_OBSERVATION_VERSION, runtime_hints=hint_contract(), sources_sha256=sources)
 
 
 def world_model_interface_sha256():

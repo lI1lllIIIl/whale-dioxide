@@ -48,6 +48,8 @@ class GameProgress:
         self.last_inventory = {}
         self.dimension = None
         self.paused_at = None
+        self.actual_advancements = None
+        self.advancements_ready = False
 
     def pause(self):
         if self.paused_at is None: self.paused_at = time.time()*1000
@@ -63,13 +65,24 @@ class GameProgress:
     @classmethod
     def restore(cls, value):
         tracker = cls()
+        if not isinstance(value, dict):
+            raise ValueError('Incompatible game progress snapshot')
+        value = copy.deepcopy(value)
+        # Old continuations have no unfiltered history: retain unknown until a ready read.
+        value.setdefault('actual_advancements', None)
+        value.setdefault('advancements_ready', False)
         if not isinstance(value, dict) or set(value) != set(tracker.__dict__):
             raise ValueError('Incompatible game progress snapshot')
         tracker.__dict__.update(copy.deepcopy(value))
         return tracker
 
-    def update(self, status, inventory, events, advancements, *, baseline=False, finalize=False):
+    def update(self, status, inventory, events, advancements, *, baseline=False, finalize=False, advancements_ready=True):
         changes = []
+        self.advancements_ready = advancements_ready
+        if advancements_ready:
+            self.actual_advancements = sorted(set(self.actual_advancements or []) | {
+                a['id'] for a in advancements if isinstance(a.get('id'), str) and
+                a.get('status', 'completed') == 'completed'})
         now = self.paused_at if self.paused_at is not None else time.time()*1000
 
         def credit(item, reward, source, **extra):
@@ -138,4 +151,6 @@ class GameProgress:
         reward = sum(change.get('reward', change.get('weight', 0)) for change in changes)
         self.total += reward
         return dict(reward=reward, total_reward=self.total, deaths=self.deaths, completed=list(self.credited),
-                    events=changes, recovery=recovery, reward_config=copy.deepcopy(self.reward_config))
+                    events=changes, recovery=recovery, reward_config=copy.deepcopy(self.reward_config),
+                    actual_progress=dict(completed_advancements=copy.deepcopy(self.actual_advancements),
+                                         ready=self.advancements_ready))

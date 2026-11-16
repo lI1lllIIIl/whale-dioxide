@@ -25,11 +25,12 @@ from training.checkpoint import (digest, save_checkpoint, sft_actor_checkpoint,
     ACTOR_INITIALIZATION_VERSION, world_model_interface_sha256)
 from training.config import ROOT, local_path, read_policy, read_algorithm
 from training.policy import HFPolicy
-from training.fragments import FragmentCollector, WorldBoundary
+from training.fragments import FragmentCollector, TASK_RETURN_VERSION, WorldBoundary
 from training.objective import PPO_CREDIT_VERSION
 from training.task_rewards import settings as task_reward_settings, REWARD_VERSION
 from harness.task_conditions import CONDITION_VERSION
 from harness.game_progress import GameProgress, reward_settings as progress_reward_settings
+from harness.runtime_hints import settings as hint_settings, contract as hint_contract
 from harness.interrupts import configured_manager, settings as interrupt_settings
 from training.thinking_segments import (THINKING_SEGMENT_VERSION, NoTrainablePrefix, configured_scorer,
     require_scorer, score_behavior_samples, retained_episode, scoring_request, apply_scores)
@@ -58,6 +59,7 @@ def validate_config(c):
     c['task_reward_accounting'] = task_reward_settings(c.get('task_reward_accounting'))
     c['progress_rewards'] = progress_reward_settings(c.get('progress_rewards'))
     c['local_map'] = map_settings(c.get('local_map'))
+    c['runtime_hints'] = hint_settings(c.get('runtime_hints'))
     if 'interrupts' in c:
         if c['interrupts'] is None: raise ValueError('interrupts must be an object')
         c['interrupts'] = interrupt_settings(c['interrupts'])
@@ -137,10 +139,12 @@ def interface(c):
               'coordinates':coordinate_contract(),
               'model_interface_sha256':world_model_interface_sha256(),
               'task_conditions':CONDITION_VERSION,
+              'task_return':TASK_RETURN_VERSION,
+              'runtime_hints':hint_contract(c.get('runtime_hints')),
               'actor_initialization':ACTOR_INITIALIZATION_VERSION,
               'credit_assignment':PPO_CREDIT_VERSION,
               'protocol_sources_sha256':{name:digest(ROOT/name) for name in
-                  ('harness/task_conditions.py', 'training/task_rewards.py')},
+                  ('harness/task_conditions.py', 'training/task_rewards.py', 'harness/runtime_hints.py')},
               'external_reward_accounting':dict(version=REWARD_VERSION, status='not_connected',
                   config=task_reward_settings(c.get('task_reward_accounting'))),
               'progress_rewards':progress_reward_settings(c.get('progress_rewards')),
@@ -328,7 +332,7 @@ class SurvivalWorld:
         options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
             history_turns=2, max_context_chars=24000,
             run_timeout_seconds=max(1,self.deadline-time.monotonic()-30), log=self.log, progress=progress,
-            coordinate_binding=True)
+            coordinate_binding=True, runtime_hints=self.c.get('runtime_hints'))
         def task_context():
             task = self.collector.tasks.current if self.collector else None
             if task is None: return None

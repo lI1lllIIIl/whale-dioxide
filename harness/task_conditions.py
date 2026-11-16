@@ -7,7 +7,7 @@ import re
 from .coordinates import _coordinates
 
 
-CONDITION_VERSION = 'task-conditions-v2'
+CONDITION_VERSION = 'task-conditions-v3'
 SATISFIED, UNSATISFIED, UNKNOWN = 'satisfied', 'unsatisfied', 'unknown'
 _ID = re.compile(r'(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+\Z')
 
@@ -75,11 +75,14 @@ def validate_conditions(value):
 
 
 def validate_task_handoff(contract):
-    """Thinking assignments have one declared target and no extension fields."""
+    """One declared target, with only the optional bounded hint selection extension."""
     fields = {'overall_goal', 'subgoal', 'target_position', 'dimension', 'success_conditions',
               'return_conditions', 'confirmed_facts', 'next_action', 'fallback', 'budget'}
-    if not isinstance(contract, dict) or set(contract) != fields:
-        raise ValueError('Task handoff requires exactly: ' + ', '.join(sorted(fields)))
+    if not isinstance(contract, dict) or not fields <= set(contract) <= fields | {'hint_ids'}:
+        raise ValueError('Task handoff requires: ' + ', '.join(sorted(fields)) + '; optional hint_ids')
+    if 'hint_ids' in contract:
+        from .runtime_hints import validate_ids
+        validate_ids(contract['hint_ids'])
     for name in ('overall_goal', 'subgoal', 'dimension'):
         if not isinstance(contract[name], str) or not contract[name].strip():
             raise ValueError('Task handoff requires nonempty ' + name)
@@ -109,6 +112,9 @@ def payload_conditions(payload):
         contract = json.loads(payload)
     except (ValueError, TypeError):
         return None  # Existing free-text contracts carry no structured criterion.
+    if isinstance(contract, dict) and 'hint_ids' in contract:
+        from .runtime_hints import validate_ids
+        validate_ids(contract['hint_ids'])
     return validate_conditions(contract.get('success_conditions')) if isinstance(contract, dict) else None
 
 
