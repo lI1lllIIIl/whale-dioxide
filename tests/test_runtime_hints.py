@@ -171,7 +171,8 @@ for (const [output, [count, ingredients]] of Object.entries(input.recipes)) {
     def test_strict_optional_selection_and_configuration(self):
         validate_task_handoff(assignment(['stone', 'repair']))
         validate_task_handoff(assignment([]))
-        for ids in ('stone', None, ['unknown'], ['stone', 'stone'], list(ENTRIES)[:4], [1]):
+        self.assertEqual(validate_task_handoff(dict(assignment(), hint_ids=None))['hint_ids'], [])
+        for ids in ('stone', ['unknown'], ['stone', 'stone'], list(ENTRIES)[:4], [1]):
             value = assignment(); value['hint_ids'] = ids
             with self.subTest(ids=ids), self.assertRaises(ValueError): validate_task_handoff(value)
         value = assignment(); value['stage'] = 'stone'

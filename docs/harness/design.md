@@ -92,7 +92,7 @@ Thinking 与 Task 可以调用 `query_recipe({"item":"stick","count":5})`，通�
 {"mode":"thinking","payload":null}
 ```
 
-`mode` 必须是另一种模式；`payload` 为最多 8192 字符的字符串或 `null`，不会自动摘要、拼接原始任务或复制历史。模型边界要求非 null 的模型交接内容为 JSON 对象，位置保留世界 xyz 与维度；不从自然语言中猜测坐标。进入任务模式时，提示约定 payload 必须是自包含的短任务契约，包含总目标、单个有界子目标、可观察的成功与失败条件、已确认事实、下一动作和备选动作。runner 不解析这些业务字段。
+`mode` 必须是另一种模式；Thinking 的 `payload` 直接传结构化对象，工具 schema 按目标模式描述 Task 合同或 Interrupt 上下文。Task 合同只要求非空的 `overall_goal` 和 `subgoal`，其他字段支持省略或对应的空值，完整规则见 [世界坐标交接](world-coordinates.md#维度和交接)。Task、Interrupt 和既有调用仍可传 JSON 字符串或 `null`；对象在派发时序列化为内部字符串信封，大小限制仍为 8192 字符。位置保留世界坐标与维度；不从自然语言中猜测坐标。
 
 Python 钩子收到不可变的 `Entry(source, target, payload)`，序列化进入信封是 `{from, to, payload}`。初次运行的 `from` 是 `null`，命令行输入只交给配置的初始模式，其他模式不会自动得到它。
 

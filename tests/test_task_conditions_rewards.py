@@ -25,7 +25,8 @@ class ConditionTests(unittest.TestCase):
 
     def test_absence_is_unknown_and_unknown_fields_are_rejected(self):
         self.assertEqual(self.check(None, state()), 'unknown')
-        for value in ([], [dict(kind='structure', name='village')], [condition(code='run()')],
+        self.assertEqual(self.check([], state()), 'unknown')
+        for value in ([dict(kind='structure', name='village')], [condition(code='run()')],
                       [condition(count=True)], [condition(durability=dict(min_fraction=1.1))]):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 validate_conditions(value)

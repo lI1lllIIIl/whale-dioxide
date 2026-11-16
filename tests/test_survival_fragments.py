@@ -183,11 +183,13 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_long_task_continues_after_updates_with_same_contract_and_exact_bootstrap_request(self):
         game = GameDouble(); session, policies = collector(game)
         session.options.coordinate_binding = True
+        session.runtime.identifiers.data(dict(task_id='prior-completed-task'))
         first = await session.collect()
         self.assertEqual(len(first['steps']), 2); self.assertEqual(first['reward'], .5)
         self.assertFalse(first['terminal_for_learning']); self.assertEqual(first['bootstrap_value'], 2.)
         self.assertEqual(session.runtime.mode, Mode.TASK)
         current = json.loads(first['steps'][0]['messages'][-1]['content'])
+        self.assertEqual(current['logical_task']['task_id'], 't2')
         self.assertEqual(current['state']['position']['y'], 64)
         self.assertEqual(session.runtime.pending_request['observation']['position']['y'], 64)
         task_id = first['logical_task_id']; policies[Mode.TASK].version = 1

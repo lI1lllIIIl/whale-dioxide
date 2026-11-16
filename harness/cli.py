@@ -9,7 +9,7 @@ import signal
 from .config import read_config
 from .game import GameClient, ROOT
 from .model import ChatModel
-from .runner import HarnessOptions, Mode, ModeOptions, run_harness
+from .runner import HarnessOptions, HarnessState, Mode, ModeOptions, run_harness
 from .interrupts import configured_manager
 from .local_map import LOCAL_MAP_VERSION
 from .coordinates import coordinate_contract
@@ -58,6 +58,7 @@ async def run(config_path, payload, output):
 
             async def session():
                 await game.rpc('connect')
+                runtime = HarnessState()
                 modes = {}
                 for mode in Mode:
                     profile = config['modes'][mode.value]
@@ -67,7 +68,8 @@ async def run(config_path, payload, output):
                         log('game_tool_result', raw)
                         return feedback(raw, automatic)
 
-                    modes[mode] = ModeOptions(model=WorldCoordinateModel(models[mode], mode=mode.value, log=log), prompt=prompts[mode],
+                    modes[mode] = ModeOptions(model=WorldCoordinateModel(models[mode], mode=mode.value, log=log,
+                        identifiers=runtime.identifiers), prompt=prompts[mode],
                         tools=[spec for spec in specs if spec['name'] in profile['tools']], execute=execute,
                         observe=game.observe if profile['observe'] else None)
                 options = HarnessOptions(modes=modes, initial_mode=Mode(config['initial_mode']),
@@ -76,7 +78,7 @@ async def run(config_path, payload, output):
                     run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress,
                     coordinate_binding=True)
                 options.interrupts = configured_manager(game, config.get('interrupts'), log=log)
-                ending = await run_harness(options, payload)
+                ending = await run_harness(options, payload, state=runtime)
                 final_progress = await game.progress(finalize=True)
                 if final_progress.get('reward') or final_progress.get('events'):
                     log('global_reward', final_progress)

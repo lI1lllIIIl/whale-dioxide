@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 from .coordinates import AXES, COORDINATE_VERSION, _coordinates, coordinate_contract
+from .identifiers import ModelIdentifiers
 
 POSITION_FIELDS = {'position', 'pos', 'origin', 'reference_position', 'furnace_position',
                    'target_position', 'death_position', 'landed_at', 'dropped_items_at', 'start_position'}
@@ -38,7 +39,8 @@ def world_model_interface():
     root = Path(__file__).resolve().parents[1]
     sources = {}
     for name in ('harness/model_coordinates.py', 'harness/game_tools.py', 'harness/game.py', 'harness/navigation_feedback.py',
-                 'harness/presentation.py', 'harness/context.py', 'harness/entity_observation.py'):
+                 'harness/presentation.py', 'harness/context.py', 'harness/entity_observation.py',
+                 'harness/identifiers.py', 'harness/task_conditions.py'):
         with (root/name).open('rb') as stream:
             sources[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
     return dict(coordinates=coordinate_contract(), tools=TOOLS,
@@ -100,8 +102,9 @@ def _handoff(value):
 
 class DecisionCoordinates:
     """One world-coordinate decision and its immutable dimension/life binding."""
-    def __init__(self, messages, mode='task'):
+    def __init__(self, messages, mode='task', *, identifiers=None):
         self.raw_messages, self.mode = messages, mode
+        self.identifiers = identifiers if identifiers is not None else ModelIdentifiers()
         observation = None
         for message in reversed(messages):
             if message.get('role') != 'user':
@@ -134,6 +137,12 @@ class DecisionCoordinates:
                     args = json.loads(call['function']['arguments'])
                 except (ValueError, TypeError):
                     continue
+                if (self.mode == 'thinking' and call['function']['name'] == 'switch_mode'
+                        and isinstance(args, dict) and isinstance(args.get('payload'), str)):
+                    try:
+                        args['payload'] = json.loads(args['payload'])
+                    except ValueError:
+                        pass
                 call['function']['arguments'] = json.dumps(_public(args), ensure_ascii=False, separators=(',', ':'))
             if message.get('role') in ('user', 'tool'):
                 try:
@@ -144,32 +153,38 @@ class DecisionCoordinates:
                     message['content'] = json.dumps(_public(content), ensure_ascii=False, separators=(',', ':'))
             messages.append(message)
         from .presentation import compact_messages
-        return compact_messages(messages)
+        return self.identifiers.messages(compact_messages(messages))
 
     def resolve_message(self, message):
         """Validate a dispatch copy and attach stale-action protection."""
-        resolved = copy.deepcopy(message)
-        for call in resolved.get('tool_calls') or []:
+        resolved = self.identifiers.resolve_message(message)
+        for original, call in zip(message.get('tool_calls') or [], resolved.get('tool_calls') or []):
             args = json.loads(call['function']['arguments'])
             if not isinstance(args, dict):
                 raise ValueError('Tool arguments must be an object')
             if any(key.startswith('_coordinate_') for key in call):
                 raise ValueError('Coordinate metadata is owned by the harness')
             name = call['function']['name']
-            payload_chars = len(args['payload']) if name == 'switch_mode' and isinstance(args.get('payload'), str) else None
+            native_args = json.loads(original['function']['arguments'])
+            payload_chars = None
             if name == 'switch_mode':
+                native_payload = native_args.get('payload')
+                if isinstance(native_payload, str):
+                    payload_chars = len(native_payload)
+                elif isinstance(native_payload, dict):
+                    payload_chars = len(json.dumps(native_payload, ensure_ascii=False, separators=(',', ':')))
                 if self.mode == 'thinking' and args.get('mode') == 'task' and args.get('payload') is None:
-                    raise ValueError('Thinking to Task requires a structured contract with target_position or explicit null')
+                    raise ValueError('Thinking to Task requires a task object with overall_goal and subgoal')
                 if args.get('payload') is not None:
                     try:
-                        payload = json.loads(args['payload'])
+                        payload = args['payload'] if isinstance(args['payload'], dict) else json.loads(args['payload'])
                     except (TypeError, ValueError) as error:
                         raise ValueError('Handoff payload must be a JSON object with world locations') from error
                     if not isinstance(payload, dict):
                         raise ValueError('Handoff payload must be a JSON object')
                     if self.mode == 'thinking' and args.get('mode') == 'task':
                         from .task_conditions import validate_task_handoff
-                        validate_task_handoff(payload)
+                        payload = validate_task_handoff(payload, dimension=self.binding['dimension'])
                     payload = _handoff(payload)
                     payload.setdefault('dimension', self.binding['dimension'])
                     args['payload'] = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
@@ -184,8 +199,8 @@ class DecisionCoordinates:
         return resolved
 
 
-def model_request(messages, *, log, mode, turn):
-    decision = DecisionCoordinates(messages, mode=mode)
+def model_request(messages, *, log, mode, turn, identifiers=None):
+    decision = DecisionCoordinates(messages, mode=mode, identifiers=identifiers)
     public = decision.messages()
     log('harness_model_request_world', dict(mode=mode, turn=turn, messages=copy.deepcopy(public),
         coordinate_version=COORDINATE_VERSION, coordinate_space='world'))
@@ -209,20 +224,23 @@ def unresolved_model_message(message):
 
 class WorldCoordinateModel:
     """Native ChatModel boundary; no model-to-game spatial conversion."""
-    def __init__(self, model, *, mode, log):
+    def __init__(self, model, *, mode, log, identifiers=None):
         self.model, self.mode, self.log = model, mode, log
+        self.identifiers = identifiers if identifiers is not None else ModelIdentifiers()
 
     def __getattr__(self, name):
         return getattr(self.model, name)
 
     async def complete(self, messages, tools):
         from .runner import HarnessError
-        decision, public = model_request(messages, log=self.log, mode=self.mode, turn=None)
+        decision, public = model_request(messages, log=self.log, mode=self.mode, turn=None,
+                                        identifiers=self.identifiers)
         try:
             reply = await self.model.complete(public, tools)
         except HarnessError as error:
             if hasattr(error, 'model_reply'):
-                error.model_message = unresolved_model_message(error.model_reply['message'])
+                error.model_message = unresolved_model_message(
+                    self.identifiers.resolve_message(error.model_reply['message']))
                 self.log('harness_model_response_world', dict(mode=self.mode, reply=copy.deepcopy(error.model_reply),
                     coordinate_version=COORDINATE_VERSION, coordinate_space='world'))
             raise
@@ -232,6 +250,6 @@ class WorldCoordinateModel:
             message = resolve_model_message(decision, reply['message'])
         except HarnessError as error:
             if getattr(self.model, 'provider', None) == 'deepseek':
-                error.model_message = unresolved_model_message(reply['message'])
+                error.model_message = unresolved_model_message(self.identifiers.resolve_message(reply['message']))
             raise
         return {**reply, 'message': message}

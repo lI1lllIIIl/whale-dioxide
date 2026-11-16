@@ -111,7 +111,9 @@ class TaskReturnTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(report['condition_state'], expected)
                     self.assertEqual(report['end_reason'], dict(budget='task_budget_expired',
                                                                voluntary='model_handoff', death='death')[ending])
-                    self.assertEqual(report['task_id'], session.tasks.records[0]['task_id'])
+                    self.assertRegex(report['task_id'], r'^t[1-9][0-9]*$')
+                    restored = session.runtime.identifiers.data(report, decode=True, strict=True)
+                    self.assertEqual(restored['task_id'], session.tasks.records[0]['task_id'])
                     self.assertIn(DIAGNOSTIC, json.dumps(session.tasks.records[0]['environment_results']))
                     self.assertIn(DIAGNOSTIC, json.dumps(game.events))
                     if ending == 'voluntary':

@@ -22,7 +22,7 @@
 
 每次决策在生成前复制当前 `dimension` 和 `last_death`，工具派发前核对当前维度、死亡记录、alive/ready。换维度、死亡或尚未就绪返回 `stale_coordinate_frame`，不执行旧动作；旧契约的决策绑定同样拒绝。同维度移动不改变目标，不依赖地图原点或地图配置。
 
-位置保留所属维度，其他维度的位置仍显示原始数值及原维度，供规划和历史使用；不能作为当前维度的操作目标。工具位置隐含绑定本次观察维度。Thinking→Task 的严格 JSON 契约仍要求 `overall_goal`、`subgoal`、`target_position`、`dimension`、`success_conditions`、`return_conditions`、`confirmed_facts`、`next_action`、`fallback`、`budget`。移动和跨模式交接均不重新投影目标。旧的 `position_ref` 引用不进入新契约。
+位置保留所属维度，其他维度的位置仍显示原始数值及原维度，供规划和历史使用；不能作为当前维度的操作目标。工具位置隐含绑定本次观察维度。Thinking→Task 使用完整 JSON Schema 描述的 `payload` 对象，只要求非空的 `overall_goal` 和 `subgoal`。其余字段可省略：空 `target_position`（null 或 {}）表示无固定目标；空 `dimension`（null 或空串）从本次观察补齐；空成功条件（null 或 []）保持 unknown；空附魔和耐久条件不增加约束；空预算沿用控制器上限，部分预算仅覆盖对应上限。字符串列表字段接受 null 或 []，指导文本接受 null 或空串。非空条件、坐标、未知字段及正整数预算仍按类型和语义校验。派发时转换为既有内部字符串信封，兼容旧 JSON 字符串交接。移动和跨模式交接均不重新投影目标。旧的 `position_ref` 引用不进入新契约。
 
 ## 版本、训练与历史证据
 

@@ -134,7 +134,7 @@ class FrozenRollout:
         decision, model_messages = None, messages
         if self.options.coordinate_binding:
             decision, model_messages = model_request(messages, log=self.base_log,
-                mode=mode.value, turn=self.runtime.turns)
+                mode=mode.value, turn=self.runtime.turns, identifiers=self.runtime.identifiers)
         policy = self.policies[mode]
         sample_seed = self.c['seed']+self.sample_index
         self.sample_index += 1
@@ -167,14 +167,16 @@ class FrozenRollout:
             if sample.get('native_message'):
                 # A rejected generation is retained as provider history, never
                 # resolved or dispatched as a world action.
-                error.model_message = (unresolved_model_message(sample['message']) if decision else
+                error.model_message = (unresolved_model_message(
+                    self.runtime.identifiers.resolve_message(sample['message'])) if decision else
                                        copy.deepcopy(sample['message']))
             raise error
         try:
             message = resolve_model_message(decision, sample['message']) if decision else sample['message']
         except HarnessError as error:
             if sample.get('native_message'):
-                error.model_message = unresolved_model_message(sample['message'])
+                error.model_message = unresolved_model_message(
+                    self.runtime.identifiers.resolve_message(sample['message']))
             raise
         return dict(message=message)
 

@@ -5,6 +5,7 @@ import unittest
 
 from harness.context import clean
 from harness.presentation import compact_data, compact_messages
+from harness.identifiers import ModelIdentifiers
 from harness.model_coordinates import DecisionCoordinates
 from training.reward_evidence import model_evidence
 
@@ -74,34 +75,42 @@ class PresentationTests(unittest.TestCase):
         single=compact_messages([messages[-1]])
         self.assertIn('contract',json.loads(single[-1]['content'])['logical_task'])
 
-    def test_reward_fact_references_share_large_sections_and_preserve_occurrences_and_maps(self):
+    def test_reward_outcomes_are_inline_and_share_large_sections_without_losing_maps_or_identity(self):
         local_map=dict(origin=[100,64,200],radius=4,layers=[dict(dy=i,rows=['石 '*9]*9) for i in (-1,0,1)])
         position=dict(x=100.123456,y=64,z=200.123456)
         first=dict(position=position,pos=list(position.values()),health=20.12345,
             local_map=local_map,nearby_entities=[dict(id=1,name='cow',type='animal',position=dict(x=101.12345,y=64,z=200.12345))])
         second=copy.deepcopy(first);second['health']=19.12345
-        owners=[dict(task_id='t1',environment_evidence=[],initial_observation=first,final_observation=second,
+        owners=[dict(task_id='raw-task',assigned_by_decision_id='raw-decision',
+            contract=json.dumps(dict(subgoal='stone',budget=dict(max_seconds=60))),
+            environment_evidence=[],initial_observation=first,final_observation=second,
             environment_results=[])]
         request=dict(schema_version='fixture',episode_id='raw-episode-id',goal='stone',milestone_rewards={},
-            available_milestones={},process_pool=.5,tasks=owners,thinking_decisions=[],process_evidence=[
-                dict(evidence_id='raw-evidence-id',contribution_id='raw-contribution-id',task_id='t1',source='observation',
-                     fact=dict(first,observed_at='a-timestamp'))],raw_progress_events=[])
-        original=copy.deepcopy(request);payload=model_evidence(request)
-        refs=[payload['tasks'][0][key]['fact_id'] for key in ('initial_observation','final_observation')]
-        before,after=[payload['facts'][key] for key in refs]
-        self.assertNotEqual(refs[0],refs[1])
+            available_milestones={},process_pool=.5,tasks=owners,
+            thinking_decisions=[dict(decision_id='raw-decision')],process_evidence=[
+                dict(evidence_id='raw-evidence-id',contribution_id='raw-contribution-id',task_id='raw-task',source='observation',
+                     fact=dict(first,observed_at='a-timestamp')),
+                dict(evidence_id='another-evidence',contribution_id='another-contribution',task_id='raw-task',source='observation',
+                     fact=second)],raw_progress_events=[])
+        original=copy.deepcopy(request);identifiers=ModelIdentifiers()
+        payload=model_evidence(request, identifiers=identifiers)
+        task=payload['trajectory'][0]['tasks'][0]
+        evidence=task['result']['evidence']
+        before,after=[item['fact'] for item in evidence]
         self.assertEqual((before['health'],after['health']),(20.12,19.12))
         self.assertNotIn('pos',before)
-        self.assertEqual(before['local_map'],after['local_map'])
-        self.assertEqual(payload['facts'][before['local_map']['fact_id']],local_map)
-        self.assertEqual(payload['process_evidence'][0]['evidence_id'],'raw-evidence-id')
-        self.assertEqual(payload['process_evidence'][0]['contribution_id'],'raw-contribution-id')
-        self.assertEqual(payload['process_evidence'][0]['fact']['timing']['observed_at'],'a-timestamp')
+        self.assertEqual(before['local_map']['value'],local_map)
+        self.assertEqual(before['local_map']['section_id'],after['local_map']['same_as'])
+        restored=identifiers.data(evidence[0],decode=True,strict=True)
+        self.assertEqual(restored['evidence_id'],'raw-evidence-id')
+        self.assertEqual(restored['contribution_id'],'raw-contribution-id')
+        self.assertEqual(task['content'],dict(subgoal='stone'))
+        self.assertNotIn('facts',payload);self.assertNotIn('process_evidence',payload)
         self.assertEqual(request,original)
         # Identical map symbols at another origin still identify another place.
-        changed=copy.deepcopy(request);changed['tasks'][0]['final_observation']['local_map']['origin'][0]=101
+        changed=copy.deepcopy(request);changed['process_evidence'][1]['fact']['local_map']['origin'][0]=101
         distinct=model_evidence(changed)
-        end=distinct['facts'][distinct['tasks'][0]['final_observation']['fact_id']]
+        end=distinct['trajectory'][0]['tasks'][0]['result']['evidence'][1]['fact']
         self.assertEqual(end['local_map']['origin'][0],101)
 
 

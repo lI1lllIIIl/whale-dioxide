@@ -155,7 +155,7 @@ class ChatModel:
             body = {'model': self.model, 'messages': messages,
                 # Optional Agent API controls use ordinary JSON Schema;
                 # the game bridge still validates all supplied arguments.
-                'tools': [{'type': 'function', 'function': {**tool, 'strict':
+                'tools': [{'type': 'function', 'function': {**tool, 'strict': tool.get('strict', True) and
                     set(tool['parameters']['required']) == set(tool['parameters']['properties'])}}
                     for tool in tools],
                 'tool_choice': 'auto', 'parallel_tool_calls': False,

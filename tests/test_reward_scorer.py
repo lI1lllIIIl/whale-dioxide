@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from training.reward_evidence import model_evidence
+from harness.identifiers import ModelIdentifiers
 from training.reward_scorer import FrozenRewardScorer, RewardScoringError, settings
 from training.task_rewards import account_scores
 from training.thinking_segments import scoring_request
@@ -35,7 +36,11 @@ def output_for(body):
     payload = json.loads(body['messages'][1]['content'])
     return dict(schema_version=payload['schema_version'], episode_id=payload['episode_id'],
         allocations=[dict(decision_id=item['decision_id'], milestones=[], process=[])
-                     for item in payload['thinking_decisions']])
+                     for item in payload['trajectory']])
+
+
+def inline_evidence(entry):
+    return [item for task in entry.get('tasks', []) for item in task['result']['evidence']] + entry['results']
 
 
 class RewardScorerTests(unittest.IsolatedAsyncioTestCase):
@@ -90,6 +95,58 @@ class RewardScorerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audit['status'], 'scored')
         self.assertEqual(account_scores(request, output)['scoring_status'], 'scored')
 
+    async def test_short_reward_references_restore_original_owners_and_positive_credit_after_repair(self):
+        scorer = self.scorer(); request = scoring_request(self.episode, config_fixture(), scorer)
+        original = copy.deepcopy(request)
+        owner = request['tasks'][0]
+        raw_decision = owner['assigned_by_decision_id']
+        raw_evidence = owner['environment_evidence'][0]['evidence_id']
+        def allocate(body):
+            payload = json.loads(body['messages'][1]['content'])
+            entry = next(item for item in payload['trajectory'] if item.get('tasks'))
+            output = output_for(body)
+            allocation = next(item for item in output['allocations']
+                              if item['decision_id'] == entry['decision_id'])
+            allocation['process'] = [dict(evidence_id=entry['tasks'][0]['result']['evidence'][0]['evidence_id'], score=.01)]
+            return output
+        self.responses = [dict(schema_version='invalid'), allocate]
+        output = await scorer.score(request)
+        allocation = next(item for item in output['allocations'] if item['decision_id'] == raw_decision)
+        self.assertEqual(allocation['process'], [dict(evidence_id=raw_evidence, score=.01)])
+        self.assertEqual(output['episode_id'], request['episode_id'])
+        self.assertEqual(account_scores(request, output)['scoring_status'], 'scored')
+        self.assertEqual(request, original)
+        inputs = [json.loads(call['body']['messages'][1]['content']) for call in self.requests]
+        self.assertEqual(inputs[0], inputs[1])
+        encoded = json.dumps(inputs[0])
+        for value in (request['episode_id'], raw_decision, raw_evidence):
+            self.assertNotIn(value, encoded)
+        self.assertNotIn('facts', inputs[0])
+        self.assertNotIn('assignment_id', encoded)
+
+    async def test_short_references_do_not_allow_rewarding_one_contribution_twice(self):
+        episode = copy.deepcopy(self.episode)
+        evidence = episode['logical_tasks'][0]['environment_evidence']
+        duplicate = copy.deepcopy(evidence[0]); duplicate['evidence_id'] = 'another-raw-evidence-id'
+        evidence.append(duplicate)
+        scorer = self.scorer(); request = scoring_request(episode, config_fixture(), scorer)
+        def allocate_twice(body):
+            payload = json.loads(body['messages'][1]['content'])
+            entry = next(item for item in payload['trajectory'] if item.get('tasks'))
+            original = entry['tasks'][0]['result']['evidence'][0]
+            self.assertEqual(original['occurrences'], 2)
+            output = output_for(body)
+            owner = entry['decision_id']
+            allocation = next(item for item in output['allocations'] if item['decision_id'] == owner)
+            allocation['process'] = [dict(evidence_id=item['evidence_id'], score=.01)
+                                     for item in (original, original)]
+            return output
+        self.responses = [allocate_twice, allocate_twice]
+        with self.assertRaisesRegex(RewardScoringError, 'model_output_invalid'):
+            await scorer.score(request)
+        self.assertTrue(all('Repeated contribution' in attempt['validation_error']
+                            for attempt in scorer.last_audit['attempts']))
+
     async def test_runtime_key_file_and_deepseek_options_do_not_expose_secret(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'key'; path.write_text('  file-only-test-secret\n')
@@ -113,32 +170,69 @@ class RewardScorerTests(unittest.IsolatedAsyncioTestCase):
                 token_ids=['forbidden tokens'], old_logprobs=['forbidden likelihoods'])
             step['sample']['message']['content'] = 'forbidden assistant reasoning'
             step['messages'] = [dict(content='forbidden private history')]
+        episode['steps'][0]['environment_results'] = [
+            dict(tool='inspect_block', status='succeeded', data=dict(name='stone'), call_id='first', started_at='t1'),
+            dict(tool='inspect_block', status='succeeded', data=dict(name='stone'), call_id='second', started_at='t2')]
         scorer = self.scorer(); request = scoring_request(episode, config_fixture(), scorer)
         serialized = json.dumps(request)
         self.assertNotIn('forbidden', serialized)
         self.assertIn('calls', request['thinking_decisions'][0])
-        payload = model_evidence(request)
+        identifiers = ModelIdentifiers()
+        payload = model_evidence(request, identifiers=identifiers)
         self.assertEqual(payload['map_legend']['?'], 'unexpressed or unloaded')
-        for evidence in payload['process_evidence']:
-            self.assertIn(evidence['fact']['fact_id'], payload['facts'])
-        # Every occurrence retains owner/order; equal result content shares one fact.
-        results = request['thinking_decisions'][0]['environment_results']
-        results[:] = [dict(tool='inspect_block', status='succeeded', data=dict(name='stone'), call_id='first', started_at='t1'),
-                      dict(tool='inspect_block', status='succeeded', data=dict(name='stone'), call_id='second', started_at='t2')]
-        payload = model_evidence(request)
-        refs = payload['thinking_decisions'][0]['environment_results']
-        self.assertEqual(refs[0]['fact_id'], refs[1]['fact_id'])
-        self.assertEqual(refs[1]['timing']['call_id'], 'second')
-        self.assertEqual(refs[1]['timing']['started_at'], 't2')
+        results = [item for item in inline_evidence(payload['trajectory'][0])
+                   if item['fact'].get('tool') == 'inspect_block']
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['occurrences'], 2)
+        self.assertEqual(results[0]['fact']['data'], dict(name='stone'))
+        self.assertNotIn('forbidden', json.dumps(payload))
+        self.assertNotIn('facts', payload); self.assertNotIn('process_evidence', payload)
+        restored = identifiers.data(payload, decode=True, strict=True)
+        expected = {(task.get('assigned_by_decision_id') or task.get('origin_thinking_decision_id'), item['contribution_id'])
+                    for task in request['tasks'] for item in task['environment_evidence']}
+        expected.update((item['decision_id'], item['contribution_id'])
+                        for item in request['process_evidence'] if item['task_id'] is None)
+        actual = {(entry['decision_id'], item['contribution_id']) for entry in restored['trajectory']
+                  for item in inline_evidence(entry)}
+        self.assertEqual(actual, expected)
+        for entry in payload['trajectory']:
+            for task in entry.get('tasks', []):
+                self.assertNotIn('budget', task['content'])
+                self.assertNotIn('assignment_id', task)
+
+    async def test_shared_sections_are_defined_before_references_in_the_sent_prompt(self):
+        episode = copy.deepcopy(self.episode)
+        local_map = dict(origin=[0, 64, 0], radius=4,
+                         layers=[dict(dy=dy, rows=['石 '*9]*9) for dy in (-1, 0, 1)])
+        task = episode['logical_tasks'][0]
+        task['initial_observation'] = dict(health=20, local_map=local_map)
+        task['final_observation'] = dict(health=19, local_map=local_map)
+        scorer = self.scorer(); request = scoring_request(episode, config_fixture(), scorer)
+        await scorer.score(request)
+        payload = json.loads(self.requests[0]['body']['messages'][1]['content'])
+        defined, references = set(), []
+        def visit(value):
+            if isinstance(value, list):
+                for item in value: visit(item)
+            elif isinstance(value, dict):
+                if 'section_id' in value: defined.add(value['section_id'])
+                if 'same_as' in value:
+                    self.assertIn(value['same_as'], defined)
+                    references.append(value['same_as'])
+                for item in value.values(): visit(item)
+        visit(payload)
+        self.assertTrue(references)
 
     async def test_map_equal_characters_at_different_world_origins_are_not_merged(self):
-        scorer = self.scorer(); request = scoring_request(self.episode, config_fixture(), scorer)
-        for i, task in enumerate(request['tasks']):
+        episode = copy.deepcopy(self.episode)
+        for i, task in enumerate(episode['logical_tasks']):
             task['initial_observation'] = dict(dimension='overworld', position=dict(x=i, y=64, z=0),
                 local_map=dict(origin=[i, 64, 0], radius=0, layers=[dict(dy=0, rows=['木'])]))
+        scorer = self.scorer(); request = scoring_request(episode, config_fixture(), scorer)
         payload = model_evidence(request)
-        first, second = [task['initial_observation']['fact_id'] for task in payload['tasks']]
-        self.assertNotEqual(first, second)
+        origins = [item['fact']['local_map']['origin'] for entry in payload['trajectory']
+                   for item in inline_evidence(entry) if 'local_map' in item['fact']]
+        self.assertIn([0, 64, 0], origins); self.assertIn([1, 64, 0], origins)
 
     async def test_later_milestone_can_credit_earlier_own_evidence_without_relaxing_ownership(self):
         episode = copy.deepcopy(self.episode)
@@ -221,8 +315,8 @@ class RewardScorerTests(unittest.IsolatedAsyncioTestCase):
         scorer = self.scorer(tokens=131072); request = scoring_request(self.episode, config_fixture(), scorer)
         with self.assertRaisesRegex(RewardScoringError, 'context_overflow'): await scorer.score(request)
         self.assertEqual(self.requests, [])
-        self.assertEqual(scorer.last_audit['input']['thinking_decisions'][0]['decision_id'], self.episode['steps'][0]['decision_id'])
-        self.assertEqual(len(scorer.last_audit['input']['thinking_decisions']), len(self.episode['steps']))
+        self.assertEqual(scorer.last_audit['input']['trajectory'][0]['decision_id'], 'd1')
+        self.assertEqual(len(scorer.last_audit['input']['trajectory']), len(self.episode['steps']))
 
     async def test_reported_actual_usage_overflow_is_provider_failure_without_retry(self):
         def too_large(body):
@@ -255,7 +349,7 @@ class RewardScorerTests(unittest.IsolatedAsyncioTestCase):
         request = scoring_request(self.episode, config_fixture(), scorer)
         with self.assertRaisesRegex(RewardScoringError, 'provider_http'): await scorer.score(request)
         self.assertEqual(len(self.requests), 1)
-        self.assertEqual(len(scorer.last_audit['input']['thinking_decisions']), len(self.episode['steps']))
+        self.assertEqual(len(scorer.last_audit['input']['trajectory']), len(self.episode['steps']))
         self.assertIn('maximum context length', scorer.last_audit['attempts'][0]['response']['body'])
         self.assertEqual(scorer.last_audit['error_kind'], 'provider_http')
 

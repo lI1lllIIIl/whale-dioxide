@@ -6,6 +6,7 @@ from enum import Enum
 import json
 from .coordinates import COORDINATE_VERSION
 from .presentation import compact_messages
+from .identifiers import ModelIdentifiers
 from .context import ContextMemory, clean, compact_turn
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -92,6 +93,15 @@ SWITCH_TOOL = {
 def switch_tool(source):
     tool = copy.deepcopy(SWITCH_TOOL)
     tool['parameters']['properties']['mode']['enum'] = [mode.value for mode in Mode if mode != source]
+    if source == Mode.THINKING:
+        from .task_conditions import TASK_HANDOFF_SCHEMA
+        tool['strict'] = False  # Optional nested fields use ordinary JSON Schema.
+        tool['parameters']['properties']['payload'] = dict(type=['object', 'null'],
+            description='For Task, pass the structured task object directly. Empty optional fields are allowed.')
+        tool['parameters']['oneOf'] = [
+            dict(properties=dict(mode=dict(enum=['task']), payload=copy.deepcopy(TASK_HANDOFF_SCHEMA))),
+            dict(properties=dict(mode=dict(enum=['interrupt']), payload=dict(type=['object', 'null']))),
+        ]
     return tool
 
 
@@ -133,6 +143,7 @@ class HarnessState:
     global_progress: dict | None = None
     pending_request: dict | None = None
     interrupt_state: dict | None = None
+    identifiers: ModelIdentifiers = field(default_factory=ModelIdentifiers)
 
     def snapshot(self):
         return copy.deepcopy(dict(schema_version=1, mode=self.mode.value if self.mode else None,
@@ -141,7 +152,7 @@ class HarnessState:
                 for mode, session in self.sessions.items()},
             seen=sorted(self.seen), turns=self.turns, switches=self.switches,
             global_progress=self.global_progress, pending_request=self.pending_request,
-            interrupt_state=self.interrupt_state))
+            interrupt_state=self.interrupt_state, identifiers=self.identifiers.snapshot()))
 
     @classmethod
     def restore(cls, value):
@@ -151,7 +162,8 @@ class HarnessState:
                     seen=set(value['seen']), turns=value['turns'], switches=value['switches'],
                     global_progress=copy.deepcopy(value['global_progress']),
                     pending_request=copy.deepcopy(value['pending_request']),
-                    interrupt_state=copy.deepcopy(value.get('interrupt_state')))
+                    interrupt_state=copy.deepcopy(value.get('interrupt_state')),
+                    identifiers=ModelIdentifiers(value.get('identifiers')))
         state.sessions = {Mode(mode): Session(copy.deepcopy(session['initial']),
             copy.deepcopy(session['pending']), copy.deepcopy(session['history']), ContextMemory.restore(session['memory']),
             session.get('entry_payload'))
@@ -454,12 +466,17 @@ async def _run(options, payload, runtime):
                     raise HarnessError('invalid_arguments', 'Function arguments must be an object')
                 if call['function']['name'] == 'switch_mode':
                     payload_chars = call.get('_coordinate_frame', {}).get('payload_chars')
+                    payload = args.get('payload')
+                    if isinstance(payload, dict):
+                        if mode == Mode.THINKING and args.get('mode') == Mode.TASK.value:
+                            from .task_conditions import validate_task_handoff
+                            payload = validate_task_handoff(payload, dimension=state.get('dimension'))
+                        payload = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
                     if set(args) != {'mode', 'payload'} or not isinstance(args['mode'], str) or not (
-                            args['payload'] is None or isinstance(args['payload'], str)
-                            and (len(args['payload']) if payload_chars is None else payload_chars) <= 8192):
-                        raise HarnessError('invalid_arguments', 'Expected mode and a string/null payload')
+                            payload is None or isinstance(payload, str)
+                            and (len(payload) if payload_chars is None else payload_chars) <= 8192):
+                        raise HarnessError('invalid_arguments', 'Expected mode and an object, string or null payload (at most 8192 characters)')
                     target = machine.check(args['mode'])
-                    payload = args['payload']
                     if manager and target == Mode.INTERRUPT:
                         await manager._stop()
                         fresh = await options.modes[Mode.INTERRUPT].observe() if options.modes[Mode.INTERRUPT].observe else {}

@@ -120,8 +120,12 @@ class DeepSeekHTTPTests(unittest.IsolatedAsyncioTestCase):
                 position=dict(x=0, y=64, z=0), dimension='overworld'))
             await run_harness(opts)
         historical = [m for m in requests[1]['messages'] if m['role'] == 'assistant'][0]
-        self.assertEqual(historical, invalid)
-        self.assertTrue(any(m.get('tool_call_id') == 'broken' for m in requests[1]['messages']))
+        identity = historical['tool_calls'][0]['id']
+        self.assertRegex(identity, r'^call[1-9][0-9]*$')
+        expected = copy.deepcopy(invalid)
+        expected['tool_calls'][0]['id'] = identity
+        self.assertEqual(historical, expected)
+        self.assertTrue(any(m.get('tool_call_id') == identity for m in requests[1]['messages']))
         self.assertNotIn('_coordinate_frame', json.dumps(requests[1]['messages']))
 
     async def test_cloud_default_refuses_unacknowledged_interrupt_cancellation_without_network(self):

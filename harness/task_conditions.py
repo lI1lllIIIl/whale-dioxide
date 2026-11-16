@@ -7,9 +7,45 @@ import re
 from .coordinates import _coordinates
 
 
-CONDITION_VERSION = 'task-conditions-v3'
+CONDITION_VERSION = 'task-conditions-v4'
 SATISFIED, UNSATISFIED, UNKNOWN = 'satisfied', 'unsatisfied', 'unknown'
 _ID = re.compile(r'(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+\Z')
+
+
+POSITION_SCHEMA = dict(type='object', additionalProperties=False, required=['x', 'z'],
+    properties={axis: dict(type='number') for axis in ('x', 'y', 'z')})
+ITEM_CONDITION_SCHEMA = dict(type='object', additionalProperties=False,
+    required=['kind', 'item', 'count'], properties=dict(
+        kind=dict(type='string', enum=['item']), item=dict(type='string', minLength=1),
+        count=dict(type='integer', minimum=1),
+        enchantments=dict(type=['array', 'null'], items=dict(type='object', additionalProperties=False,
+            required=['id', 'min_level'], properties=dict(id=dict(type='string', minLength=1),
+                min_level=dict(type='integer', minimum=1)))),
+        durability=dict(type=['object', 'null'], additionalProperties=False, properties=dict(
+            min_remaining=dict(type=['integer', 'null'], minimum=0),
+            min_fraction=dict(type=['number', 'null'], minimum=0, maximum=1)))))
+POSITION_CONDITION_SCHEMA = dict(type='object', additionalProperties=False,
+    required=['kind', 'position', 'dimension', 'radius'], properties=dict(
+        kind=dict(type='string', enum=['position']), position=POSITION_SCHEMA,
+        dimension=dict(type='string', minLength=1), radius=dict(type='number', minimum=0)))
+TASK_HANDOFF_SCHEMA = dict(type='object', additionalProperties=False,
+    required=['overall_goal', 'subgoal'], properties=dict(
+        overall_goal=dict(type='string', minLength=1), subgoal=dict(type='string', minLength=1),
+        target_position=dict(type=['object', 'null'], additionalProperties=False,
+            properties=POSITION_SCHEMA['properties'],
+            anyOf=[dict(maxProperties=0), dict(required=['x', 'z'])],
+            description='World x/z or x/y/z. Omit, null or {} means no fixed target.'),
+        dimension=dict(type=['string', 'null'], description='Empty or omitted uses the observed dimension.'),
+        success_conditions=dict(type=['array', 'null'], maxItems=32,
+            items=dict(oneOf=[ITEM_CONDITION_SCHEMA, POSITION_CONDITION_SCHEMA]),
+            description='All conditions must hold. Empty or null means unknown, never automatic success.'),
+        return_conditions=dict(type=['array', 'null'], items=dict(type='string')),
+        confirmed_facts=dict(type=['array', 'null'], items=dict(type='string')),
+        next_action=dict(type=['string', 'null']), fallback=dict(type=['string', 'null']),
+        budget=dict(type=['object', 'null'], additionalProperties=False, properties={
+            key: dict(type=['integer', 'null'], minimum=1) for key in ('max_decisions', 'max_seconds')},
+            description='Omitted or empty limits use controller defaults; supplied limits are clamped.'),
+        hint_ids=dict(type=['array', 'null'], maxItems=3, uniqueItems=True, items=dict(type='string'))))
 
 
 def _identifier(value):
@@ -27,10 +63,11 @@ def _number(value, name, *, low=0, high=float('inf'), integer=False):
 
 def validate_conditions(value):
     """None means no machine-verifiable criterion, including open exploration."""
-    if value is None:
+    if value is None or value == []:
         return None
     if not isinstance(value, list) or not value or len(value) > 32:
-        raise ValueError('success_conditions must be null or a nonempty list of at most 32 conditions')
+        raise ValueError('success_conditions must be null or a list of at most 32 conditions')
+    value = copy.deepcopy(value)
     for condition in value:
         if not isinstance(condition, dict):
             raise ValueError('A success condition must be an object')
@@ -48,6 +85,10 @@ def validate_conditions(value):
                 raise ValueError('Item condition requires kind, item, count and only supported predicates')
             _identifier(condition['item'])
             _number(condition['count'], 'item count', low=1, integer=True)
+            if condition.get('enchantments') is None or condition.get('enchantments') == []:
+                condition.pop('enchantments', None)
+            if condition.get('durability') is None or condition.get('durability') == {}:
+                condition.pop('durability', None)
             if 'enchantments' in condition:
                 enchants = condition['enchantments']
                 if not isinstance(enchants, list) or not enchants:
@@ -65,46 +106,70 @@ def validate_conditions(value):
                 if not isinstance(durability, dict) or not durability or not set(durability) <= {
                         'min_remaining', 'min_fraction'}:
                     raise ValueError('durability requires min_remaining and/or min_fraction')
+                for name in list(durability):
+                    if durability[name] is None:
+                        del durability[name]
                 if 'min_remaining' in durability:
                     _number(durability['min_remaining'], 'remaining durability', integer=True)
                 if 'min_fraction' in durability:
                     _number(durability['min_fraction'], 'durability fraction', high=1)
+                if not durability:
+                    del condition['durability']
         else:
             raise ValueError('Only position and item success conditions are supported')
-    return copy.deepcopy(value)
+    return value
 
 
-def validate_task_handoff(contract):
-    """One declared target, with only the optional bounded hint selection extension."""
-    fields = {'overall_goal', 'subgoal', 'target_position', 'dimension', 'success_conditions',
-              'return_conditions', 'confirmed_facts', 'next_action', 'fallback', 'budget'}
-    if not isinstance(contract, dict) or not fields <= set(contract) <= fields | {'hint_ids'}:
-        raise ValueError('Task handoff requires: ' + ', '.join(sorted(fields)) + '; optional hint_ids')
+def validate_task_handoff(contract, *, dimension=None):
+    """Normalize empty optional fields without inventing goals or success evidence."""
+    fields = set(TASK_HANDOFF_SCHEMA['properties'])
+    required = set(TASK_HANDOFF_SCHEMA['required'])
+    if not isinstance(contract, dict) or not required <= set(contract) or set(contract) - fields:
+        raise ValueError('Task handoff requires overall_goal and subgoal; only declared schema fields are supported')
+    contract = copy.deepcopy(contract)
+    defaults = dict(target_position=None, dimension=dimension, success_conditions=None,
+        return_conditions=None, confirmed_facts=[], next_action=None, fallback=None, budget={})
+    for name, default in defaults.items():
+        contract.setdefault(name, default)
+        if contract[name] is None:
+            contract[name] = copy.deepcopy(default)
+    if contract['dimension'] == '':
+        contract['dimension'] = dimension
+    if contract['target_position'] == {}:
+        contract['target_position'] = None
     if 'hint_ids' in contract:
         from .runtime_hints import validate_ids
+        if contract['hint_ids'] is None:
+            contract['hint_ids'] = []
         validate_ids(contract['hint_ids'])
     for name in ('overall_goal', 'subgoal', 'dimension'):
         if not isinstance(contract[name], str) or not contract[name].strip():
             raise ValueError('Task handoff requires nonempty ' + name)
     if contract['target_position'] is not None:
         _coordinates(contract['target_position'], block=False, horizontal=True)
-    validate_conditions(contract['success_conditions'])
+    contract['success_conditions'] = validate_conditions(contract['success_conditions'])
     for name in ('confirmed_facts', 'return_conditions'):
         value = contract[name]
         if name == 'return_conditions' and value is None:
             continue
-        if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
             raise ValueError(name + ' must be a list of text facts/conditions' + (' or null' if name == 'return_conditions' else ''))
+        contract[name] = [item for item in value if item.strip()]
     for name in ('next_action', 'fallback'):
         value = contract[name]
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise ValueError(name + ' must be nonempty text guidance or null')
+        if value is not None and not isinstance(value, str):
+            raise ValueError(name + ' must be text guidance or null')
+        if isinstance(value, str) and not value.strip():
+            contract[name] = None
     budget = contract['budget']
-    if not isinstance(budget, dict) or set(budget) != {'max_decisions', 'max_seconds'}:
-        raise ValueError('Task handoff budget requires max_decisions and max_seconds')
-    for name, value in budget.items():
+    if not isinstance(budget, dict) or set(budget) - {'max_decisions', 'max_seconds'}:
+        raise ValueError('Task handoff budget supports max_decisions and max_seconds')
+    for name, value in list(budget.items()):
+        if value is None:
+            del budget[name]
+            continue
         _number(value, name, low=1, integer=True)
-    return copy.deepcopy(contract)
+    return contract
 
 
 def payload_conditions(payload):

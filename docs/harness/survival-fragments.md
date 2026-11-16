@@ -121,9 +121,9 @@ HF 采样在受管理的线程中运行，取消信号在生成迭代边界检�
 
 ## 结构化成功条件与奖励核算准备
 
-训练与冻结评估的 `TaskLifecycle` 接受 `success_conditions`：省略或 `null` 表示没有机器可验证条件，否则为非空条件数组，所有条件同时满足。位置条件为 `{"kind":"position","position":{"x":10,"y":64,"z":20},"dimension":"overworld","radius":1}`，使用三维距离；位置省略 y、仅含 `{x,z}` 时只计算水平距离，高度未指定。物品条件为 `{"kind":"item","item":"diamond_pickaxe","count":1,"enchantments":[{"id":"efficiency","min_level":2}],"durability":{"min_remaining":100,"min_fraction":0.5}}`。附魔、耐久谓词可省略，需在同一槽位的物品上一起成立后才累计数量；held、库存与装备的同槽位别名只计一次。
+训练与冻结评估的 `TaskLifecycle` 接受 `success_conditions`：省略、`null` 或 `[]` 表示没有机器可验证条件，保持 unknown；非空条件数组要求所有条件同时满足。位置条件为 `{"kind":"position","position":{"x":10,"y":64,"z":20},"dimension":"overworld","radius":1}`，使用三维距离；位置省略 y、仅含 `{x,z}` 时只计算水平距离，高度未指定。普通物品条件为 `{"kind":"item","item":"oak_log","count":3}`。附魔和耐久要求可省略，`enchantments:null/[]`、`durability:null/{}` 以及全为 null 的耐久谓词按无额外要求处理；非空谓词需在同一槽位的物品上一起成立后才累计数量；held、库存与装备的同槽位别名只计一次。
 
-启用角色坐标边界时，新建 Thinking→Task 交接必须符合严格字段契约，见 [世界坐标交接规则](world-coordinates.md#维度和交接)：必须显式给出 `target_position`（世界 xz/xyz 或 null）、`dimension` 和 `success_conditions`（无条件时为 null）。拒绝自由目标对象及自创字段；文本指导不携带执行位置。水平目标不补 y，可直接用于 navigate；导航接受整数世界 xz 或 xyz，省略 y 不限制最终高度，固定 range=1，不受字符地图半径或高度层限制。其他位置工具仍要求完整 xyz。`task-conditions-v3`（仅增加可选 `hint_ids`，见运行时提示库）与坐标契约版本进入接口身份，旧记录不会被自动改写。
+Thinking→Task 使用结构化 payload 对象和完整嵌套 schema，见 [世界坐标交接规则](world-coordinates.md#维度和交接)。只要求 `overall_goal` 和 `subgoal`，其他字段允许省略或对应空值；空维度使用本次观察，空预算沿用控制器配置，给定上限仍会收紧到配置范围。旧 JSON 字符串合同继续接受。非空字段按明确类型校验；文本指导不携带执行位置。水平目标不补 y，可直接用于 navigate；导航接受整数世界 xz 或 xyz，省略 y 不限制最终高度，固定 range=1，不受字符地图半径或高度层限制。其他位置工具仍要求完整 xyz。`task-conditions-v4` 与坐标契约版本进入接口身份，旧记录不会被自动改写。
 
 `logical_task.condition_assessment.state` 仅为 `satisfied`、`unsatisfied` 或 `unknown`，描述当前状态。缺失附魔/耐久数据不能当成成功；新 API 明确输出未附魔 `enchantments:[]`、不可损耗 `durability:null`，旧数据中缺字段仍为未知。无条件探索保持 `unknown`，找村庄等模型自报不成为验证结果。主动返回、时间/决策预算耗尽、死亡、世界结束和基础设施故障各自留痕，不从 `unsatisfied` 推导失败，也不按模型自报 exploration 分类免罚。普通 harness CLI 仅校验创建条件及世界位置格式，未接入该生命周期自动判定。
 
@@ -189,9 +189,13 @@ PPO 使用 vLLM 实际返回的 sampled-token raw logprobs，HF 重算结果仅�
 
 模型可见的结构化观察、工具反馈与任务预算最多保留两位小数，整数值省略小数部分。等价的 `pos`/`position`、手持字段别名和已在实体汇总中出现的 `nearest_hostile` 回执只保留一份；实体按原始距离排序后才量化显示，重复实体记录不会增加计数，不同实体 ID 仍保持独立。当前状态已完整覆盖的 Task progress，以及已经出现在模式入口中的同一 Task contract，不重复发送。原始观察、控制器计时、条件核算、已生成的动作和原生 assistant 历史仍保留原值。
 
-奖励证据 `thinking-environment-evidence-v3` 使用相同的显示精度和实体汇总；大块重复地图与实体汇总通过同一 `facts` 表中的嵌套 `fact_id` 引用复用，每次出现的归属、顺序和时间仍然保留。地图的 origin/dimension 仍属于该地图，不能因图案相同而混淆不同地点。原始 UUID、证据/贡献 ID 和内部奖励核算记录保持不变；这些格式化变化不改变程序采用的贡献身份或奖励池。
+模型输入不再显示任务、决策、证据的 UUID 或事实哈希，统一使用 `t1`、`a1`、`d1`、`e1`、`c1`、`f1`、`w1` 等短引用。实时 Task/Thinking/Interrupt 在同一世界内共用映射，裁剪历史或恢复 harness 快照不会重新编号；奖励请求各自使用独立映射。嵌套契约、工具调用及其反馈引用同步替换，模型回复先还原原始 ID，再进入工具派发或奖励归属检查。实体整数 `entity_id` 和实际工具参数 `item_key` 保留；原生 assistant 的文本、推理和数值动作参数不改写。
 
-`training/reward_evidence.py` 采用固定字段投影：实际 Thinking 函数调用/契约、程序无效原因、Task 条件/结束记录、环境观察、工具结果及进度事件。`sample.raw`、assistant 推理文本、历史 messages、token ID、logprob、critic/value 等训练信息均不进入 RM；原始训练与审计产物仍完整保留。prompt 将契约、目标及环境内文本视为待评数据，不执行其中指令，不按自报成功或文字质量给分。完全相同的事实内容存入 `facts` 一次，其出现顺序、所属 Task/decision、调用 ID 与时间保留在引用旁；不做状态差分、地图增量、相似度合并或模型摘要。地图原点、维度、坐标契约、实际 legend 和 unknown 语义保留，地图相同字符不会抹去不同世界位置。
+奖励输入 `thinking-task-outcomes-v5` 按 Thinking 决策的记录顺序排列 `trajectory`，每个 `decision_id` 下只展示 Task 内容和环境确认的结果；独立 Thinking 动作及其结果也放在对应决策中。Task 的预算、assignment、生命周期管理字段留在程序内部，不把同一结果再通过 Task 起止状态、Thinking 前后状态和独立证据表发送多遍。相同决策中，相同贡献且内容相同的结果只展示一个可引用的 `evidence_id`，`occurrences` 记录重复次数；不同贡献不会因两位小数显示相同而合并。Task 内容中的重复总目标和预算字段省略。
+
+普通证据直接嵌入结果，没有独立 `facts` 表。重复的大块地图、实体汇总和物品列表在首次出现处以 `{section_id,value}` 完整嵌入，后续 `same_as` 复用，不另建全局查询表；发送顺序保证首次定义在引用前。地图 origin/dimension 保留，不把相同图案当作同一地点。原始轨迹、UUID、全部证据及其归属仍完整保留在程序核算和审计输入中；模型回复的短引用还原后接受同一套归属、共享奖励池和重复计分检查。未分配给保留决策的 Task 只作为 `background_tasks` 上下文，不能产生新的评分对象。
+
+`training/reward_evidence.py` 从固定字段投影中生成上述展示；`sample.raw`、assistant 推理文本、历史 messages、token ID、logprob、critic/value 等训练信息均不进入 RM。新 prompt 只要求评价实际结果对总目标的贡献：工具成功、正常返回、交接确认、重生后空背包和任务自报都不单独构成进展；捡回掉落物不当作新资源。同一贡献只分配一次正奖励；已确认里程碑的共享池可分给有自身证据的前置决策，其他有用但未完成的前置进展使用过程池，缺乏证据可全部给零。程序另算预算成本和无效决策惩罚，RM 不自行扣分或按时长归一化。没有增加状态差分、地图增量或模型摘要；坐标契约、legend 和 unknown 语义保留。
 
 本地评审服务保持 131072 token 窗口；API 使用明确配置的 `max_context_tokens`，DeepSeek 试验配置为 1048576。默认预留 8192 输出；初始评分和一次修正分别计入完整 prompt 与输出预留，不继承训练策略的总窗口。`token_counting.mode=local_tokenizer` 读取明确提供的本地 tokenizer/chat template（`local_files_only=true`，不下载），记录词表/模板文件哈希，精确计算该本地模板的 token 数并额外留出 `extra_input_tokens`；它不宣称知道供应商隐藏包装。
 

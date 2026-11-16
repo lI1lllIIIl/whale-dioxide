@@ -19,7 +19,7 @@ def coordinate_contract():
                 navigation='integer world xz or xyz; omitted y leaves height unconstrained; supplied y uses a 3d goal; range=1; no observation map bounds; approach is not interaction or pickup',
                 internal_positions='absolute xyz with dimension',
                 foreign_positions='absolute xyz with their original dimension; never a current-dimension tool target',
-                handoff_payload='strict JSON contract; target_position is world xz/xyz or explicit null; dimension required',
+                handoff_payload='structured task object; world xz/xyz target or empty; empty dimension uses observed dimension; empty optional fields add no constraints',
                 horizontal_targets='omitted y stays unspecified; position conditions use horizontal distance',
                 non_positions='distances, displacement vectors, face offsets, yaw and pitch are unchanged')
 

@@ -30,7 +30,7 @@ def model_tools(specs):
     tools=[]
     for spec in specs:
         function=copy.deepcopy(spec['function'] if spec.get('type')=='function' else spec)
-        function['strict']=True
+        function.setdefault('strict',True)
         tools.append({'type':'function','function':function})
     return tools
 

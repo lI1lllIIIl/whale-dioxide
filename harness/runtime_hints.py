@@ -29,6 +29,8 @@ def settings(value=None):
 
 
 def validate_ids(value):
+    if value is None:
+        return []
     if (not isinstance(value, list) or len(value) > 3 or
             any(not isinstance(item, str) or item not in ENTRIES for item in value) or
             len(set(value)) != len(value)):

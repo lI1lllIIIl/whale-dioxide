@@ -448,7 +448,7 @@ class FragmentCollector:
             model_messages = messages
             if self.options.coordinate_binding:
                 _, model_messages = model_request(messages, log=self.base_log,
-                    mode=self.runtime.mode.value, turn=self.runtime.turns)
+                    mode=self.runtime.mode.value, turn=self.runtime.turns, identifiers=self.runtime.identifiers)
             ids = policy.encode(model_messages, model_tools(tools))
             bootstrap = await model_operation(policy.value, ids)
             if not math.isfinite(bootstrap): raise ValueError('Nonfinite boundary value')
@@ -513,7 +513,7 @@ class FragmentCollector:
         decision, model_messages = None, messages
         if self.options.coordinate_binding:
             decision, model_messages = model_request(messages, log=self.base_log,
-                mode=mode.value, turn=self.runtime.turns)
+                mode=mode.value, turn=self.runtime.turns, identifiers=self.runtime.identifiers)
         ids = policy.encode(model_messages, model_tools(tools))
         before = self.clock.now()
         sample_seed = self.seed+self.sample_index

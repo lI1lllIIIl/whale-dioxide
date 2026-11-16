@@ -6,9 +6,10 @@ from collections import Counter
 
 from harness.context import clean
 from harness.presentation import compact_data
+from harness.identifiers import ModelIdentifiers
 
 
-EVIDENCE_VERSION = 'thinking-environment-evidence-v3'
+EVIDENCE_VERSION = 'thinking-task-outcomes-v5'
 OBSERVATION_FIELDS = tuple(('username pos position yaw pitch dimension gamemode health food saturation '
     'xp_level xp_progress oxygen held offhand time_of_day is_day on_ground in_water in_lava alive ready '
     'busy armor_points effects on_fire is_sleeping in_vehicle submerged sneaking blocking using_item '
@@ -95,50 +96,90 @@ def projected_records(episode):
     return tasks, decisions, evidence
 
 
-def model_evidence(request):
-    """Store identical fact content once; retain every occurrence and its owner.
+def model_evidence(request, *, identifiers=None):
+    """One ordered view of assigned content and environment-confirmed results.
 
-    Maps stay attached to their absolute origin/dimension. Display precision and
-    entity grouping match live model observations. Raw credit identities and
-    every occurrence/owner remain in the request used by program accounting.
+    Raw evidence IDs and contribution identities remain program-owned. Repeated
+    views of one contribution within a decision need only one citable result.
     """
-    facts = {}
+    from training.task_rewards import task_decision
+    by_task, by_decision = {}, {}
+    for item in request['process_evidence']:
+        group, key = ((by_task, item['task_id']) if item['task_id'] is not None else
+                      (by_decision, item.get('decision_id')))
+        group.setdefault(key, []).append(item)
 
-    def reference(value):
-        if value is None: return None
-        timing = compact_data(pick(value, TIME_FIELDS))
-        content = compact_data(clean(_content(value)))
-        identifier = 'fact-' + hashlib.sha256(canonical(content).encode()).hexdigest()
-        facts.setdefault(identifier, copy.deepcopy(content))
-        return dict(fact_id=identifier, **({'timing': timing} if timing else {}))
+    def outcomes(items, seen):
+        results = []
+        for item in items:
+            content = compact_data(clean(_content(item['fact'])))
+            key = (item['contribution_id'], canonical(content))
+            if key in seen:
+                seen[key]['occurrences'] = seen[key].get('occurrences', 1)+1
+                continue
+            value = dict(evidence_id=item['evidence_id'], contribution_id=item['contribution_id'],
+                         source=item['source'], fact=content)
+            results.append(value); seen[key] = value
+        return results
+
+    def task_outcome(task, seen):
+        contract = task.get('contract')
+        if isinstance(contract, str):
+            try: contract = json.loads(contract)
+            except ValueError: pass
+        if isinstance(contract, dict):
+            contract = {key: copy.deepcopy(value) for key, value in contract.items()
+                        if key not in ('overall_goal', 'budget', 'resources_limit')}
+        return dict(content=contract, result=dict(end_reason=task.get('end_reason'),
+            condition_state=task.get('condition_assessment', {}).get('state'),
+            evidence=outcomes(by_task.get(task['task_id'], []), seen)))
+
+    tasks = {}
+    for task in request['tasks']:
+        tasks.setdefault(task_decision(task), []).append(task)
+    trajectory = []
+    for decision in request['thinking_decisions'] or []:
+        identifier, seen = decision['decision_id'], {}
+        entry = dict(decision_id=identifier)
+        if 'game_seconds_before' in decision: entry['at_seconds'] = decision['game_seconds_before']
+        assigned = tasks.pop(identifier, [])
+        if assigned: entry['tasks'] = [task_outcome(task, seen) for task in assigned]
+        actions = []
+        for call in decision.get('calls', []):
+            arguments = call.get('arguments')
+            if isinstance(arguments, str):
+                try: arguments = json.loads(arguments)
+                except ValueError: pass
+            if assigned and call.get('name') == 'switch_mode' and isinstance(arguments, dict) and arguments.get('mode') == 'task':
+                continue  # The accepted assignment content is already inline.
+            actions.append(dict(name=call.get('name'), arguments=arguments))
+        if actions: entry['actions'] = actions
+        entry['results'] = outcomes(by_decision.get(identifier, []), seen)
+        if decision.get('invalid_reasons'): entry['validation_errors'] = copy.deepcopy(decision['invalid_reasons'])
+        trajectory.append(entry)
 
     result = {key: copy.deepcopy(request[key]) for key in (
-        'schema_version', 'episode_id', 'goal', 'milestone_rewards', 'available_milestones', 'process_pool')}
-    for name in ('tasks', 'thinking_decisions'):
-        result[name] = copy.deepcopy(request[name])
-        for owner in result[name]:
-            for field in ('initial_observation', 'final_observation', 'observation_before', 'observation_after'):
-                if field in owner: owner[field] = reference(owner[field])
-            owner['environment_results'] = [reference(value) for value in owner.get('environment_results', [])]
-            owner['environment_evidence'] = [item['evidence_id'] for item in owner['environment_evidence']]
-    result['process_evidence'] = []
-    for original in request['process_evidence']:
-        item = copy.deepcopy(original); item['fact'] = reference(item['fact'])
-        result['process_evidence'].append(item)
-    result['raw_progress_events'] = [reference(value) for value in request['raw_progress_events']]
-    result.update(evidence_version=EVIDENCE_VERSION, coordinates=copy.deepcopy(request.get('coordinates', dict(version='unrecorded', interpretation='Use the source rollout contract; do not infer the current coordinate version'))), facts=facts,
+        'schema_version', 'episode_id', 'goal', 'available_milestones', 'process_pool')}
+    result['trajectory'] = trajectory
+    # Tasks without a retained assigning decision are context, never a new
+    # score owner. Do not discard their observed outcomes from the collection.
+    if tasks:
+        result['background_tasks'] = [task_outcome(task, {}) for group in tasks.values() for task in group]
+    result.update(evidence_version=EVIDENCE_VERSION, coordinates=copy.deepcopy(request.get('coordinates', dict(version='unrecorded', interpretation='Use the source rollout contract; do not infer the current coordinate version'))),
         map_legend={'.': 'air', '土': 'soil', '木': 'wood', '石': 'stone', '矿': 'ore',
                     '叶': 'leaves', '水': 'water', '熔': 'lava', '火': 'fire', '?': 'unexpressed or unloaded'},
         map_limits='Categories are not exact block IDs, traversability, safety or harvestability; ? is not air.')
     result = compact_data(result)
-    _share_observation_sections(result['facts'])
-    return result
+    _share_observation_sections(result)
+    identifiers = identifiers if identifiers is not None else ModelIdentifiers()
+    for entry in result['trajectory']: identifiers.data(dict(decision_id=entry['decision_id']))
+    return identifiers.data(result)
 
 
-def _share_observation_sections(facts):
-    """Store repeated large maps/entity summaries once, keeping each snapshot."""
+def _share_observation_sections(result):
+    """Inline large repeated sections once; later uses point to that occurrence."""
     fields = {'local_map', 'nearby_entities', 'nearby_blocks', 'inventory_items'}
-    counts, contents = Counter(), {}
+    counts = Counter()
 
     def count_sections(value):
         if isinstance(value, list):
@@ -148,14 +189,12 @@ def _share_observation_sections(facts):
                 if key in fields and isinstance(item, (dict, list)):
                     encoded = canonical(item)
                     if len(encoded) >= 256:
-                        counts[encoded] += 1; contents[encoded] = item
+                        counts[encoded] += 1
                 else:
                     count_sections(item)
 
-    # Traverse each unique fact, not its multiple owner references.
-    for value in list(facts.values()): count_sections(value)
-    shared = {encoded: 'fact-'+hashlib.sha256(encoded.encode()).hexdigest()
-              for encoded, count in counts.items() if count > 1}
+    count_sections(result)
+    shared = {}
 
     def rewrite(value):
         if isinstance(value, list): return [rewrite(item) for item in value]
@@ -163,8 +202,15 @@ def _share_observation_sections(facts):
         result = {}
         for key, item in value.items():
             encoded = canonical(item) if key in fields and isinstance(item, (dict, list)) else None
-            result[key] = dict(fact_id=shared[encoded]) if encoded in shared else rewrite(item)
+            if encoded is not None and counts[encoded] > 1:
+                if encoded in shared:
+                    result[key] = dict(same_as=shared[encoded])
+                else:
+                    shared[encoded] = 's'+str(len(shared)+1)
+                    result[key] = dict(section_id=shared[encoded], value=rewrite(item))
+            else:
+                result[key] = rewrite(item)
         return result
 
-    for identifier in list(facts): facts[identifier] = rewrite(facts[identifier])
-    for encoded, identifier in shared.items(): facts.setdefault(identifier, contents[encoded])
+    rewritten = rewrite(result)
+    result.clear(); result.update(rewritten)
