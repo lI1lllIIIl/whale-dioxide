@@ -1,6 +1,10 @@
-# Isolated Linux x86_64 / Python 3.12 runtime; do not install in .venv-gpu.
+# Shared HF training / vLLM runtime, Linux x86_64 / Python 3.12.
 # Resolve GPU dependencies against this exact build's /rocm721 index.
 vllm @ https://wheels.vllm.ai/rocm/321fa2d6d1644629ac39d173f6393f37e14bf7b4/vllm-0.20.2rc1.dev15%2Bg321fa2d6d.rocm721-cp312-cp312-manylinux_2_34_x86_64.whl
 transformers==5.22.2
 peft==0.21.3
 httpx==0.28.1
+flash-linear-attention==0.6.0
+fla-core==0.6.0
+# Build from source against this runtime's Torch; see docs/harness/vllm.md.
+causal-conv1d==1.7.0

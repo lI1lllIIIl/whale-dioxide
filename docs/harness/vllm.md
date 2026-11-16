@@ -4,11 +4,10 @@
 
 多世界采样使用 `evaluation.world_concurrency`，引擎连续批处理容量使用 `evaluation.inference.max_num_seqs`，两者默认 1。增加容量复用同一组 9B+4B 引擎；一个世界超时只中止其 request。配置、策略版本屏障和 HF 通路边界见 [世界并行说明](world-concurrency.md)。
 
-这条评估入口只做冻结推理，不提供 optimizer、critic 或 reference likelihood。Thinking PPO 可用独立的 `training.vllm_thinking` 入口，先完成 vLLM 世界采样并退出推理进程，再用 HF/PEFT 评分和优化，见 [分阶段训练说明](survival-fragments.md#vllm-采样与-hf-ppo-分阶段运行)。共享配置保留 `hf` 默认值；独立评估时显式选择 `vllm`，并使用隔离环境的 Python。
+这条评估入口只做冻结推理，不提供 optimizer、critic 或 reference likelihood。Thinking PPO 可用独立的 `training.vllm_thinking` 入口，先完成 vLLM 世界采样并退出推理进程，再用 HF/PEFT 评分和优化，见 [分阶段训练说明](survival-fragments.md#vllm-采样与-hf-ppo-分阶段运行)。共享配置保留 `hf` 默认值；独立评估时显式选择 `vllm`，使用项目的统一 Python 环境。
 
 ```sh
 source scripts/env.sh
-source /workspace/aimc/.runtime/vllm-rocm721/activate.sh
 HIP_VISIBLE_DEVICES=0 VLLM_PLUGINS='' "$AIMC_VLLM_PYTHON" -B -m training.survival_eval evaluate \
   --config configs/rl/survival-alternating-9b.json \
   --set evaluation.inference.backend=vllm \
@@ -25,9 +24,31 @@ Thinking 输出上限 2048，基础 Task policy 为 512，Interrupt 为 256；�
 
 运行 manifest 保存所选后端与引擎设置、vLLM 版本、官方底座 revision、adapter 实际哈希/策略版本及引擎共享关系。每次生成保存 token IDs、解析结果、首 token 时间与完整生成耗时；这些冻结结果不参与更新。
 
-## 隔离运行库
+## 统一训练与推理运行库
 
-当前服务器使用 Python 3.12、ROCm 7.2.1，固定官方构建 `0.20.2rc1.dev15+g321fa2d6d.rocm721`，源码 commit `321fa2d6d1644629ac39d173f6393f37e14bf7b4`。Python 依赖及哈希保存在 `environments/vllm-rocm721-requirements.lock`；GPU 包需使用该 commit 的 `https://wheels.vllm.ai/rocm/321fa2d6d1644629ac39d173f6393f37e14bf7b4/rocm721` 索引，不能换成默认最新索引。该环境与 `.venv-gpu` 分离。
+自 2026-11-16 起，HF/PEFT 训练和 vLLM 推理共用 `.runtime/vllm-rocm721/venv`。`source scripts/env.sh` 同时设置 `AIMC_PYTHON` 和 `AIMC_VLLM_PYTHON`，加载同一份运行库路径和编译器配置；旧 `.venv-gpu` 路径仅作为指向主环境的兼容软链接，不再保存第二份 Torch。
+
+当前服务器使用 Python 3.12、ROCm 7.2.1，固定官方 vLLM 构建 `0.20.2rc1.dev15+g321fa2d6d.rocm721`，源码 commit `321fa2d6d1644629ac39d173f6393f37e14bf7b4`。Python 依赖及哈希保存在 `environments/vllm-rocm721-requirements.lock`；GPU 包需使用该 commit 的 `https://wheels.vllm.ai/rocm/321fa2d6d1644629ac39d173f6393f37e14bf7b4/rocm721` 索引，不能换成默认最新索引。
+
+HF Qwen3.5 使用 FLA 0.6.0 和 causal-conv1d 1.7.0。它们直接安装到主环境，无需实验目录的 `PYTHONPATH`。`causal_conv1d_cuda` 必须针对主环境的 Torch 重新编译；旧 Torch 2.9.1 的二进制不能用于主环境的 Torch 2.10。编译使用主运行时 sysroot 下的 ROCm 开发头文件与 `hipcc`、系统 LLVM 和已有 `cc` 包装器。安装时禁止用依赖解析替换已固定的 Torch/Triton：
+
+```sh
+source scripts/env.sh
+runtime="$AIMC_ROOT/.runtime/vllm-rocm721"
+export ROCM_PATH="$runtime/sysroot/opt/rocm-7.2.1"
+export ROCM_HOME="$ROCM_PATH" HIP_PATH="$ROCM_PATH"
+export HIP_CLANG_PATH=/opt/rocm-7.2.1/llvm/bin
+export HIP_ARCHITECTURES=gfx1100 PYTORCH_ROCM_ARCH=gfx1100
+export CAUSAL_CONV1D_FORCE_BUILD=TRUE MAX_JOBS=2 CXX="$CC"
+export CPATH="$runtime/sysroot/usr/include/python3.12:$runtime/sysroot/usr/include/x86_64-linux-gnu/python3.12"
+export PATH="$runtime/venv/bin:$ROCM_PATH/bin:$PATH"
+uv pip install --python "$AIMC_PYTHON" --no-deps \
+  flash-linear-attention==0.6.0 fla-core==0.6.0
+uv pip install --python "$AIMC_PYTHON" --no-deps --no-build-isolation \
+  --no-binary causal-conv1d causal-conv1d==1.7.0
+```
+
+这些命令应在训练、推理进程退出后执行。安装验收包括真实 HF 算子的前后向和同一环境的非 eager vLLM 推理；导入成功不能替代 GPU 执行验收。历史运行记录中的旧 Python 版本、路径和算子选择保留原样。
 
 服务器所需 OpenMPI、hwloc、libevent pthreads、libdw、ROCm profiler SDK/AQLprofile 仅解包到 `.runtime/vllm-rocm721/sysroot`。Triton 编译使用现有 `/opt/rocm/llvm/bin/clang` 与 `ld.lld`；Python 3.12 开发头文件也仅解包到该 sysroot。激活脚本追加库路径并设置 `CC` 到包含这些头文件路径的编译器包装脚本，不安装或覆盖系统包。初始安装记录保存在 `runs/vllm-preparation-20261113T124628Z/`，后续真实运行及工具链补充记录在 `runs/vllm-runtime-check-20261113T133824Z/`。包导入和小矩阵计算通过仅证明运行库就绪，真实模型、LoRA、取消和游戏联调需分别检查运行结果。
 
