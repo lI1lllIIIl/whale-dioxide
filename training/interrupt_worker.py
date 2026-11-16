@@ -108,7 +108,7 @@ class ScenarioRuntime(OwnedRuntime):
         config = json.loads((ROOT/'configs/text-interrupt-eval.json').read_text())
         config['server'].update(port=self.game_port, username=self.username)
         self.environment_path.write_text(json.dumps(config, indent=2)+'\n')
-        self.java = self.start(server_command(ROOT, self.server, source=source/'server.jar'), 'minecraft-console.log',
+        self.java = self.start(server_command(ROOT, self.server, source=source/'server.jar', version='1.20.4'), 'minecraft-console.log',
             cwd=self.server, stdin=subprocess.PIPE, text=True)
         log = self.directory/'minecraft-console.log'
         self.ready(lambda: 'Done (' in log.read_text(), self.java)

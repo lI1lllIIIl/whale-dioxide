@@ -54,6 +54,8 @@ TOOLS = [
     tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or the bounded candidate list runs out. Skips recoverable candidate failures and reports their details with confirmed gains; cancellation, death and timeouts stop the call.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
     tool('dig_block', 'Approach and dig one block at its world xyz; collect drops by default. Returns actual gains and tool warnings.',
          required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
+    tool('query_recipe', 'Read crafting recipes without crafting or moving. count means new output items. Returns rounded output, required/available/missing ingredients and table requirements, with material-ready recipes first. Crafting only, not smelting; materials_sufficient does not confirm table access or inventory space. Defaults to 8 alternatives; use next_offset to read more.',
+         required=['item', 'count'], item=ITEM, count=integer(1, 64), limit=integer(1, 32), offset=integer(0, 2_147_483_647)),
     tool('craft', 'Craft at least count new items; locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
     tool('place_block', 'Place in the cell at reference_position + face; selects valid support.', item=ITEM, reference_position=POSITION, face=choices(*FACES)),
     tool('place_nearby', 'Automatically place an owned crafting table or furnace nearby.', item=choices('crafting_table', 'furnace')),
@@ -166,6 +168,8 @@ async def execute(game, name, args):
     if name == 'dig_block':
         options = {key: value for key, value in args.items() if key != 'position'}
         return await post('/dig', pos=coords(args['position']), **options)
+    if name == 'query_recipe':
+        return await post('/query_recipe', **args)
     if name == 'craft':
         result = await post('/craft', **args)
         return {**result, 'item': result.get('crafted', args['item']), 'produced': result['gained']}

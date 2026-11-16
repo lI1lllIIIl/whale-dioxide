@@ -23,6 +23,7 @@
         "navigate",
         "collect_blocks",
         "dig_block",
+        "query_recipe",
         "craft",
         "place_block",
         "equip",
@@ -48,7 +49,7 @@
       },
       "prompt_file": "prompts/thinking.txt",
       "observe": true,
-      "tools": []
+      "tools": ["query_recipe"]
     },
     "interrupt": {
       "model": {

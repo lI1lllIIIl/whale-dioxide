@@ -10,9 +10,18 @@ import tempfile
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.20.4'
-SERVER_SHA256 = 'c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363'
+VERSION = '1.21.11'
+SERVER_SHA256 = 'f83b8e093865806f931c7e34aae41b177d4c076335263dd124c75d6d65dd1726'
+LEGACY_SERVER_SHA256 = 'c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363'
 RETENTION_VERSION = 'shared-minecraft-assets-v1'
+
+
+def release(version):
+    if version == VERSION:
+        return SERVER_SHA256, 21
+    if version == '1.20.4':
+        return LEGACY_SERVER_SHA256, 17
+    raise ValueError('Unsupported Minecraft server version: '+version)
 
 
 def digest(path):
@@ -20,10 +29,12 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def asset_root(root):
-    # Snapshot workspaces link java17 to the host's existing runtime. Resolve
-    # that link so they share binaries instead of caching them under runs/.
-    runtime = (root/'.runtime/java17').resolve().parent
+def asset_root(root, version=VERSION):
+    # Snapshot workspaces link Java to the host's .runtime. System Java may
+    # live outside the workspace, where we must not try to install assets.
+    _, major = release(version)
+    java = (root/f'.runtime/java{major}').resolve()
+    runtime = next((p for p in java.parents if p.name == '.runtime'), (root/'.runtime').resolve())
     path = Path(os.environ.get('AIMC_MINECRAFT_ASSETS', runtime/'minecraft')).resolve()
     if any(parent.name == 'runs' for parent in (path, *path.parents)):
         raise ValueError('Shared Minecraft assets must be outside experiment runs/')
@@ -44,11 +55,12 @@ def entries(archive):
     return result
 
 
-def prepare_installation(root=ROOT, source=None):
+def prepare_installation(root=ROOT, source=None, *, version=VERSION):
     root = Path(root).resolve()
-    cache = asset_root(root)
+    server_checksum, major = release(version)
+    cache = asset_root(root, version)
     cache.mkdir(parents=True, exist_ok=True)
-    target = cache/VERSION/SERVER_SHA256
+    target = cache/version/server_checksum
     target.parent.mkdir(exist_ok=True)
     with (cache/'prepare.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -58,15 +70,17 @@ def prepare_installation(root=ROOT, source=None):
             if stale.is_dir() and not stale.is_symlink():
                 shutil.rmtree(stale)
         if not target.exists():
-            host = (root/'.runtime/java17').resolve().parent.parent
+            java = (root/f'.runtime/java{major}').resolve()
+            runtime = next((p for p in java.parents if p.name == '.runtime'), root/'.runtime')
+            host = runtime.parent
             candidates = ([Path(source)] if source is not None else [])
-            candidates += sorted((root/'servers').glob('aimc-1.20.4*/server.jar'))
-            if host != root:
-                candidates += sorted((host/'servers').glob('aimc-1.20.4*/server.jar'))
+            for workspace in dict.fromkeys((root, host)):
+                candidates.append(workspace/f'.runtime/downloads/minecraft-{version}-server.jar')
+                candidates += sorted((workspace/'servers').glob(f'aimc-{version}*/server.jar'))
             jar = next((p for p in candidates if p.is_file()), None)
             if jar is None:
-                raise FileNotFoundError('Install the pinned Minecraft 1.20.4 server once on the host')
-            if digest(jar) != SERVER_SHA256:
+                raise FileNotFoundError(f'Install the pinned Minecraft {version} server once on the host')
+            if digest(jar) != server_checksum:
                 raise ValueError('Minecraft JAR checksum differs')
             with tempfile.TemporaryDirectory(prefix='.prepare-', dir=target.parent) as temp:
                 staging = Path(temp)/'installation'
@@ -83,17 +97,17 @@ def prepare_installation(root=ROOT, source=None):
                             shutil.copyfileobj(src, dst)
                         if digest(destination) != checksum:
                             raise ValueError(f'Bundled Minecraft checksum differs: {relative}')
-                files['server.jar'] = SERVER_SHA256
-                record = dict(retention_version=RETENTION_VERSION, minecraft_version=VERSION,
-                              server_jar_sha256=SERVER_SHA256, files_sha256=files)
+                files['server.jar'] = server_checksum
+                record = dict(retention_version=RETENTION_VERSION, minecraft_version=version,
+                              server_jar_sha256=server_checksum, files_sha256=files)
                 (staging/'installation.json').write_text(json.dumps(record, indent=2)+'\n')
                 staging.rename(target)
         record = json.loads((target/'installation.json').read_text())
         # Do not repair/replace an installation that another worker may use.
-        if record['server_jar_sha256'] != SERVER_SHA256 or digest(target/'server.jar') != SERVER_SHA256:
+        if record['server_jar_sha256'] != server_checksum or digest(target/'server.jar') != server_checksum:
             raise ValueError('Shared Minecraft installation is corrupt')
         with ZipFile(target/'server.jar') as archive:
-            expected = {**entries(archive), 'server.jar': SERVER_SHA256}
+            expected = {**entries(archive), 'server.jar': server_checksum}
         if record['files_sha256'] != expected:
             raise ValueError('Shared Minecraft manifest differs from the pinned bundle')
         for relative, checksum in expected.items():
@@ -130,17 +144,18 @@ def remove_local_binaries(server):
                 pass
 
 
-def server_command(root, server, *, source=None, arguments=('nogui',)):
+def server_command(root, server, *, source=None, arguments=('nogui',), version=VERSION):
     root, server = Path(root).resolve(), Path(server).resolve()
-    installation, record = prepare_installation(root, source)
+    _, major = release(version)
+    installation, record = prepare_installation(root, source, version=version)
     server.mkdir(parents=True, exist_ok=True)
     metadata = dict(record, shared_installation=str(installation),
-                    java_runtime=str((root/'.runtime/java17').resolve()))
+                    java_runtime=str((root/f'.runtime/java{major}').resolve()))
     (server/'runtime-assets.json').write_text(json.dumps(metadata, indent=2)+'\n')
     # Caller owns this stopped server directory. This also migrates leftovers
     # from earlier runs without deleting configuration, logs, or world files.
     remove_local_binaries(server)
-    return [str(root/'.runtime/java17/bin/java'), '-XX:ActiveProcessorCount=2',
+    return [str(root/f'.runtime/java{major}/bin/java'), '-XX:ActiveProcessorCount=2',
             '-Xms512M', '-Xmx2G', f'-DbundlerRepoDir={installation}',
             '-jar', str(installation/'server.jar'), *arguments]
 
@@ -149,8 +164,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--server', type=Path, required=True)
+    parser.add_argument('--version', default=VERSION, choices=(VERSION, '1.20.4'))
     args = parser.parse_args()
-    command = server_command(args.root, args.server)
+    command = server_command(args.root, args.server, version=args.version)
     os.chdir(args.server)
     os.execv(command[0], command)
 

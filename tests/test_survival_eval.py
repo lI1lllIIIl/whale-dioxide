@@ -142,7 +142,7 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sample['finish_reason'],'length' if reason else 'time_limit')
                 self.assertEqual(sample['raw'],'<tool_call>')
                 self.assertIsNotNone(sample['parse_error'])
-                self.assertEqual(calls,[] if reason else ['abort','pause','resume'])
+                self.assertEqual(calls,[] if reason else ['abort'])
 
     def test_evaluation_window_accepts_the_failed_prompt_without_changing_checkpoint_policy(self):
         shared = load_config(ROOT/'configs/rl/survival-alternating-9b.json')
@@ -264,7 +264,7 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
             game=Game(); games.append(game)
             for policy in policies.values(): policy.game=game
             return game
-        def prepare(seed,*,level_name,lock_fd=None):
+        def prepare(seed,*,level_name,lock_fd=None,instance=10,port=None):
             levels.append((seed,level_name)); return level_name
         contract=interface(c)
         with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-frozen-worlds-') as directory:
@@ -278,9 +278,10 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
             modes=rollouts.call_args.args[0].modes
             for mode in (Mode.TASK,Mode.INTERRUPT):
                 self.assertIn('use_item',{tool['name'] for tool in modes[mode].tools})
-            self.assertTrue({'dig_block','smelt','inspect_container','transfer_container_item'} <=
+            self.assertTrue({'dig_block','smelt','inspect_container','transfer_container_item','query_recipe'} <=
                             {tool['name'] for tool in modes[Mode.TASK].tools})
-            self.assertEqual(modes[Mode.THINKING].tools,[])
+            self.assertEqual({tool['name'] for tool in modes[Mode.THINKING].tools},{'query_recipe'})
+            self.assertNotIn('query_recipe',{tool['name'] for tool in modes[Mode.INTERRUPT].tools})
             self.assertEqual(manifest['status'],'completed')
             self.assertEqual(manifest['summary']['worlds'],2)
             self.assertTrue(all(e['global_progress']['total_reward']==0 for e in manifest['episodes']))

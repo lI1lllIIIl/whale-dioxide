@@ -31,12 +31,14 @@
     }
   },
   "evaluation": {
+    "world_concurrency": 1,
     "inference": {
       "backend": "hf",
       "gpu_memory_utilization": { "task": 0.55, "interrupt": 0.35 },
       "max_context_tokens": 131072,
       "enforce_eager": false,
-      "enable_prefix_caching": true
+      "enable_prefix_caching": true,
+      "max_num_seqs": 1
     },
     "seed": 20261112,
     "world_seeds": [2026112200, 2026112201],
@@ -45,6 +47,7 @@
     "max_turns": 60
   },
   "training": {
+    "world_concurrency": 1,
     "local_map": { "radius": 4, "y_offsets": [-1, 0, 1] },
     "split": "train",
     "group_size": 1,

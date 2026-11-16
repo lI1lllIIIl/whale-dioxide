@@ -98,7 +98,7 @@ def main():
         ]) + '\n'
         (SERVER / 'server.properties').write_text(properties)
         stream = (directory / 'minecraft-console.log').open('x'); streams.append(stream)
-        java = subprocess.Popen(server_command(ROOT, SERVER),
+        java = subprocess.Popen(server_command(ROOT, SERVER, version='1.20.4'),
                                 cwd=SERVER, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT,
                                 text=True)
         processes.append(java)

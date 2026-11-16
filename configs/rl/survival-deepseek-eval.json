@@ -31,6 +31,7 @@
     }
   },
   "evaluation": {
+    "world_concurrency": 1,
     "inference": {
       "backend": "api",
       "gpu_memory_utilization": {
@@ -40,6 +41,7 @@
       "max_context_tokens": 131072,
       "enforce_eager": false,
       "enable_prefix_caching": true,
+      "max_num_seqs": 1,
       "api_models": {
         "task": {
           "provider": "deepseek",
@@ -75,6 +77,7 @@
     "max_turns": 60
   },
   "training": {
+    "world_concurrency": 1,
     "local_map": {
       "radius": 4,
       "y_offsets": [

@@ -10,6 +10,7 @@ import { AgentActions, entityRef } from './http-actions.ts'
 import { AgentEvents, effects, entities, getBlock, getEntities, inventory, vehicle } from './http-observe.ts'
 import { air, badArgs, isObject, number, pos, position, type Body } from './http-values.ts'
 import { runWindow } from './http-window.ts'
+import { queryRecipe } from './http-recipes.ts'
 
 class RequestError extends ActionError {
   constructor(status: number, code: string, message: string) {
@@ -109,7 +110,7 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
     '/connect': 'POST', '/disconnect': 'POST', '/status': 'GET', '/inventory': 'GET',
     '/find_blocks': 'POST', '/get_block': 'POST', '/get_entities': 'POST', '/events': 'BOTH', '/advancements': 'POST',
     '/move_to': 'POST', '/dig': 'POST', '/place': 'POST', '/interact': 'POST', '/use_item': 'POST',
-    '/attack': 'POST', '/shoot': 'POST', '/craft': 'POST', '/window/view': 'POST', '/window/act': 'POST',
+    '/attack': 'POST', '/shoot': 'POST', '/craft': 'POST', '/query_recipe': 'POST', '/window/view': 'POST', '/window/act': 'POST',
     '/equip': 'POST', '/posture': 'POST', '/dismount': 'POST', '/drop': 'POST', '/chat': 'POST', '/stop': 'POST',
   }
 
@@ -185,6 +186,7 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
     if (path === '/get_block') return getBlock(session, body)
     if (path === '/get_entities') return getEntities(session, body)
     if (path === '/advancements') return session.advancements.read(body)
+    if (path === '/query_recipe') return queryRecipe(session.bot, body)
     if (path === '/posture') {
       if (!session.alive) throw new ActionError('dead', 'Bot is waiting to respawn')
       if (postureBusy) throw new ActionError('busy', 'A posture update is running')

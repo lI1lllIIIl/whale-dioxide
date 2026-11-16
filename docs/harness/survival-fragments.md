@@ -73,7 +73,7 @@ python -B -m training.alternating validate \
   --set max_run_seconds=14400
 ```
 
-`rounds`、两个阶段各自的 `max_groups`/`max_worlds`/`max_run_seconds`、角色策略和 checkpoint、世界 seed、任务预算、optimizer 与算法设置都可在运行前指定。预设中的数值是可覆盖的示例配置，不构成实验启动授权或已调优参数。选择训练过的 Interrupt 时，同时指定匹配的 `roles.interrupt.policy` 和 `roles.interrupt.checkpoint`。
+`rounds`、两个阶段各自的 `max_groups`/`max_worlds`/`max_run_seconds`、角色策略和 checkpoint、世界 seed、任务预算、optimizer 与算法设置都可在运行前指定。`training.world_concurrency` 和 `evaluation.world_concurrency` 分别指定训练/评估同时活动的独立世界数，默认 1；没有额外的 4 或 8 路上限，实际容量由端口、CPU、内存和模型 KV cache 决定。`max_worlds` 始终限制阶段累计创建的世界数，评估累计数量则是 `world_seeds` 的长度。选择训练过的 Interrupt 时，同时指定匹配的 `roles.interrupt.policy` 和 `roles.interrupt.checkpoint`。
 
 显式 `train --output runs/<新的目录>` 才执行训练。调度顺序固定为每轮 Task → Thinking → 冻结评估；每个阶段使用独立子进程，结束后释放该阶段模型，再启动下一阶段。下一阶段自动使用另一角色刚完成的 checkpoint；某角色再次训练时从它自身上次的 checkpoint 接续。阶段之间采集新的自然世界轨迹；Task 同阶段保留跨片段更新后继续机制，Thinking 同段所有分片完成和裁剪、评分后才更新一次。各训练阶段按配置的 `max_worlds` 分配不重叠的世界 seed 区间；重复实验需指定新的训练 seed 区间，已有世界不会被替换。
 

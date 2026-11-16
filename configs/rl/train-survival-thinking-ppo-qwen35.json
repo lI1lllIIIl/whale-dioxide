@@ -27,6 +27,7 @@
   "goal": "Survive in this natural Minecraft survival world and ultimately defeat the Ender Dragon. Start with your actual empty inventory. Choose short subgoals from observed evidence; return to planning after each subgoal. Never claim completion without the kill_dragon advancement.",
   "environment": "configs/harness/survival-thinking-training.json",
   "instance": 10,
+  "world_concurrency": 1,
   "world_seed_start": 20261108,
   "group_size": 1,
   "episode_seconds": 1200,

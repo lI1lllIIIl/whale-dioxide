@@ -10,6 +10,7 @@ import time
 import uuid
 
 from harness.runner import ControllerTransition, Entry, HarnessError, HarnessState, Mode, TransportError, run_harness, validate_message
+from training.policy import model_operation
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
 from harness.model_coordinates import model_request, resolve_model_message
 from harness.task_conditions import evaluate_conditions, payload_conditions
@@ -424,7 +425,7 @@ class FragmentCollector:
         # changing the behavior policy version. Interrupt/frozen peers stay out.
         for step in self.fragment['steps']:
             if step['sample'].get('scoring_pending'):
-                self.policies[self.mode].score_sample(step['sample'])
+                await model_operation(self.policies[self.mode].score_sample, step['sample'])
         if self.fragment['steps']:
             self.fragment['steps'][-1]['transition']['truncated'] = not terminal
         bootstrap = 0.
@@ -435,7 +436,7 @@ class FragmentCollector:
                 _, model_messages = model_request(messages, log=self.base_log,
                     mode=self.runtime.mode.value, turn=self.runtime.turns)
             ids = policy.encode(model_messages, model_tools(tools))
-            bootstrap = policy.value(ids)
+            bootstrap = await model_operation(policy.value, ids)
             if not math.isfinite(bootstrap): raise ValueError('Nonfinite boundary value')
             self.fragment.update(bootstrap_messages=copy.deepcopy(model_messages), bootstrap_prompt_ids=ids)
         self.fragment.update(reward=sum(step['transition']['reward'] for step in self.fragment['steps']),

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 from harness.cli import feedback
 from harness.game import GameClient, NEARBY_BLOCKS_RADIUS, NEARBY_BLOCKS_VERSION
@@ -36,6 +37,8 @@ from training.thinking_segments import (THINKING_SEGMENT_VERSION, NoTrainablePre
     require_scorer, score_behavior_samples, retained_episode, scoring_request, apply_scores)
 from training.reward_scorer import settings as scorer_settings, SCORER_PROTOCOL, PROMPT_SHA256
 from training.reward_evidence import EVIDENCE_VERSION
+from training.world_workers import workers, concurrency, worker_locks, lock_for
+from scripts.minecraft_assets import VERSION as MINECRAFT_VERSION
 
 
 def load_config(path):
@@ -66,7 +69,7 @@ def validate_config(c):
     if c['role'] not in ('survival-thinking', 'survival-task') or c['algorithm']['name'] != 'ppo' or c['split'] != 'train':
         raise ValueError('Only survival Task/Thinking PPO train is supported')
     if c['group_size'] != 1 or c['algorithm']['normalize_advantages']:
-        raise ValueError('Single-trajectory PPO uses unnormalized critic advantages')
+        raise ValueError('Survival PPO uses one trajectory per world and unnormalized critic advantages')
     if 'task_turn_budget' in c and 'fragment_decisions' in c:
         raise ValueError('Use fragment_decisions instead of the legacy task_turn_budget')
     c['fragment_decisions'] = c.pop('task_turn_budget', c.get('fragment_decisions', 8))
@@ -76,8 +79,10 @@ def validate_config(c):
                 'fragment_decisions', 'task_max_decisions', 'task_max_seconds', 'max_worlds'):
         if type(c[key]) is not int or c[key] < 1:
             raise ValueError(key+' must be a positive integer')
-    if c['instance'] != 10 or c['reward_source'] != 'harness/game_progress.py':
-        raise ValueError('Use dedicated instance 10 and the Harness global reward')
+    c.setdefault('world_concurrency', 1)
+    workers(c)
+    if c['reward_source'] != 'harness/game_progress.py':
+        raise ValueError('Use the Harness global reward')
     c['policy'] = read_policy(c['policy'])
     if c['role'] == 'survival-thinking':
         c['task_policy'] = read_policy(c['task_policy'])
@@ -93,42 +98,50 @@ def validate_config(c):
         c['interrupt_policy'] = read_policy(c['interrupt_policy'])
     read_algorithm(c['algorithm'], 1)
     e=json.loads(local_path(c['environment']).read_text())
-    if e['server']['host'] != '127.0.0.1' or e['server']['port'] != 25575 or e['server']['username'] != 'AIMCThinking':
-        raise ValueError('Only the dedicated loopback natural survival instance is owned')
     if not e['runtime'].get('respawn_on_death') or e['runtime']['stop_on_damage']:
         raise ValueError('Natural survival requires respawn and continued operation after damage')
     return c
 
 
-def controller(command, lock_fd=None):
+def controller(command, lock_fd=None, *, instance=10, port=None):
     args = [sys.executable, str(ROOT/'scripts/baseline_fixture.py'), command]
     if lock_fd is not None: args.extend(['--lock-fd', str(lock_fd)])
+    env = {**os.environ, 'AIMC_INSTANCE': str(instance), 'AIMC_MINECRAFT_VERSION': MINECRAFT_VERSION}
+    if port is not None: env['AIMC_SERVER_PORT'] = str(port)
     return subprocess.run(args, pass_fds=() if lock_fd is None else (lock_fd,),
-        cwd=ROOT,env={**os.environ,'AIMC_INSTANCE':'10'},capture_output=True,text=True,check=True,timeout=150)
+        cwd=ROOT, env=env, capture_output=True, text=True, check=True, timeout=150)
 
 
-def prepare_server(seed, *, level_name=None, lock_fd=None):
-    server=ROOT/'servers/aimc-1.20.4-10'
-    if not server.exists():
-        source=ROOT/'servers/aimc-1.20.4-9'
-        server.mkdir()
-        for name in ['eula.txt','ops.json','whitelist.json','banned-ips.json','banned-players.json']:
-            shutil.copy2(source/name,server/name)
-        props=(source/'server.properties').read_text()
-        (server/'server.properties').write_text(props.replace('server-port=25574','server-port=25575'))
-    controller('stop', lock_fd)
-    # A fresh level name preserves every previous world without overwriting it.
-    level=level_name or f'thinking-seed-{seed}'
+def prepare_server(seed, *, level_name=None, lock_fd=None, instance=10, port=None):
+    server=ROOT/('servers/aimc-'+MINECRAFT_VERSION+('' if instance == 0 else '-'+str(instance)))
+    port = 25565+instance if port is None else port
+    # Check ownership before changing properties. A pre-existing tmux server
+    # must never be stopped merely because a new collector selected its slot.
+    controller('assert-stopped', lock_fd, instance=instance, port=port)
+    server.mkdir(parents=True, exist_ok=True)
+    if not (server/'eula.txt').exists():
+        candidates = [ROOT/'servers/aimc-1.20.4-10/eula.txt', ROOT/'servers/aimc-1.20.4-9/eula.txt']
+        candidates += sorted((ROOT/'servers').glob('aimc-*/eula.txt'))
+        consent = next((p for p in candidates if p.is_file() and 'eula=true' in p.read_text().splitlines()), None)
+        if consent is None:
+            raise ValueError('Missing prior Minecraft EULA consent in the project server assets')
+        shutil.copy2(consent, server/'eula.txt')
+    # A unique level preserves old versions, repeated seeds and previous runs.
+    level=level_name or f'seed-{seed}-'+uuid.uuid4().hex
+    if not level or Path(level).name != level or level in ('.', '..'):
+        raise ValueError('level_name must be a simple directory name')
     if (server/level).exists():
         raise ValueError('Training seed world already exists; refusing to reuse or replace it')
-    props=(server/'server.properties').read_text().splitlines()
+    path=server/'server.properties'
+    props=path.read_text().splitlines() if path.exists() else []
     replacements={'level-name':level,'level-seed':str(seed),'gamemode':'survival','difficulty':'normal',
-                  'server-ip':'127.0.0.1','server-port':'25575','enable-rcon':'false'}
+        'server-ip':'127.0.0.1','server-port':str(port),'enable-rcon':'false','online-mode':'false',
+        'spawn-protection':'0','view-distance':'4','simulation-distance':'4','max-players':'2'}
     props=[f'{line.split("=",1)[0]}={replacements.pop(line.split("=",1)[0])}'
            if '=' in line and line.split('=',1)[0] in replacements else line for line in props]
     props.extend(f'{k}={v}' for k,v in replacements.items())
-    (server/'server.properties').write_text('\n'.join(props)+'\n')
-    controller('start', lock_fd)
+    path.write_text('\n'.join(props)+'\n')
+    controller('start', lock_fd, instance=instance, port=port)
     return level
 
 
@@ -181,6 +194,11 @@ def interface(c):
     if c['role'] == 'survival-thinking':
         contract['protocol_sources_sha256'].update({name:digest(ROOT/name) for name in
             ('training/thinking_segments.py', 'training/reward_evidence.py', 'training/reward_scorer.py')})
+    if concurrency(c) > 1:
+        contract['parallel_sampling'] = dict(version='parallel-world-rounds-v1',
+            world_concurrency=concurrency(c), policy_version='fixed throughout each sampling round',
+            update='all worlds finish collection and scoring before one PPO batch update',
+            hf_execution='process-wide serialized model execution')
     # Frozen peer weights change between alternating stages. Keep a separate
     # identity for the role's own training contract, without weakening resume.
     role_contract = {k:v for k,v in contract.items() if k not in ('peers', 'peer_adapters')}
@@ -252,12 +270,14 @@ class SurvivalWorld:
         self.server_owned = False
         self.lock_fd = lock_fd
         self.final_progress = None
+        self.closed = False
+        self.worker = workers(c)[index % concurrency(c)] if c.get('environment') else None
 
     def world_seed(self):
         return self.c['world_seed_start']+self.index
 
     def prepare_world(self, seed):
-        return prepare_server(seed, lock_fd=self.lock_fd)
+        return prepare_server(seed, lock_fd=self.lock_fd, instance=self.worker['instance'], port=self.worker['port'])
 
     def log(self, kind, data):
         self.events.write(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), type=kind, data=data),
@@ -265,11 +285,11 @@ class SurvivalWorld:
 
     async def command(self, command, expected):
         """Accept only a fresh console acknowledgement from the dedicated server."""
-        latest = ROOT/'servers/aimc-1.20.4-10/logs/latest.log'
+        latest = Path(self.worker['server_directory'])/'logs/latest.log'
         offset = latest.stat().st_size
         def send():
-            subprocess.run(['tmux','send-keys','-t','aimc-server-10:0','-l',command], check=True, capture_output=True)
-            subprocess.run(['tmux','send-keys','-t','aimc-server-10:0','Enter'], check=True, capture_output=True)
+            subprocess.run(['tmux','send-keys','-t',self.worker['session']+':0','-l',command], check=True, capture_output=True)
+            subprocess.run(['tmux','send-keys','-t',self.worker['session']+':0','Enter'], check=True, capture_output=True)
         await asyncio.to_thread(send)
         until = min(self.deadline, time.monotonic()+30)
         while time.monotonic() < until:
@@ -312,9 +332,25 @@ class SurvivalWorld:
         self.directory.mkdir(exist_ok=False)
         self.events = (self.directory/'events.jsonl').open('x')
         seed = self.world_seed()
+        # Join preparation on cancellation: cancelling an asyncio waiter does
+        # not terminate its subprocess/thread or release its inherited lock.
+        task = asyncio.create_task(asyncio.to_thread(self.prepare_world, seed))
+        try:
+            self.level = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try: await asyncio.shield(task)
+                except asyncio.CancelledError: pass
+            if task.exception() is None:
+                self.level = task.result(); self.server_owned = True
+            raise
         self.server_owned = True
-        self.level = self.prepare_world(seed)
-        self.game = await GameClient.start(local_path(self.c['environment']), self.directory/'game-events.jsonl',
+        environment = json.loads(local_path(self.c['environment']).read_text())
+        environment['server'].update(port=self.worker['port'], username=self.worker['username'])
+        environment_path = self.directory/'environment.json'
+        environment_path.write_text(json.dumps(environment, indent=2)+'\n')
+        self.log('world_worker', self.worker)
+        self.game = await GameClient.start(environment_path, self.directory/'game-events.jsonl',
                                            timeout=110, local_only=True, local_map=self.contract['local_map'])
         self.game.tracker = GameProgress(self.contract['progress_rewards'])
         initial = (await self.game.rpc('connect'))['observation']
@@ -326,7 +362,7 @@ class SurvivalWorld:
         async def progress():
             return await self.game.progress(finalize=bool(self.collector and self.collector.world_done))
         modes = {m:ModeOptions(model=None, prompt=self.contract['prompts'][m.value],
-            tools=[] if m == Mode.THINKING else self.contract['tools'] if m == Mode.TASK else
+            tools=[t for t in self.contract['tools'] if t['name'] == 'query_recipe'] if m == Mode.THINKING else self.contract['tools'] if m == Mode.TASK else
                 [t for t in self.contract['tools'] if t['name'] in ('observe','navigate','equip','use_item','attack_entity','ranged_attack')],
             execute=execute, observe=self.game.observe) for m in Mode}
         options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
@@ -342,7 +378,8 @@ class SurvivalWorld:
             return value
         options.interrupts = configured_manager(self.game, self.c.get('interrupts'), context=task_context, log=self.log)
         self.collector = self.make_collector(options)
-        self.log('natural_world_started', dict(level=self.level, seed=seed, initial_observation=initial))
+        self.log('natural_world_started', dict(level=self.level, seed=seed, worker=self.worker,
+            game_api_url=getattr(self.game, 'base_url', None), initial_observation=initial))
 
     def make_collector(self, options):
         mode = Mode.THINKING if self.c['role'] == 'survival-thinking' else Mode.TASK
@@ -378,6 +415,8 @@ class SurvivalWorld:
         self.pause_seconds = value['optimizer_pause_seconds']
 
     async def close(self):
+        if self.closed: return
+        self.closed = True
         try:
             if self.game:
                 self.final_progress = await self.game.progress(finalize=True)
@@ -390,7 +429,10 @@ class SurvivalWorld:
                 if self.game: await self.game.close()
             finally:
                 try:
-                    if self.server_owned: controller('stop', self.lock_fd)
+                    if self.server_owned:
+                        await asyncio.to_thread(controller, 'stop', self.lock_fd,
+                            instance=self.worker['instance'], port=self.worker['port'])
+                        self.server_owned = False
                 finally:
                     if self.events: self.events.close()
 
@@ -404,7 +446,7 @@ async def train_thinking_segments(c, policies, optimizer, out, manifest, contrac
     group = 0
     for world_index in range(c['max_worlds']):
         if group >= c['max_groups'] or time.monotonic()+300 >= deadline: break
-        world = SurvivalWorld(c, policies, out/f'world-{world_index:04d}', world_index, deadline, contract, lock_fd=lock_fd)
+        world = SurvivalWorld(c, policies, out/f'world-{world_index:04d}', world_index, deadline, contract, lock_fd=lock_for(lock_fd, world_index % concurrency(c)))
         collection_error, applied, closed = None, 0, False
         entry = dict(world_index=world_index, status='collecting', policy_version=policy.version)
         manifest.setdefault('worlds', []).append(entry); save()
@@ -511,6 +553,9 @@ async def train_thinking_segments(c, policies, optimizer, out, manifest, contrac
 
 
 async def train_fragments(c, policies, optimizer, out, manifest, contract, deadline, *, lock_fd=None, scorer=None):
+    if concurrency(c) > 1:
+        from training.parallel_survival import train
+        return await train(c, policies, optimizer, out, manifest, contract, deadline, lock_fd=lock_fd, scorer=scorer)
     if c['role'] == 'survival-thinking':
         return await train_thinking_segments(c, policies, optimizer, out, manifest, contract, deadline,
                                             scorer=scorer, lock_fd=lock_fd)
@@ -520,7 +565,7 @@ async def train_fragments(c, policies, optimizer, out, manifest, contract, deadl
     group = 0
     for world_index in range(c['max_worlds']):
         if group >= c['max_groups'] or time.monotonic()+300 >= deadline: break
-        world = SurvivalWorld(c, policies, out/f'world-{world_index:04d}', world_index, deadline, contract, lock_fd=lock_fd)
+        world = SurvivalWorld(c, policies, out/f'world-{world_index:04d}', world_index, deadline, contract, lock_fd=lock_for(lock_fd, world_index % concurrency(c)))
         applied = 0
         try:
             await world.open()
@@ -578,7 +623,7 @@ def main():
     if args.command=='validate':
         print(json.dumps(dict(valid=True,role=c['role'],algorithm=c['algorithm'],
             fragment_decisions=c['fragment_decisions'],task_max_decisions=c['task_max_decisions'],
-            task_max_seconds=c['task_max_seconds'],max_fragments=c['max_groups'],max_worlds=c['max_worlds'],
+            task_max_seconds=c['task_max_seconds'],max_fragments=c['max_groups'],max_worlds=c['max_worlds'],world_concurrency=c['world_concurrency'],
             max_seconds=c['max_run_seconds'])));return
     if not args.output: raise ValueError('--output is required')
     scorer = configured_scorer(c)
@@ -599,7 +644,7 @@ def main():
         import torch
         from scripts.server_control import server_lock
         thinking_train=c['role']=='survival-thinking'
-        with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock') as lock_fd:
+        with worker_locks(c) as lock_fd:
             if thinking_train:
                 thinking=HFPolicy(c['policy'],c['seed'],trainable=True,with_value_head=True,enable_thinking=True)
                 task=HFPolicy(c['task_policy'],c['seed'],trainable=False,enable_thinking=True,

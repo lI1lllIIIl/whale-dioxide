@@ -4,11 +4,40 @@ from collections.abc import Mapping
 import hashlib
 import json
 import time
+import threading
+from functools import wraps
 from pathlib import Path
 from scripts.local_model_server import eos_ids, parse_tools
 from .config import ROOT, local_path, read_policy
 from .objective import completion_logprobs, completion_statistics
 from .checkpoint import sft_actor_checkpoint, sft_actor_provenance
+
+
+# Transformers generation changes process-wide RNG and may toggle PEFT state.
+# Serialize every HF GPU operation across all worlds and roles, including
+# reference scoring and critic bootstrap. vLLM has its own request scheduler.
+HF_EXECUTION_LOCK = threading.RLock()
+
+
+def serialized_hf(method):
+    @wraps(method)
+    def execute(*args, **kwargs):
+        with HF_EXECUTION_LOCK:
+            return method(*args, **kwargs)
+    return execute
+
+
+async def model_operation(method, *args):
+    """Join a scoring worker before cancellation releases a sampling barrier."""
+    import asyncio
+    task = asyncio.create_task(asyncio.to_thread(method, *args))
+    try: return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try: await asyncio.shield(task)
+            except asyncio.CancelledError: pass
+        task.result()
+        raise
 
 
 class ContextBudgetError(RuntimeError):
@@ -172,6 +201,7 @@ class HFPolicy:
         if error is not None: raise error
         return value
 
+    @serialized_hf
     def sample(self, prompt_ids, tools, seed, reference=False, max_time=110, *, defer_scoring=False, cancel=None):
         if cancel is not None and cancel.is_set(): raise GenerationCancelled()
         import torch
@@ -222,6 +252,7 @@ class HFPolicy:
         sample['inference_seconds'] = time.monotonic()-started
         return sample
 
+    @serialized_hf
     def score_sample(self, sample):
         """Score saved tokens against the unchanged sampling policy, outside play."""
         import torch
@@ -245,6 +276,7 @@ class HFPolicy:
         if values is not None:
             sample['old_value'] = values
 
+    @serialized_hf
     def value(self, prompt_ids):
         """Evaluate a boundary state without sampling a synthetic tool decision."""
         import torch

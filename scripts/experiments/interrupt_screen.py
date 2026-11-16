@@ -130,7 +130,7 @@ def setup(runtime, continuing=False):
         'enable-rcon=false', 'max-tick-time=60000', 'initial-enabled-packs=vanilla',
     ]) + '\n')
     runtime.server = SERVER
-    runtime.java = runtime.start(server_command(ROOT, SERVER), 'minecraft-console.log',
+    runtime.java = runtime.start(server_command(ROOT, SERVER, version='1.20.4'), 'minecraft-console.log',
         cwd=SERVER, stdin=subprocess.PIPE, text=True)
     runtime.ready(lambda: 'Done (' in (runtime.directory / 'minecraft-console.log').read_text(), runtime.java)
     for command in ['gamerule doMobSpawning false', 'gamerule doDaylightCycle false',

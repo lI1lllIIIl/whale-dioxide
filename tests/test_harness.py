@@ -470,7 +470,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(set(prompts), set(Mode))
         self.assertTrue(set(config['modes']['task']['tools']) <= {tool['name'] for tool in specs})
         self.assertEqual(environment, ROOT/'configs/text-smoke.json')
-        self.assertEqual(config['modes']['thinking']['tools'], [])
+        self.assertEqual(config['modes']['thinking']['tools'], ['query_recipe'])
+        self.assertIn('query_recipe', config['modes']['task']['tools'])
         for mode in ('task', 'interrupt'):
             self.assertIn('use_item', config['modes'][mode]['tools'])
         self.assertIn('dig_block', config['modes']['task']['tools'])

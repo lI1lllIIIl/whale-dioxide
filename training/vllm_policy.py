@@ -16,7 +16,7 @@ from training.policy import HFPolicy
 
 def inference_settings(value=None):
     result = dict(backend='hf', gpu_memory_utilization=dict(task=.6, interrupt=.3),
-                  enforce_eager=False, enable_prefix_caching=True, max_context_tokens=None)
+                  enforce_eager=False, enable_prefix_caching=True, max_context_tokens=None, max_num_seqs=1)
     if isinstance(value, dict) and 'api_models' in value:
         result['api_models'] = None
     if value is not None:
@@ -25,6 +25,8 @@ def inference_settings(value=None):
         result.update(copy.deepcopy(value))
     if result['backend'] not in ('hf', 'vllm', 'api'):
         raise ValueError('evaluation.inference.backend must be hf, vllm or api')
+    if type(result['max_num_seqs']) is not int or result['max_num_seqs'] < 1:
+        raise ValueError('evaluation.inference.max_num_seqs must be a positive integer')
     if result['backend'] == 'api':
         from training.api_policy import api_models
         result['api_models'] = api_models(result.get('api_models'))
@@ -117,10 +119,7 @@ class VLLMPolicy:
 
         async def stop():
             await self.engine.abort(request_id)
-            # The harness has one active request. The engine's acknowledged
-            # scheduler pause drains its current step before a peer can run.
-            await self.engine.pause_generation(mode='abort', clear_cache=False)
-            await self.engine.resume_generation()
+            # Request-scoped abort keeps other worlds and role requests alive.
             self.log('vllm_generation_cancelled', dict(request_id=request_id, stopped=True))
 
         worker = asyncio.create_task(generate())
@@ -178,7 +177,8 @@ class VLLMPolicies:
             configs = {m:inference_policy(v, self.settings) for m,v in configs.items()}
             self.log('vllm_engine_loading', dict(modes=[m.value for m in modes], model=config['model']))
             args = AsyncEngineArgs(model=str(directory), tokenizer=str(directory), dtype='bfloat16',
-                trust_remote_code=False, max_model_len=max(v['max_context_tokens'] for v in configs.values()), max_num_seqs=1,
+                trust_remote_code=False, max_model_len=max(v['max_context_tokens'] for v in configs.values()),
+                max_num_seqs=self.settings['max_num_seqs'],
                 gpu_memory_utilization=self.settings['gpu_memory_utilization'][modes[0].value],
                 enforce_eager=self.settings['enforce_eager'],
                 enable_prefix_caching=self.settings['enable_prefix_caching'],
@@ -196,7 +196,8 @@ class VLLMPolicies:
                     compute_dtype='bfloat16', backend='vllm', vllm=importlib.metadata.version('vllm'),
                     thinking=m in (Mode.THINKING, Mode.TASK), max_context_tokens=configs[m]['max_context_tokens'],
                     max_new_tokens=configs[m]['max_new_tokens'],
-                    shared_engine_modes=[v.value for v in modes], evaluated_adapter=evaluated)
+                    shared_engine_modes=[v.value for v in modes], evaluated_adapter=evaluated,
+                    max_num_seqs=self.settings['max_num_seqs'])
                 policies[m] = VLLMPolicy(configs[m], tokenizer, engine, thinking=m in (Mode.THINKING, Mode.TASK),
                     adapter=adapter, saved=saved, metadata=metadata, log=self.log)
             self.log('vllm_engine_ready', dict(modes=[m.value for m in modes], model=config['model'],

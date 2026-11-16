@@ -2,6 +2,8 @@
 
 `training.survival_eval` 可选择进程内 `AsyncLLM` 后端。Task 与 Thinking 共用一份固定 revision 的 9B 底座，按请求使用各自的原生 chat template、Thinking 开关和 LoRA；Interrupt 使用独立 4B 引擎。各角色的历史与任务上下文仍由现有 harness 管理。模型输出沿用现有工具解析，游戏 HTTP API 不变。
 
+多世界采样使用 `evaluation.world_concurrency`，引擎连续批处理容量使用 `evaluation.inference.max_num_seqs`，两者默认 1。增加容量复用同一组 9B+4B 引擎；一个世界超时只中止其 request。配置、策略版本屏障和 HF 通路边界见 [世界并行说明](world-concurrency.md)。
+
 这条入口只做冻结推理，不提供 optimizer、critic、reference likelihood 或训练采样。训练仍使用原 PyTorch/PEFT 环境。共享配置保留 `hf` 默认值；独立评估时显式选择 `vllm`，并使用隔离环境的 Python，避免把原训练解释器误当成 vLLM 环境。
 
 ```sh
@@ -15,11 +17,11 @@ HIP_VISIBLE_DEVICES=0 VLLM_PLUGINS='' "$AIMC_VLLM_PYTHON" -B -m training.surviva
 
 上面显式选择服务器容器暴露的 GPU 0。本机实测 PyTorch 的 AMD 管理库报告宿主机 8 卡，而 HIP 运行时只暴露 1 卡；不指定可见设备会在 `manual_seed` 处越界。其他主机应按实际设备选择。`VLLM_PLUGINS=''` 关闭第三方插件自动发现；本入口使用 BF16，不需要外部在线量化插件。
 
-`evaluation.inference` 包含 `backend`、`gpu_memory_utilization.task`、`gpu_memory_utilization.interrupt`、`enforce_eager`、`enable_prefix_caching` 和 `max_context_tokens`，均可通过现有 `--set` 在运行前覆盖。显存比例按整张 GPU 计算；Task 的份额由 Task/Thinking 共用。当前 9B 评估配置分别为 0.55、0.35。两个引擎的比例之和需小于 1。
+`evaluation.inference` 包含 `backend`、`gpu_memory_utilization.task`、`gpu_memory_utilization.interrupt`、`enforce_eager`、`enable_prefix_caching`、`max_context_tokens` 和 `max_num_seqs`，均可通过现有 `--set` 在运行前覆盖。显存比例按整张 GPU 计算；Task 的份额由 Task/Thinking 共用。当前 9B 评估配置分别为 0.55、0.35。两个引擎的比例之和需小于 1。
 
 当前 9B 评估配置通过 `evaluation.inference.max_context_tokens=131072` 为三个角色指定 128K 总窗口（输入加预留输出），同时用于请求预算检查和 vLLM 的 `max_model_len`。省略该参数或设为 `null` 时沿用各角色 policy 的窗口。覆盖按当前评估配置应用，不改写 checkpoint 或训练配置；HF 评估也采用同一请求预算覆盖。vLLM 启动仍须通过模型长度与 KV 缓存容量检查。角色输出上限、历史保留规则不随窗口增大而改变。
 
-Thinking 输出上限 2048，基础 Task policy 为 512，Interrupt 为 256；加载 checkpoint 时沿用其 policy 的输出上限。采样 seed、temperature/top_p/top_k、EOS、工具和原生 prompt 编码沿用现有实现。每次取消会先 abort 对应请求，再等待引擎确认暂停并恢复调度，之后才向 harness 交接。原有 110 秒单次生成上限仍然有效；单局默认 600 秒，整轮默认 1800 秒。首次加载、编译与游戏运行耗时分别记录。
+Thinking 输出上限 2048，基础 Task policy 为 512，Interrupt 为 256；加载 checkpoint 时沿用其 policy 的输出上限。采样 seed、temperature/top_p/top_k、EOS、工具和原生 prompt 编码沿用现有实现。每次取消只 abort 对应请求并等待该请求生成器退出，之后向 harness 交接；不再全局暂停引擎，以免影响其他世界。原有 110 秒单次生成上限仍然有效；单局默认 600 秒，整轮默认 1800 秒。首次加载、编译与游戏运行耗时分别记录。
 
 运行 manifest 保存所选后端与引擎设置、vLLM 版本、官方底座 revision、adapter 实际哈希/策略版本及引擎共享关系。每次生成保存 token IDs、解析结果、首 token 时间与完整生成耗时；这些冻结结果不参与更新。
 

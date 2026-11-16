@@ -72,6 +72,18 @@ stateDiagram-v2
 
 离线模型 HTTP 请求中，默认地图在原点 `[-1,63,-2]` 时，紧凑 JSON 为 638 个 Unicode 字符；加入观察字段增加 651 个字符，角色提示词的说明增加 374 个字符，共增加 1025 个输入文本字符。此处为字符统计，不是 tokenizer token 数；原点数字长度会影响结果。验收覆盖负坐标、朝向和高度层、字符区分、方块变化后刷新、三个角色的实际模型 HTTP 请求以及配置接线；不代表实服或模型能力验收。
 
+## 只读配方查询
+
+Thinking 与 Task 可以调用 `query_recipe({"item":"stick","count":5})`，通过 `POST /query_recipe` 查询当前连接版本的客户端合成注册表。查询不合成、不移动、不打开窗口，也不消耗背包物品；不进入动作调度器。主线训练与冻结评估共用此工具接线，通用 harness 示例配置也已启用。Interrupt 保持现有战斗工具。
+
+`count` 是请求的背包新增量，不是最终持有量。每个候选返回 `output_count`（单次配方产量）、`net_output_count`（扣除同种输入后的单次净新增量）、`repetitions`、`total_output`、`total_net_output`、`requires_table`、`materials_sufficient`，以及材料列表 `ingredients`。每种材料含 `item`、`metadata`、`per_recipe`、`required`、`available`、`missing`；`required` 计算重复制作所需的起始材料，允许复用配方返回的同种物品。例如新增 5 根木棍需要做 2 次，产出 8 根，消耗 4 块同种木板；已有木棍不抵扣这 5 根。模板复制保留首次制作必需的原模板，并按净新增量计算重复次数。
+
+候选按当前材料缺口升序返回，替代材料配方分别列出。默认一页 8 项，可传 `limit`（1–32）及 `offset`；响应含 `total_recipes`、`next_offset`，后者为 `null` 表示结束。背包变化后需要重新查询。`materials_sufficient` 仅表示材料满足该候选，不保证工作台可达、背包空间足够或实际合成成功。
+
+查询范围是 Mineflayer 当前注册表支持的工作台/背包合成配方，不包含熔炼、锻造台等其他工艺，也不补造缺失或服务器自定义配方。物品不存在时返回 `unknown_item`；已知物品没有注册合成配方时返回空 `recipes`，不能据此断言该物品无法通过采集、熔炼或其他方式获得。`source` 和 `minecraft_version` 标明数据来源。
+
+相关离线验证使用真实 1.20.4/1.21.11 配方数据，覆盖产量取整、材料缺口、替代材料、模板复制、分页、HTTP 只读路由与模型工具接线；不代表实服查询或模型使用效果已经验收。
+
 ## 切换工具和预留接口
 
 唯一的控制工具为 `switch_mode`，参数形状暂定为：

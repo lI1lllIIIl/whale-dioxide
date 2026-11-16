@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare/restore only AIMC's isolated 1.20.4 test world, using normal saves.
+"""Prepare/restore an isolated test world, or control one survival worker.
 
 Run on the authorized experiment host. Never touches another server or client.
 The fixture intentionally supplies logs on a flat platform; it is not exploration.
@@ -20,9 +20,16 @@ ROOT = Path(__file__).resolve().parents[1]
 # and a "-N" path suffix so several isolated experiments can run in parallel.
 INSTANCE = int(os.environ.get('AIMC_INSTANCE', '0'))
 SUFFIX = '' if INSTANCE == 0 else f'-{INSTANCE}'
-PORT = 25565 + INSTANCE
-SERVER = ROOT / f'servers/aimc-1.20.4{SUFFIX}'
-FIXTURE = ROOT / f'data/fixtures{SUFFIX}/log-platform-v1'
+# Historical fixture callers retain 1.20.4. New survival workers explicitly
+# select 1.21.11; they never reopen an old fixture world with a new server.
+VERSION = os.environ.get('AIMC_MINECRAFT_VERSION', '1.20.4')
+if VERSION not in ('1.20.4', '1.21.11'):
+    raise ValueError('Unsupported Minecraft server version: '+VERSION)
+PORT = int(os.environ.get('AIMC_SERVER_PORT', 25565 + INSTANCE))
+SERVER = ROOT / f'servers/aimc-{VERSION}{SUFFIX}'
+FIXTURE = ROOT / f'data/fixtures{SUFFIX}'
+if VERSION != '1.20.4': FIXTURE /= VERSION
+FIXTURE /= 'log-platform-v1'
 SESSION = f'aimc-server{SUFFIX}'
 
 
@@ -61,14 +68,21 @@ def start():
     # tmux panes inherit the tmux server's environment, not this process's, so
     # the instance selector must be part of the pane command itself.
     tmux('new-session', '-d', '-s', SESSION, '-c', str(ROOT),
-         f'AIMC_INSTANCE={INSTANCE} bash scripts/start-server.sh')
-    for _ in range(120):
-        if not alive():
-            raise RuntimeError('Server exited during startup')
-        if latest.exists() and latest.stat().st_mtime_ns != before and 'Done (' in latest.read_text():
-            return
-        time.sleep(0.5)
-    raise RuntimeError('Server startup timed out; inspect its console')
+         f'AIMC_INSTANCE={INSTANCE} AIMC_SERVER_PORT={PORT} AIMC_MINECRAFT_VERSION={VERSION} bash scripts/start-server.sh')
+    try:
+        for _ in range(120):
+            if not alive():
+                raise RuntimeError('Server exited during startup')
+            if latest.exists() and latest.stat().st_mtime_ns != before and 'Done (' in latest.read_text():
+                return
+            time.sleep(0.5)
+        raise RuntimeError('Server startup timed out; inspect its console')
+    except BaseException as error:
+        try:
+            stop()  # Only this invocation's successfully created tmux session.
+        except Exception as cleanup_error:
+            error.add_note('Server cleanup failed: '+str(cleanup_error))
+        raise
 
 
 def hashes(directory):
@@ -78,7 +92,7 @@ def hashes(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['create', 'restore', 'stop', 'start'])
+    parser.add_argument('action', choices=['create', 'restore', 'stop', 'start', 'assert-stopped'])
     parser.add_argument('--lock-fd', type=int)
     args = parser.parse_args()
     with server_lock(args.lock_fd):
@@ -86,6 +100,10 @@ def main():
 
 
 def run(args):
+    if args.action == 'assert-stopped':
+        if alive():
+            raise RuntimeError('AIMC server is already running; no files were changed')
+        return
     properties = (SERVER / 'server.properties').read_text()
     if 'server-ip=127.0.0.1' not in properties or f'server-port={PORT}' not in properties:
         raise RuntimeError('Only the isolated loopback server may be controlled')
@@ -111,6 +129,12 @@ def run(args):
             'fill -48 100 -16 -16 110 16 minecraft:air',
             'setworldspawn -32 100 0 0', 'kill @e[type=!minecraft:player]',
         ]
+        if VERSION == '1.21.11':
+            names = {'doDaylightCycle':'minecraft:advance_time', 'doWeatherCycle':'minecraft:advance_weather',
+                     'doMobSpawning':'minecraft:spawn_mobs', 'randomTickSpeed':'minecraft:random_tick_speed',
+                     'spawnRadius':'minecraft:respawn_radius'}
+            commands = [' '.join([parts[0], names.get(parts[1], parts[1]), *parts[2:]])
+                        if (parts := command.split())[0] == 'gamerule' else command for command in commands]
         commands += [f'setblock {x} 100 {z} minecraft:oak_log'
                      for x in (-28, -24) for z in (-4, 0, 4)]
         for command in commands:

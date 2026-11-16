@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 from harness.game_tools import TOOLS, execute, validate
 from harness.game import GameClient
-from harness.context import compact_turn
+from harness.context import ContextMemory, compact_turn
 from harness.model import ChatModel
 from harness.runner import HarnessError, TransportError
 from scripts.local_model_server import parse_tools
@@ -25,6 +25,26 @@ class RecordingAPI:
 
 
 class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_query_recipe_is_a_read_only_native_tool_and_preserves_recipe_details(self):
+        recipe=dict(item='stick',requested_count=5,recipes=[dict(output_count=4,total_output=8,
+            requires_table=False,ingredients=[dict(item='oak_planks',required=4,available=3,missing=1)])],next_offset=2)
+        game=SimpleNamespace(_post=AsyncMock(return_value=recipe))
+        native=[dict(type='function',function=tool) for tool in TOOLS]
+        message=parse_tools('<tool_call><function=query_recipe><parameter=item>stick</parameter><parameter=count>5</parameter></function></tool_call>','qwen35',native)
+        function=message['tool_calls'][0]['function']
+        result=await execute(game,function['name'],json.loads(function['arguments']))
+        self.assertEqual(result,recipe)
+        game._post.assert_awaited_once_with('/query_recipe',item='stick',count=5)
+        await execute(game,'query_recipe',dict(item='stick',count=5,limit=2,offset=2))
+        game._post.assert_awaited_with('/query_recipe',item='stick',count=5,limit=2,offset=2)
+        for bad in [dict(item='stick',count=0),dict(item='stick',count=1,limit=33),
+                    dict(item='stick',count=1,offset=-1)]:
+            with self.assertRaises(HarnessError):await execute(game,'query_recipe',bad)
+        self.assertEqual(game._post.await_count,2)
+        memory=ContextMemory()
+        memory.record(dict(tool='query_recipe',status='succeeded',data=dict(result=recipe)),dict(item='stick',count=5))
+        self.assertEqual(memory.effects,[])
+
     async def test_navigation_uses_integer_grid_and_harness_fixes_range(self):
         game=RecordingAPI()
         position=dict(x=2,y=100,z=-3)

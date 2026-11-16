@@ -19,9 +19,13 @@ from harness.coordinates import COORDINATE_VERSION, coordinate_contract
 from harness.runtime_hints import settings as hint_settings, CONTEXT_CHARS
 from harness.model_coordinates import model_request, resolve_model_message, unresolved_model_message
 from training.vllm_policy import inference_policy, inference_settings
+from training.world_workers import workers, concurrency, worker_locks, lock_for
+from training.parallel_survival import collect_round, close as close_world
 
 
 def validate_evaluation(c):
+    c.setdefault('world_concurrency', 1)
+    concurrency(c)
     if 'runtime_hints' in c: c['runtime_hints'] = hint_settings(c['runtime_hints'])
     c['inference'] = inference_settings(c.get('inference'))
     context_chars = c.get('max_context_chars', 24000)
@@ -222,7 +226,8 @@ class EvaluationWorld(SurvivalWorld):
     def prepare_world(self, seed):
         # Repeated evaluation seeds need fresh level directories each round.
         # Existing evaluation worlds remain available for inspection.
-        return prepare_server(seed,level_name='evaluation-'+uuid.uuid4().hex,lock_fd=self.lock_fd)
+        return prepare_server(seed,level_name='evaluation-'+uuid.uuid4().hex,lock_fd=self.lock_fd,
+                              instance=self.worker['instance'],port=self.worker['port'])
 
     def make_collector(self, options):
         options.max_turns = self.c['max_turns']+1
@@ -233,42 +238,51 @@ class EvaluationWorld(SurvivalWorld):
 
 async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, lock_fd=None):
     def save(): (out/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False)+'\n')
-    for index, seed in enumerate(c['world_seeds']):
-        if time.monotonic() >= deadline: break
-        world = EvaluationWorld(c,policies,out/f'world-{index:04d}',index,deadline,contract,lock_fd=lock_fd)
-        episode = dict(world_seed=seed,status='running',eligible_for_update=False)
-        manifest['episodes'].append(episode); save()
-        try:
-            await world.open()
-            episode['ending'] = await world.collector.evaluate()
-            episode.update(final_observation=await world.game.observe(),metrics=world.collector.metrics(),
-                           level_name=world.level)
-        except BaseException as error:
-            episode.update(status='failed',error=repr(error))
-            if world.collector:
-                world.collector.tasks.finish('infrastructure_failure', getattr(error, 'code', type(error).__name__))
-                episode['metrics'] = world.collector.metrics()
-            raise
-        finally:
-            try: await world.close()
+    queue = asyncio.Queue()
+    for item in enumerate(c['world_seeds']): queue.put_nowait(item)
+    resources = workers(c)
+    manifest['world_workers'] = resources
+    async def worker(slot):
+        while not queue.empty() and time.monotonic() < deadline:
+            index, seed = queue.get_nowait()
+            world = EvaluationWorld(c,policies,out/f'world-{index:04d}',index,deadline,contract,
+                                    lock_fd=lock_for(lock_fd,slot))
+            world.worker = resources[slot]
+            episode = dict(world_index=index,world_seed=seed,worker=world.worker,status='running',eligible_for_update=False)
+            manifest['episodes'].append(episode); save()
+            try:
+                await world.open()
+                episode['ending'] = await world.collector.evaluate()
+                episode.update(final_observation=await world.game.observe(),metrics=world.collector.metrics(),
+                               level_name=world.level)
+                episode['status'] = ('incomplete' if episode['ending']['reason']=='evaluation_time_budget' else 'completed')
             except BaseException as error:
-                episode.update(status='failed',cleanup_error=repr(error))
-                raise
+                episode.update(status='failed',error=repr(error))
+                if world.collector:
+                    world.collector.tasks.finish('infrastructure_failure', getattr(error, 'code', type(error).__name__))
+                    episode['metrics'] = world.collector.metrics()
+                if isinstance(error,(asyncio.CancelledError,KeyboardInterrupt)): raise
             finally:
-                episode['global_progress'] = world.final_progress
-                save()
-        episode['status'] = ('incomplete' if episode['ending']['reason']=='evaluation_time_budget' else 'completed')
-        episode['success'] = 'kill_dragon' in (world.final_progress or {}).get('completed',[])
-        (world.directory/'result.json').write_text(json.dumps(episode,indent=2,ensure_ascii=False)+'\n')
-        save()
-        if episode['status']=='incomplete': break
+                try: await close_world(world)
+                except Exception as error:
+                    episode.update(status='failed',cleanup_error=repr(error))
+                finally:
+                    episode['global_progress'] = world.final_progress
+                    episode['success'] = 'kill_dragon' in (world.final_progress or {}).get('completed',[])
+                    if world.directory.exists():
+                        (world.directory/'result.json').write_text(json.dumps(episode,indent=2,ensure_ascii=False)+'\n')
+                    save(); queue.task_done()
+    results = await collect_round([worker(slot) for slot in range(min(concurrency(c),len(c['world_seeds'])))])
+    for result in results:
+        if isinstance(result,BaseException): raise result
     episodes = manifest['episodes']
+    episodes.sort(key=lambda e:e['world_index'])
     completed = sum(e['status']=='completed' for e in episodes)
     manifest['summary'] = dict(worlds=len(episodes),completed_worlds=completed,
-        reward=sum((e['global_progress'] or {}).get('total_reward',0.) for e in episodes),
-        deaths=sum((e['global_progress'] or {}).get('deaths',0) for e in episodes),
-        successes=sum(e['success'] for e in episodes),
-        game_seconds=sum(e['metrics']['game_seconds'] for e in episodes))
+        reward=sum((e.get('global_progress') or {}).get('total_reward',0.) for e in episodes),
+        deaths=sum((e.get('global_progress') or {}).get('deaths',0) for e in episodes),
+        successes=sum(e.get('success',False) for e in episodes),
+        game_seconds=sum(e.get('metrics',{}).get('game_seconds',0.) for e in episodes))
     manifest['status'] = 'completed' if completed==len(c['world_seeds']) else 'incomplete'
 
 
@@ -287,7 +301,7 @@ def run(c, out):
     save(); started=time.monotonic(); deadline=started+c['max_run_seconds']
     try:
         from scripts.server_control import server_lock
-        with server_lock(lock_path=ROOT/'.runtime/minecraft-control-10.lock') as lock_fd:
+        with worker_locks(c) as lock_fd:
             async def evaluate():
                 runtime = None
                 api_policies = {}

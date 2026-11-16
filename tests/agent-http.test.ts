@@ -97,7 +97,9 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   let navigationFailure: Error | undefined
   const bot = Object.assign(new EventEmitter(), {
     entity: { position: new Vec3(0, 64, 0), onGround: true },
-    inventory: { slots: Array(46).fill(null) },
+    inventory: { slots: Array(46).fill(null), count: () => 1 },
+    recipesAll: () => [{ result: { id: 4, count: 4 }, requiresTable: false,
+      ingredients: [{ id: 3, metadata: null, count: -1 }] }],
     health: 20, game: {}, time: {}, experience: {}, entities: {}, currentWindow: null as Window | null,
     pathfinder: { goto: async () => { navigations++; if (nextPosition) bot.entity.position = nextPosition; if (navigationFailure) throw navigationFailure } },
     world: { raycast: () => ({ position: anvil }) },
@@ -106,7 +108,8 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
     getControlState: () => sneaking,
     setControlState: (_key: string, value: boolean) => { sneaking = value },
     chat: (message: string) => chats.push(message),
-    registry: { blocksByName: { oak_log: { id: 1 }, stone: { id: 2 } }, blocks: {} },
+    registry: { blocksByName: { oak_log: { id: 1 }, stone: { id: 2 } }, blocks: {},
+      itemsByName: { oak_planks: { id: 4 } }, items: { 3: { name: 'oak_log' }, 4: { name: 'oak_planks' } } },
     blockAt: (point: Vec3) => {
       if (point.floored().equals(anvil)) return { ...log, name: 'anvil', position: anvil }
       if (point.equals(target) || point.equals(buried)) return { ...log, position: point }
@@ -162,6 +165,16 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.equal((await request('GET', 'aimc/tools')).status, 404)
   assert.equal((await request('GET', 'status')).payload.error.code, 'not_connected')
   assert.equal((await request('POST', 'connect')).payload.ok, true)
+  const beforeQuery = { slots: structuredClone(bot.inventory.slots), packets: names.length, stops: stopCalls }
+  const recipeQuery = await request('POST', 'query_recipe', { item: 'oak_planks', count: 5 })
+  assert.equal(recipeQuery.payload.ok, true)
+  assert.equal(recipeQuery.payload.result.recipes[0].total_output, 8)
+  assert.deepEqual(recipeQuery.payload.result.recipes[0].ingredients[0],
+    { item: 'oak_log', metadata: null, per_recipe: 1, required: 2, available: 1, missing: 1 })
+  assert.equal(navigations, 0)
+  assert.equal(bot.currentWindow, null)
+  assert.deepEqual({ slots: bot.inventory.slots, packets: names.length, stops: stopCalls }, beforeQuery)
+  assert.equal((await request('POST', 'query_recipe', { item: 'oak_planks', count: 0 })).payload.error.code, 'bad_args')
   const navigate = { x: 0, y: 64, z: 0, range: 1 }
   const stayed = await request('POST', 'move_to', navigate)
   assert.equal(stayed.payload.ok, true)

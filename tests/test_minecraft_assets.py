@@ -19,8 +19,8 @@ class SharedAssetsTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.host = self.base/'host'
-        (self.host/'.runtime/java17').mkdir(parents=True)
-        self.source = self.host/'servers/aimc-1.20.4-11/server.jar'
+        (self.host/'.runtime/java21').mkdir(parents=True)
+        self.source = self.host/f'servers/aimc-{assets.VERSION}-11/server.jar'
         self.source.parent.mkdir(parents=True)
         with ZipFile(self.source, 'w') as z:
             for kind in ('libraries', 'versions'):
@@ -38,7 +38,7 @@ class SharedAssetsTests(unittest.TestCase):
     def snapshot(self, name):
         root = self.host/'runs'/name/'workspace'
         (root/'.runtime').mkdir(parents=True)
-        (root/'.runtime/java17').symlink_to(self.host/'.runtime/java17', target_is_directory=True)
+        (root/'.runtime/java21').symlink_to(self.host/'.runtime/java21', target_is_directory=True)
         return root
 
     def test_concurrent_workspaces_share_installation_without_binaries_in_runs(self):
@@ -54,12 +54,38 @@ class SharedAssetsTests(unittest.TestCase):
             (server/'world/level.dat').write_bytes(b'world')
             command = assets.server_command(root, server)
             self.assertIn('-DbundlerRepoDir='+str(results[0][0]), command)
+            self.assertEqual(command[0], str(root/'.runtime/java21/bin/java'))
             self.assertFalse(list(root.rglob('*.jar')))
             self.assertEqual((server/'world/level.dat').read_bytes(), b'world')
             self.assertEqual(json.loads((server/'runtime-assets.json').read_text())['server_jar_sha256'], self.sha)
         # Sources can be removed from per-workspace servers after preparation.
         self.source.unlink()
         self.assertEqual(assets.prepare_installation(roots[0]), results[0])
+
+    def test_system_java_keeps_assets_in_project_runtime(self):
+        java = self.base/'system/java21'; java.mkdir(parents=True)
+        (self.host/'.runtime/java21').rmdir()
+        (self.host/'.runtime/java21').symlink_to(java)
+        installation, _ = assets.prepare_installation(self.host)
+        self.assertTrue(installation.is_relative_to(self.host/'.runtime'))
+        self.assertFalse((java.parent/'minecraft').exists())
+
+    def test_explicit_legacy_installation_remains_separate(self):
+        (self.host/'.runtime/java17').mkdir()
+        current, _ = assets.prepare_installation(self.host)
+        with patch.object(assets, 'LEGACY_SERVER_SHA256', self.sha):
+            legacy, metadata = assets.prepare_installation(self.host, self.source, version='1.20.4')
+            command = assets.server_command(self.host, self.base/'legacy-server', version='1.20.4')
+        self.assertNotEqual(current, legacy)
+        self.assertEqual(metadata['minecraft_version'], '1.20.4')
+        self.assertEqual(command[0], str(self.host/'.runtime/java17/bin/java'))
+
+    def test_download_cache_is_accepted_without_worker_binary(self):
+        download = self.host/f'.runtime/downloads/minecraft-{assets.VERSION}-server.jar'
+        download.parent.mkdir()
+        self.source.rename(download)
+        installation, _ = assets.prepare_installation(self.host)
+        self.assertEqual(assets.digest(installation/'server.jar'), self.sha)
 
     def test_corrupt_installation_is_rejected_without_repairing_live_files(self):
         target, _ = assets.prepare_installation(self.host)
