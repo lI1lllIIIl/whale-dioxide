@@ -10,6 +10,7 @@ import { arrowSolution, crossbowState, rangedVolley, type RangedWeapon } from '.
 import type { Config } from '../config.ts'
 import { itemKey, itemView, slotViews, moveSlots, swapSlots, transferTargets, storeCraftCursor, type SlotPort } from './inventory.ts'
 import { findDryShore } from './recovery.ts'
+import { intersectsPlayerCell } from './placement.ts'
 import { GlobalProgressTracker } from './global-progress.ts'
 import { AgentAdvancements } from './http-advancements.ts'
 
@@ -511,7 +512,9 @@ export class MineflayerGame implements GamePort {
         await this.collectDrop(block, drops, () => drops.some(name => (this.inventory()[name] ?? 0) > (initial[name] ?? 0)), signal)
       }
     } catch (error) {
-      const cause = error instanceof ActionError ? error : new ActionError('execution_error', error instanceof Error ? error.message : String(error))
+      const code = error instanceof Error && error.name === 'Timeout' ? 'timeout' :
+        error instanceof Error && error.name === 'NoPath' ? 'path_not_found' : 'execution_error'
+      const cause = error instanceof ActionError ? error : new ActionError(code, error instanceof Error ? error.message : String(error))
       throw new ActionError(cause.code, cause.message, {
         ...(cause.details && typeof cause.details === 'object' ? cause.details : {}),
         dug: block.name, dig_ms: digMs, tool: held, gained: gained(), sneaked,
@@ -537,10 +540,22 @@ export class MineflayerGame implements GamePort {
       }
       if (drop && !pickedUp()) {
         this.log('pickup_target', { entity_id: drop.id, position: plain(drop.position) })
+        if (await this.approachNearbyDrop(drop, pickedUp, signal)) return
         try {
-          await this.navigate(plain(drop.position.floored()), 0, signal)
+          // Drops bounce and slide after spawning. Keep the goal bound to the
+          // observed entity instead of walking to its stale initial cell.
+          const goal = new pathfinderPlugin.goals.GoalFollow(drop, 1)
+          this.log('navigation_started', { position: plain(drop.position.floored()), range: 1,
+            entity_id: drop.id, purpose: 'pickup_approach' })
+          await bot.pathfinder.goto(goal)
+          this.check(signal)
+          if (!goal.isEnd(bot.entity.position.floored() as unknown as Parameters<typeof goal.isEnd>[0])) {
+            throw new ActionError('goal_not_reached', 'Path ended outside the current drop approach')
+          }
+          if (await this.approachNearbyDrop(drop, pickedUp, signal)) return
         } catch (error) {
           this.check(signal)
+          if (await this.approachNearbyDrop(drop, pickedUp, signal)) return
           // The item can enter inventory just after pathfinding reports that
           // the bot did not reach the exact floored cell. Use the bounded
           // inventory wait below as the pickup decision in either case.
@@ -554,6 +569,42 @@ export class MineflayerGame implements GamePort {
       }
     }
     await this.waitUntil(() => pickedUp(), signal, 5000)
+  }
+
+  private async approachNearbyDrop(drop: Bot['entity'], pickedUp: () => boolean, signal: AbortSignal) {
+    const bot = this.bot, feet = bot.entity.position
+    const dx = drop.position.x - feet.x, dz = drop.position.z - feet.z
+    const horizontal = Math.hypot(dx, dz)
+    const ground = bot.blockAt(feet.offset(0, -.1, 0).floored())
+    if (!ground || ground.boundingBox !== 'block' || horizontal > 1.8 || horizontal < .05 ||
+        drop.position.y < feet.y - .25 || drop.position.y > feet.y + 1.8) return false
+    // A drop can be collectible at a low opening where a two-block-high
+    // player cannot stand. Approach its actual position with normal collision
+    // physics instead of requiring the exact floored item cell as a feet goal.
+    bot.pathfinder.setGoal(null)
+    const start = feet.clone()
+    this.log('pickup_approach_started', { entity_id: drop.id, from: plain(start), target: plain(drop.position) })
+    await bot.lookAt(new Vec3(drop.position.x, feet.y + 1.62, drop.position.z), true)
+    this.check(signal)
+    const until = Date.now() + 750
+    try {
+      while (!pickedUp() && Date.now() < until) {
+        this.check(signal)
+        if (bot.entities[drop.id] !== drop || drop.isValid === false) break
+        const current = bot.entity.position
+        const support = bot.blockAt(current.offset(dx / horizontal * .3, -.1, dz / horizontal * .3).floored())
+        if (!support || support.boundingBox !== 'block' || ['lava', 'water'].includes(support.name)) break
+        if (Math.hypot(drop.position.x - current.x, drop.position.z - current.z) < .15) break
+        bot.setControlState('forward', true)
+        await delay(50, undefined, { signal })
+      }
+    } finally {
+      bot.setControlState('forward', false)
+      this.log('pickup_approach_finished', { entity_id: drop.id, position: plain(bot.entity.position),
+        moved_distance: start.distanceTo(bot.entity.position), picked_up: pickedUp() })
+    }
+    this.check(signal)
+    return pickedUp()
   }
 
   blockInReach(position: Position) {
@@ -638,6 +689,7 @@ export class MineflayerGame implements GamePort {
     if (!type) throw new ActionError('unsupported_placement', 'Placement currently supports block items only')
     const block = this.blockInReach(reference)
     const target = block.position.plus(faces[face])
+    if (intersectsPlayerCell(target, this.bot.entity)) throw new ActionError('blocked_by_self', 'Bot body overlaps the destination')
     const initialCount = this.inventory()[name] ?? 0
     const old = this.bot.blockAt(target)
     if (!old || !['air', 'cave_air', 'void_air'].includes(old.name)) throw new ActionError('target_occupied', 'Placement requires a known air block')
@@ -679,8 +731,7 @@ export class MineflayerGame implements GamePort {
       const ground = this.bot.blockAt(reference)
       const air = this.bot.blockAt(target)
       if (!ground || ground.boundingBox !== 'block' || !air || air.name !== 'air') continue
-      // A one-block placement cannot intersect the bot's two-block body column.
-      if (target.x === origin.x && target.z === origin.z && Math.abs(target.y - origin.y) <= 1) continue
+      if (intersectsPlayerCell(target, this.bot.entity)) continue
       if (distance(reference.offset(0.5, 0.5, 0.5), this.bot.entity.position.offset(0, 1.62, 0)) > 4.5) continue
       candidates.push(reference)
     }

@@ -93,10 +93,10 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.runtime.switches,0)
         self.assertEqual(game.gathers,0)
 
-    async def test_expired_generation_ends_at_the_limiting_budget_without_retry_feedback(self):
+    async def test_hard_evaluation_deadline_revokes_late_generation_without_retry_feedback(self):
         for episode,run_seconds,world_time,wall_time,expected,complete_call in [
-                (1,2,1,.5,'world_time_budget',False), (600,.5,1,.5,'evaluation_time_budget',False),
-                (1,.5,2,2,'evaluation_time_budget',False), (1,2,1,.5,'world_time_budget',True)]:
+                (600,.5,1,.5,'evaluation_time_budget',False),
+                (1,.5,2,2,'evaluation_time_budget',False), (1,.5,2,2,'evaluation_time_budget',True)]:
             with self.subTest(expected=expected,world_time=world_time):
                 game=GameDouble(); wall=[0.]
                 class ExpiringPolicy(FrozenPolicy):
@@ -119,6 +119,35 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
                 samples=[d['sample'] for k,d in game.events if k=='generation']
                 self.assertEqual(samples[0]['finish_reason'],'stop' if complete_call else 'time_limit')
                 self.assertEqual(samples[0]['raw'],'Still reasoning')
+
+    async def test_play_cutoff_waits_for_current_generation_and_its_tool_call(self):
+        for phase in ('thinking_generation', 'task_generation', 'task_tool'):
+            with self.subTest(phase=phase):
+                game = GameDouble()
+                class LateAction(FrozenPolicy):
+                    def sample(self, *args, **kwargs):
+                        sample = super().sample(*args, **kwargs)
+                        if phase == self.mode.value+'_generation': game.t += 10
+                        return sample
+                execute = game.execute
+                async def late_tool(call, args):
+                    if phase == 'task_tool': game.t += 10
+                    return await execute(call, args)
+                game.execute = late_tool
+                policies = {m: LateAction(m, game) for m in Mode}
+                session = rollout(game, policies)
+                session.c['episode_seconds'] = 900
+                session.options.run_timeout_seconds = 2000
+                game.t = 895
+                ending = await session.evaluate()
+                self.assertEqual(ending['reason'], 'world_time_budget')
+                self.assertEqual(policies[Mode.THINKING].n, 1)
+                self.assertEqual(policies[Mode.TASK].n, 0 if phase == 'thinking_generation' else 1)
+                self.assertEqual(game.gathers, 0 if phase == 'thinking_generation' else 1)
+                self.assertEqual(session.tool_results, 1 if phase == 'thinking_generation' else 2)
+                self.assertGreater(session.clock.now(), 900)
+                for policy in policies.values():
+                    self.assertTrue(all(options['max_time'] == 110 for options in policy.sampling_options))
 
     async def test_vllm_preserves_engine_finish_reason_and_cleans_up_timed_out_requests(self):
         for reason in ('length',None):
@@ -193,12 +222,13 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task_ids.count(task_ids[0]), 15)
         self.assertNotEqual(task_ids[0], task_ids[-1])
 
-    async def test_global_cutoff_during_the_last_world_is_incomplete_but_world_timeout_completes(self):
-        for episode_seconds, remaining, expected in ((600,.05,'incomplete'),(1,5,'completed')):
+    async def test_world_cutoff_drains_current_action_but_hard_deadline_remains_incomplete(self):
+        for episode_seconds, remaining, complete_after, expected in (
+                (600,.05,None,'incomplete'), (1,1.1,None,'incomplete'), (1,5,1.05,'completed')):
             with self.subTest(expected=expected):
                 shared=load_config(ROOT/'configs/rl/survival-alternating-9b.json')
                 c=evaluation_config(shared,{r:None for r in shared['roles']})
-                c.update(world_seeds=[11],episode_seconds=episode_seconds)
+                c.update(world_seeds=[11],episode_seconds=episode_seconds,max_context_chars=131072)
                 c['interrupts']['enabled']=False
                 game=GameDouble()
                 observation=game.observation(); observation['inventory']={}
@@ -207,11 +237,14 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
                 game.observe=AsyncMock(return_value=observation)
                 game.progress=AsyncMock(return_value=progress)
                 game.close=AsyncMock()
-                cancelled=asyncio.Event()
+                exited=asyncio.Event()
                 class SlowPolicy(FrozenPolicy):
                     async def sample_async(self,*args,**kwargs):
-                        try: await asyncio.Event().wait()
-                        finally: cancelled.set()
+                        try:
+                            if complete_after is None: await asyncio.Event().wait()
+                            await asyncio.sleep(complete_after)
+                            return await super().sample_async(*args,**kwargs)
+                        finally: exited.set()
                 policies={m:SlowPolicy(m,game) for m in Mode}
                 with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-evaluation-cutoff-') as directory:
                     out=Path(directory); manifest=dict(episodes=[])
@@ -223,6 +256,7 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
                          patch('training.survival_eval.time',SimpleNamespace(monotonic=lambda:100.)):
                         await evaluate_worlds(c,policies,out,manifest,interface(c),100.+remaining)
                     episode=manifest['episodes'][0]
+                    self.assertIn('ending', episode, episode.get('error'))
                     reason='evaluation_time_budget' if expected=='incomplete' else 'world_time_budget'
                     self.assertEqual(episode['ending']['reason'],reason)
                     self.assertEqual(episode['status'],expected)
@@ -231,7 +265,7 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(manifest['summary']['completed_worlds'],int(expected=='completed'))
                     self.assertEqual(episode['global_progress'],progress)
                     self.assertEqual(json.loads((out/'world-0000/result.json').read_text()),episode)
-                    self.assertTrue(cancelled.is_set())
+                    self.assertTrue(exited.is_set())
                     game.close.assert_awaited_once()
 
     async def test_native_evaluation_world_lifecycle_reuses_contract_and_preserves_repeat_seed_worlds(self):

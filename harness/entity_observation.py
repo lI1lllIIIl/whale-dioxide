@@ -1,7 +1,7 @@
 """Model-facing compass summary; raw observations retain every tracked entity."""
 import math
 
-ENTITY_OBSERVATION_VERSION = 'compass-entities-32-v1'
+ENTITY_OBSERVATION_VERSION = 'compass-entities-32-v2'
 DIRECTIONS = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
 
 
@@ -13,7 +13,12 @@ def summarize_entities(state):
     origin = scan.get('origin', state['position'])
     sectors = {direction: {} for direction in DIRECTIONS}
     candidates = []
+    seen = {}
     for entity in entities:
+        identity = entity.get('id')
+        if identity is not None:
+            if identity in seen and seen[identity] == entity: continue
+            seen[identity] = entity
         position = entity['position']
         distance = math.dist([position[axis] for axis in ('x', 'y', 'z')],
                              [origin[axis] for axis in ('x', 'y', 'z')])
@@ -36,6 +41,11 @@ def summarize_entities(state):
                 **{key: value for key, value in entity.items() if key not in ('name', 'type', 'category', 'pos', 'dist')},
                 'dist': round(distance, 1),
             })
-    return {**{key: value for key, value in state.items() if key != 'entity_scan'},
+    result = {**{key: value for key, value in state.items() if key != 'entity_scan'},
             'nearby_entities': dict(radius=32, origin=origin, axes='N=-Z,E=+X', distance='3d', scope='client_tracked',
                                     count=len(candidates), sectors=sectors)}
+    nearest = state.get('nearest_hostile')
+    if isinstance(nearest, dict) and any(nearest == dict(id=item.get('id'), name=name, dist=item['dist'])
+            for sector in sectors.values() for name, group in sector.items() for item in group['nearest']):
+        result.pop('nearest_hostile')
+    return result

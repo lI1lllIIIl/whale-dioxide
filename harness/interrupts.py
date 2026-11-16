@@ -187,7 +187,10 @@ class InterruptManager:
                 while not operation.done():
                     try: await asyncio.shield(operation)
                     except asyncio.CancelledError: pass
-                if not operation.cancelled(): operation.exception()
+            # Outer cancellation can win the wait in the same event-loop
+            # turn that the model finishes with a budget-boundary exception.
+            # Retrieve that completed task even when it needed no draining.
+            if operation.done() and not operation.cancelled(): operation.exception()
             try: await alert
             except asyncio.CancelledError: pass
 

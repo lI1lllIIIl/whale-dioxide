@@ -84,7 +84,6 @@ export class AgentEvents {
   private events: Event[] = []
   private seq = 0
   lastDeath?: Body
-  cooldownUntil = 0
   private deaths: number[] = []
 
   add(type: string, fields: Body = {}) {
@@ -128,13 +127,19 @@ export class AgentEvents {
     bot.on('spawn', () => { damageSources = []; this.add('spawn', { pos: pos(bot.entity.position) }) })
     bot.on('death', () => {
       const t = Date.now(), point = pos(bot.entity.position)
-      this.lastDeath = { pos: point, t, dimension: bot.game?.dimension }
-      this.add('death', { pos: point, dropped_items_at: point })
+      const items: Record<string, number> = {}
+      for (const item of (bot.inventory?.slots ?? []).slice(5, 46)) {
+        if (item) items[item.name] = (items[item.name] ?? 0) + item.count
+      }
+      // Modern servers can clear inventory before the death health packet.
+      // An empty client inventory here cannot prove there were no drops.
+      this.lastDeath = { pos: point, t, dimension: bot.game?.dimension,
+        ...(Object.keys(items).length ? { items } : {}) }
+      this.add('death', { pos: point, dropped_items_at: point, items })
       this.deaths = this.deaths.filter(time => t - time < 60_000)
       this.deaths.push(t)
       if (this.deaths.length >= 3) {
-        this.cooldownUntil = t + 300_000
-        this.add('death_loop', { deaths: this.deaths.length, cooldown_until: this.cooldownUntil })
+        this.add('death_loop', { deaths: this.deaths.length })
         onDeathLoop()
       }
     })

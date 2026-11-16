@@ -2,9 +2,13 @@
 import copy
 import hashlib
 import json
+from collections import Counter
+
+from harness.context import clean
+from harness.presentation import compact_data
 
 
-EVIDENCE_VERSION = 'thinking-environment-evidence-v2'
+EVIDENCE_VERSION = 'thinking-environment-evidence-v3'
 OBSERVATION_FIELDS = tuple(('username pos position yaw pitch dimension gamemode health food saturation '
     'xp_level xp_progress oxygen held offhand time_of_day is_day on_ground in_water in_lava alive ready '
     'busy armor_points effects on_fire is_sleeping in_vehicle submerged sneaking blocking using_item '
@@ -94,15 +98,16 @@ def projected_records(episode):
 def model_evidence(request):
     """Store identical fact content once; retain every occurrence and its owner.
 
-    Maps stay attached to their absolute origin/dimension. There is no semantic
-    merge, state diff, summarization, window split, or removal of early decisions.
+    Maps stay attached to their absolute origin/dimension. Display precision and
+    entity grouping match live model observations. Raw credit identities and
+    every occurrence/owner remain in the request used by program accounting.
     """
     facts = {}
 
     def reference(value):
         if value is None: return None
-        timing = pick(value, TIME_FIELDS)
-        content = _content(value)
+        timing = compact_data(pick(value, TIME_FIELDS))
+        content = compact_data(clean(_content(value)))
         identifier = 'fact-' + hashlib.sha256(canonical(content).encode()).hexdigest()
         facts.setdefault(identifier, copy.deepcopy(content))
         return dict(fact_id=identifier, **({'timing': timing} if timing else {}))
@@ -125,4 +130,41 @@ def model_evidence(request):
         map_legend={'.': 'air', '土': 'soil', '木': 'wood', '石': 'stone', '矿': 'ore',
                     '叶': 'leaves', '水': 'water', '熔': 'lava', '火': 'fire', '?': 'unexpressed or unloaded'},
         map_limits='Categories are not exact block IDs, traversability, safety or harvestability; ? is not air.')
+    result = compact_data(result)
+    _share_observation_sections(result['facts'])
     return result
+
+
+def _share_observation_sections(facts):
+    """Store repeated large maps/entity summaries once, keeping each snapshot."""
+    fields = {'local_map', 'nearby_entities', 'nearby_blocks', 'inventory_items'}
+    counts, contents = Counter(), {}
+
+    def count_sections(value):
+        if isinstance(value, list):
+            for item in value: count_sections(item)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if key in fields and isinstance(item, (dict, list)):
+                    encoded = canonical(item)
+                    if len(encoded) >= 256:
+                        counts[encoded] += 1; contents[encoded] = item
+                else:
+                    count_sections(item)
+
+    # Traverse each unique fact, not its multiple owner references.
+    for value in list(facts.values()): count_sections(value)
+    shared = {encoded: 'fact-'+hashlib.sha256(encoded.encode()).hexdigest()
+              for encoded, count in counts.items() if count > 1}
+
+    def rewrite(value):
+        if isinstance(value, list): return [rewrite(item) for item in value]
+        if not isinstance(value, dict): return value
+        result = {}
+        for key, item in value.items():
+            encoded = canonical(item) if key in fields and isinstance(item, (dict, list)) else None
+            result[key] = dict(fact_id=shared[encoded]) if encoded in shared else rewrite(item)
+        return result
+
+    for identifier in list(facts): facts[identifier] = rewrite(facts[identifier])
+    for encoded, identifier in shared.items(): facts.setdefault(identifier, contents[encoded])

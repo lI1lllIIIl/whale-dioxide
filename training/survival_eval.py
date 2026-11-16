@@ -108,11 +108,10 @@ class FrozenRollout:
         self.tasks.progress_events(self.progress.get('events', []))
         return self.progress
 
-    def check_time_budget(self):
+    def check_time_budget(self, *, include_episode=True):
         if time.monotonic() >= getattr(self, 'run_deadline', float('inf')):
-            raise EvaluationBoundary('evaluation_time_budget' if self.options.run_timeout_seconds < self.c['episode_seconds']
-                                     else 'world_time_budget')
-        if self.clock.now() >= self.c['episode_seconds']:
+            raise EvaluationBoundary('evaluation_time_budget')
+        if include_episode and self.clock.now() >= self.c['episode_seconds']:
             raise EvaluationBoundary('world_time_budget')
 
     async def complete(self, mode, messages, tools):
@@ -141,7 +140,7 @@ class FrozenRollout:
         self.sample_index += 1
         sample = await policy.sample_async(policy.encode(model_messages,model_tools(tools)),model_tools(tools),
             sample_seed,reference=False,defer_scoring=True,
-            max_time=min(110,max(.001,self.c['episode_seconds']-self.clock.now())))
+            max_time=min(110,max(.001,self.run_deadline-time.monotonic())))
         self.generations[mode.value] += 1
         if mode == Mode.TASK and task:
             self.task_decision = task
@@ -150,7 +149,7 @@ class FrozenRollout:
                                 if k in observation}
         self.base_log('generation',dict(coordinate_version=COORDINATE_VERSION,coordinate_space='world',mode=mode.value,sample=sample,eligible_for_update=False,
             task_id=task['task_id'] if task else None))
-        self.check_time_budget()
+        self.check_time_budget(include_episode=False)
         if (sample['parse_error'] or not sample['message'].get('tool_calls')
                 or sample.get('backend') == 'api' and sample.get('finish_reason') in ('length', 'time_limit')):
             reason = sample.get('finish_reason')
@@ -192,10 +191,9 @@ class FrozenRollout:
                         turns=self.runtime.turns,switches=self.runtime.switches)
         except HarnessError as error:
             if error.code != 'run_budget': raise
-            # Remember which budget limited this run, even if cancellation
-            # cleanup finishes after both deadlines have passed.
-            reason = ('evaluation_time_budget' if self.options.run_timeout_seconds < self.c['episode_seconds']
-                      else 'world_time_budget')
+            # Only the independent run deadline cancels an in-flight action;
+            # the episode window is checked between complete actions.
+            reason = 'evaluation_time_budget'
             end_reason = reason
             return dict(reason=reason,mode=self.runtime.mode.value,
                         turns=self.runtime.turns,switches=self.runtime.switches)
@@ -232,7 +230,9 @@ class EvaluationWorld(SurvivalWorld):
     def make_collector(self, options):
         options.max_turns = self.c['max_turns']+1
         options.max_context_chars = self.c.get('max_context_chars', 24000)
-        options.run_timeout_seconds = max(.001,min(self.c['episode_seconds'],self.deadline-time.monotonic()))
+        # The play window stops admission at a decision boundary. Keep the
+        # independent evaluation deadline for draining an already-started turn.
+        options.run_timeout_seconds = max(.001,self.deadline-time.monotonic())
         return FrozenRollout(options,self.policies,dict(self.c,seed=self.c['seed']+self.index*100000))
 
 

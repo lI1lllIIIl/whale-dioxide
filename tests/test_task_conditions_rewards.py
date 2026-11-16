@@ -167,6 +167,30 @@ def score_fixture():
 
 
 class RewardTests(unittest.TestCase):
+    def test_zero_allocations_do_not_reserve_contributions_or_conflict_with_positive_credit(self):
+        request=request_fixture(milestone=True);scores=score_fixture()
+        scores['allocations'][0]['milestones']=[dict(id='crafting_table',score=0.,evidence_ids=['e1'])]
+        self.assertEqual(account_scores(request,scores)['role_rewards'][0]['outcome_score'],.2)
+        scores['allocations'][0]['milestones'][0]['score']=.1
+        with self.assertRaisesRegex(ValueError,'Milestone contributions'):
+            account_scores(request,scores)
+        scores['allocations'][0]['process'][0]['score']=0.
+        self.assertEqual(account_scores(request,scores)['role_rewards'][0]['outcome_score'],.1)
+
+    def test_stone_age_is_a_deduplicated_milestone_and_visible_to_scorer(self):
+        tracker=GameProgress()
+        status=dict(alive=True,dimension='overworld')
+        advancements=[dict(id='minecraft:story/mine_stone')]
+        first=tracker.update(status,dict(cobblestone=1),[],advancements)
+        self.assertEqual(first['reward'],1.)
+        self.assertEqual(first['events'][0]['id'],'cobblestone')
+        self.assertIn('minecraft:story/mine_stone',first['actual_progress']['completed_advancements'])
+        self.assertEqual(tracker.update(status,dict(cobblestone=2),[],advancements)['reward'],0.)
+        fixture=request_fixture()
+        request=reward_input(fixture['episode_id'],fixture['tasks'],first['events'],
+            fixture['process_evidence'],900,scorer=SCORER_FIXTURE,progress_rewards=tracker.reward_config)
+        self.assertEqual(request['available_milestones'],dict(cobblestone=1.))
+
     def test_scale_and_process_pool_and_pearl_reward(self):
         self.assertEqual(min(value for _, value in MILESTONES.values()), 1)
         tracker = GameProgress()

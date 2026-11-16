@@ -128,6 +128,28 @@ class CpuAlgorithmTests(unittest.TestCase):
     def optimizer(self):
         return self.torch.optim.AdamW(trainable_parameters(self.policy), lr=.01)
 
+    def test_completion_chunk_size_preserves_the_actor_and_critic_update(self):
+        from training.objective import completion_statistics
+        outcomes=[]
+        for chunk in (1,128,1024):
+            policy=copy.deepcopy(self.policy);episode=copy.deepcopy(self.episodes[0])
+            ids=[2,3,4,5]*75
+            with self.torch.no_grad():probs,value=completion_statistics(policy.model,[0,1],ids,policy.value_head)
+            episode['steps'][0]['sample'].update(completion_ids=ids,completion_mask=[1]*len(ids),
+                old_logprobs=probs.tolist(),old_value=float(value))
+            calls=[];hook=policy.model.register_forward_hook(lambda *args:calls.append(1))
+            selected=algorithm();selected.update(minibatch_episodes=1,normalize_advantages=False)
+            optimizer=self.torch.optim.SGD(trainable_parameters(policy),lr=.01)
+            result=update_group(policy,optimizer,[episode],{**SETTINGS,'epochs_per_group':1,
+                'completion_chunk_tokens':chunk},algorithm=selected)
+            hook.remove()
+            self.assertEqual(len(calls),math.ceil(len(ids)/chunk))
+            self.assertEqual(result['optimizer_steps'],1)
+            outcomes.append([p.detach().clone() for p in trainable_parameters(policy)])
+        for result in outcomes[1:]:
+            for expected,actual in zip(outcomes[0],result):
+                self.assertTrue(self.torch.allclose(expected,actual,atol=1e-6,rtol=1e-5))
+
     def test_real_ppo_updates_actor_and_critic_without_changing_frozen_weights(self):
         frozen = {name: p.detach().clone() for name, p in self.model.named_parameters() if not p.requires_grad}
         critic = self.policy.value_head.weight.detach().clone()

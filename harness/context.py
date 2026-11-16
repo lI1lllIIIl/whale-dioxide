@@ -3,8 +3,9 @@ import copy
 import json
 import math
 from .entity_observation import summarize_entities
+from .presentation import compact_data, redundant_fields
 
-CONTEXT_VERSION = 'private-facts-navigation-feedback-v4'
+CONTEXT_VERSION = 'private-facts-navigation-feedback-v5'
 RUNTIME_FIELDS = {'observed_at', 'started_at', 'elapsed_ms', 'call_id', 'tick'}
 READ_ONLY = {'observe', 'inspect_inventory', 'inspect_block', 'inspect_container', 'find_blocks', 'query_recipe', 'switch_mode'}
 
@@ -12,10 +13,10 @@ READ_ONLY = {'observe', 'inspect_inventory', 'inspect_block', 'inspect_container
 def clean(value):
     if isinstance(value, dict):
         value = summarize_entities(value)
-        return {k: clean(v) for k, v in value.items() if k not in RUNTIME_FIELDS}
+        return redundant_fields({k: clean(v) for k, v in value.items() if k not in RUNTIME_FIELDS})
     if isinstance(value, list):
         return [clean(v) for v in value]
-    return copy.deepcopy(value)
+    return compact_data(value)
 
 
 def compact_turn(turn, fresh_observation=True):

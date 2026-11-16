@@ -1,0 +1,169 @@
+{
+  "world_concurrency": 8,
+  "local_map": {
+    "radius": 4,
+    "y_offsets": [
+      -1,
+      0,
+      1
+    ]
+  },
+  "split": "train",
+  "group_size": 1,
+  "environment": "configs/harness/survival-thinking-training.json",
+  "instance": 60,
+  "goal": "Obtain cobblestone from an empty inventory in this natural survival world. The first milestone is holding at least 1 cobblestone confirmed by observation; use remaining time to gather a small stone supply. Brief hints: 1 log crafts 4 planks. About 3 logs suffice for the initial setup. Craft and place a crafting table (4 planks); 2 planks craft 4 sticks; 3 planks and 2 sticks craft a wooden_pickaxe at the table. Equip the wooden_pickaxe and mine observed stone blocks to obtain cobblestone. Advance after each verified prerequisite instead of continuing to collect excess logs. Choose your own short subgoals and tools using observed registry names and positions.",
+  "episode_seconds": 900,
+  "max_turns": 1000,
+  "fragment_decisions": 8,
+  "task_max_decisions": 64,
+  "task_max_seconds": 600,
+  "reward_source": "harness/game_progress.py",
+  "optimizer": {
+    "learning_rate": 1e-05,
+    "clip_range": 0.2,
+    "kl_beta": 0.0,
+    "epochs_per_group": 1,
+    "max_grad_norm": 1.0,
+    "completion_chunk_tokens": 1024
+  },
+  "algorithm": {
+    "name": "ppo",
+    "minibatch_episodes": 1,
+    "gamma": 1.0,
+    "gae_lambda": 0.95,
+    "value_coefficient": 0.5,
+    "value_clip_range": 0.2,
+    "normalize_advantages": false
+  },
+  "interrupts": {
+    "enabled": true,
+    "poll_ms": 200,
+    "drain_ms": 5000,
+    "quiet_ms": 2000,
+    "triggers": [
+      "entity_damage",
+      "hostile_hurt"
+    ]
+  },
+  "role": "survival-thinking",
+  "seed": 2026111609,
+  "world_seed_start": 2026111700,
+  "rounds": 3,
+  "max_groups": 1,
+  "max_worlds": 8,
+  "max_run_seconds": 14400,
+  "max_context_chars": 131072,
+  "initial_checkpoint": null,
+  "initial_actor_checkpoint": null,
+  "task_adapter": null,
+  "interrupt_adapter": "runs/interrupt-simple-ppo-4b-20261112-finish-v1/checkpoint-0032/adapter",
+  "collect_timeout_seconds": 2700,
+  "update_timeout_seconds": 5400,
+  "policy": {
+    "model": "Qwen/Qwen3.5-9B",
+    "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "model_dir": "models/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "family": "qwen35",
+    "max_context_tokens": 32768,
+    "max_new_tokens": 2048,
+    "history_turns": 3,
+    "quantization": "none",
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0
+  },
+  "task_policy": {
+    "model": "Qwen/Qwen3.5-9B",
+    "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "model_dir": "models/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "family": "qwen35",
+    "max_context_tokens": 32768,
+    "max_new_tokens": 2048,
+    "history_turns": 3,
+    "quantization": "none",
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0
+  },
+  "interrupt_policy": {
+    "model": "Qwen/Qwen3.5-4B",
+    "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "model_dir": "models/Qwen3.5-4B/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "family": "qwen35",
+    "max_context_tokens": 32768,
+    "max_new_tokens": 256,
+    "history_turns": 3,
+    "quantization": "none",
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0
+  },
+  "inference": {
+    "backend": "vllm",
+    "enforce_eager": false,
+    "enable_prefix_caching": true,
+    "max_num_seqs": 8,
+    "max_context_tokens": 32768,
+    "gpu_memory_utilization": {
+      "task": 0.55,
+      "interrupt": 0.35
+    }
+  },
+  "thinking_reward_model": {
+    "id": "frozen-thinking-reward",
+    "kind": "api",
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "model_version": "DeepSeek-V4.1-Flash-1017",
+    "checkpoint_sha256": null,
+    "endpoint": "https://api.deepseek.com/chat/completions",
+    "api_key_env": null,
+    "api_key_file": "~/.dsapi",
+    "thinking": "disabled",
+    "timeout_seconds": 300,
+    "max_context_tokens": 1048576,
+    "max_output_tokens": 8192,
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "seed": null,
+    "token_counting": {
+      "mode": "utf8_bytes_estimate",
+      "tokenizer_path": null,
+      "extra_input_tokens": 1024
+    }
+  },
+  "task_reward_accounting": {
+    "allocated_budget_per_minute": 0.01,
+    "unused_budget_per_minute": 0.01,
+    "process_pool_fraction": 0.5,
+    "invalid_decision_penalty": 0.1
+  },
+  "progress_rewards": {
+    "milestone_rewards": {
+      "crafting_table": 1.0,
+      "cobblestone": 1.0,
+      "stone_pickaxe": 1.5,
+      "iron_pickaxe": 2.5,
+      "iron_armor": 2.5,
+      "diamond_armor": 1.5,
+      "enter_nether": 4.0,
+      "find_fortress": 5.0,
+      "blaze_rod": 5.0,
+      "find_stronghold": 7.0,
+      "kill_dragon": 15.0
+    },
+    "pearl_reward": 5.0
+  },
+  "runtime_hints": {
+    "enabled": true,
+    "max_candidates": 3,
+    "stagnation_decisions": 6
+  }
+}

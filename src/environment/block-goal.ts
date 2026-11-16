@@ -1,4 +1,5 @@
 import pathfinder from 'mineflayer-pathfinder'
+import type { Block } from 'prismarine-block'
 import { Vec3 } from 'vec3'
 
 const { GoalLookAtBlock } = pathfinder.goals
@@ -15,7 +16,15 @@ export class GoalVisibleBlock extends GoalLookAtBlock {
       const face = center.clone()
       face[axis] += Math.sign(delta) * .5
       if (eye.distanceTo(face) > this.reach) continue
-      const hit = this.world.raycast(eye, face.minus(eye).normalize(), this.reach)
+      const hit = this.world.raycast(eye, face.minus(eye).normalize(), this.reach,
+        (block: Block, iter: { intersect(shapes: Block['shapes'], offset: Block['position']): unknown }) => {
+        // Levers, crops and similar selectable blocks have no collision
+        // shapes. Match their loaded target cell, as Mineflayer.canSeeBlock
+        // does, while retaining real shape occlusion for intervening blocks.
+        if (!block.shapes.length && block.position.x === this.pos.x &&
+            block.position.y === this.pos.y && block.position.z === this.pos.z) return true
+        return Boolean(iter.intersect(block.shapes, block.position))
+      })
       if (hit?.position.equals(this.pos)) return true
     }
     return false

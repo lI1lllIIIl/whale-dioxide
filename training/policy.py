@@ -271,6 +271,15 @@ class HFPolicy:
                 with self.model.disable_adapter():
                     ref = completion_logprobs(self.model, sample['prompt_ids'], sample['completion_ids']).cpu().tolist()
         # Publish only a complete score; a failed reference pass remains pending.
+        if 'behavior_logprobs' in sample:
+            import math
+            behavior = sample['behavior_logprobs']
+            if len(behavior) != len(old) or any(type(v) not in (int, float) or not math.isfinite(v) for v in behavior):
+                raise ValueError('Invalid recorded behavior likelihoods')
+            differences = [abs(a-b) for a,b in zip(old, behavior)]
+            sample['behavior_hf_logprob_difference'] = dict(max_abs=max(differences, default=0.),
+                mean_abs=sum(differences)/max(1,len(differences)))
+            old = list(behavior)
         sample.update(old_logprobs=old, reference_logprobs=ref, scoring_pending=False,
                       scoring_seconds=time.monotonic()-started)
         if values is not None:

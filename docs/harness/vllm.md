@@ -4,7 +4,7 @@
 
 多世界采样使用 `evaluation.world_concurrency`，引擎连续批处理容量使用 `evaluation.inference.max_num_seqs`，两者默认 1。增加容量复用同一组 9B+4B 引擎；一个世界超时只中止其 request。配置、策略版本屏障和 HF 通路边界见 [世界并行说明](world-concurrency.md)。
 
-这条入口只做冻结推理，不提供 optimizer、critic、reference likelihood 或训练采样。训练仍使用原 PyTorch/PEFT 环境。共享配置保留 `hf` 默认值；独立评估时显式选择 `vllm`，并使用隔离环境的 Python，避免把原训练解释器误当成 vLLM 环境。
+这条评估入口只做冻结推理，不提供 optimizer、critic 或 reference likelihood。Thinking PPO 可用独立的 `training.vllm_thinking` 入口，先完成 vLLM 世界采样并退出推理进程，再用 HF/PEFT 评分和优化，见 [分阶段训练说明](survival-fragments.md#vllm-采样与-hf-ppo-分阶段运行)。共享配置保留 `hf` 默认值；独立评估时显式选择 `vllm`，并使用隔离环境的 Python。
 
 ```sh
 source scripts/env.sh

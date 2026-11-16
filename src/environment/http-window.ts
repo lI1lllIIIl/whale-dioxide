@@ -193,7 +193,14 @@ async function apply(actions: AgentActions, window: Window, op: Body, signal: Ab
       } else {
         const targets = transferTargets(window.slots, stack, amount, ...dest)
         for (const target of targets) {
-          await moveSlots(game.slotPort(window, signal), stack.slot, target.slot, target.count, itemKey(stack), signal)
+          const furnace = put && section === sections.fuel && ['furnace', 'blast_furnace', 'smoker'].includes(type)
+            ? window as Furnace : null
+          const fuelBefore = furnace?.fuel ?? 0
+          // A working furnace can consume the inserted fuel before the next
+          // slot confirmation. Only its observed burn-start/refill permits
+          // one consumed item; ordinary storage still conserves exact counts.
+          await moveSlots(game.slotPort(window, signal), stack.slot, target.slot, target.count, itemKey(stack), signal,
+            furnace ? () => furnace.fuel > fuelBefore ? 1 : 0 : undefined)
           moved += target.count
         }
       }

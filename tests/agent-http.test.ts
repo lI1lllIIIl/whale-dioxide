@@ -81,6 +81,39 @@ test('hurt attribution uses projectile owner packets and never a nearby-hostile 
   assert.equal(events.read({ since: 0, limit: 20 }).events.find(event => event.type === 'death')?.dimension, 'the_nether')
 })
 
+test('repeated deaths preserve connection and the observable death event stream', async () => {
+  const bot = Object.assign(new EventEmitter(), {
+    entity: { id: 1, position: new Vec3(0, 64, 0), onGround: true },
+    inventory: { slots: Array(46).fill(null) }, health: 20, food: 20,
+    game: { dimension: 'overworld' }, time: {}, experience: {}, entities: {},
+    _client: new EventEmitter(), blockAt: () => null,
+  })
+  const controller = new AbortController()
+  let stopped = 0, disconnected = 0
+  const session = { bot, alive: true, ready: true, signal: controller.signal,
+    stop: () => { stopped++ }, disconnect: () => { disconnected++; controller.abort() },
+  } as unknown as MineflayerGame
+  const config = await readConfig('configs/text-smoke.json')
+  const { server } = createAgentHttpServer(config, () => {}, async () => session)
+  function request(method: string, path: string, body?: unknown): Promise<any> {
+    const incoming = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), {
+      method, url: `/api/v1/${path}`, headers: { host: '127.0.0.1:8080' },
+    })
+    return new Promise(resolve => server.emit('request', incoming, {
+      writeHead: () => {}, end: (text: string) => resolve(JSON.parse(text)),
+    }))
+  }
+  assert.equal((await request('POST', 'connect')).ok, true)
+  for (let i = 0; i < 3; i++) bot.emit('death')
+  assert.equal(disconnected, 0)
+  assert.equal(stopped, 1)
+  assert.equal(controller.signal.aborted, false)
+  assert.equal((await request('GET', 'status')).ok, true)
+  const stream = (await request('POST', 'events', { since: 0, limit: 20 })).result.events
+  assert.equal(stream.filter((event: any) => event.type === 'death').length, 3)
+  assert.equal(stream.some((event: any) => event.type === 'death_loop'), true)
+})
+
 test('Agent API routes visible block coordinates into dig and handles concurrent stop', async () => {
   const target = new Vec3(2, 64, 1)
   const buried = new Vec3(3, 64, 1)
@@ -274,7 +307,7 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.equal(sneaking, true)
   assert.equal((await request('GET', 'status')).payload.result.busy, null)
   assert.equal((await request('POST', 'disconnect')).payload.ok, true)
-  assert.equal((await request('POST', 'connect')).payload.error.code, 'reconnect_cooldown')
+  assert.equal((await request('POST', 'connect')).payload.ok, true)
 })
 
 // Offline block/inventory packets and pathfinder outcomes. No live server.
@@ -302,6 +335,18 @@ test('block approach accepts the visible overhead rollout log without moving', a
   const { actions, bot } = approachFixture(target)
   bot.pathfinder.goto = async () => { assert.fail('A visible log in reach needs no approach') }
   assert.equal((await actions.approachBlock(target, new AbortController().signal)).name, 'oak_log')
+})
+
+test('interaction approach accepts a collisionless lever and still rejects an intervening wall', async () => {
+  const target=new Vec3(2,64,0), feet=new Vec3(.5,64,.5)
+  for (const blocked of [false,true]) {
+    const {actions,bot}=approachFixture(target,feet,blocked ? [new Vec3(1,65,0)] : [])
+    const read=bot.world.getBlock
+    bot.world.getBlock=(point: Vec3) => point.floored().equals(target) ? {position:target,shapes:[]} : read(point)
+    if (blocked) await assert.rejects(actions.approachBlock(target,new AbortController().signal),
+      (error: unknown) => error instanceof ActionError && error.code==='path_not_found')
+    else await actions.approachBlock(target,new AbortController().signal)
+  }
 })
 
 test('block approach rejects occluded and distant targets even if canDigBlock would accept', async () => {
@@ -381,7 +426,7 @@ test('confirmed inventory pickup wins a path end error both before and after mov
     const result = await game.digAt(target, true, new AbortController().signal)
     assert.equal(result.dug, 'oak_log')
     assert.deepEqual(result.gained, { oak_log: 1 })
-    assert.equal(logs.find(entry => entry.type === 'navigation_started')?.data.range, 0)
+    assert.equal(logs.find(entry => entry.type === 'navigation_started')?.data.entity_id, 2)
   }
 })
 
@@ -409,6 +454,70 @@ test('movement ending without inventory evidence reports the confirmed dig and u
       return true
     })
   }
+})
+
+test('pickup pathfinder failures preserve their timeout/path category and confirmed dig', async () => {
+  for (const [name, code] of [['Timeout', 'timeout'], ['NoPath', 'path_not_found']]) {
+    const { game, bot, target } = digFixture()
+    bot.pathfinder.goto = async () => { throw Object.assign(new Error('Path search failed'), { name }) }
+    game.waitUntil = async () => { throw new ActionError('effect_unconfirmed', 'No pickup') }
+    await assert.rejects(game.digAt(target, true, new AbortController().signal), (error: unknown) => {
+      assert.ok(error instanceof ActionError)
+      assert.equal(error.code, code)
+      assert.equal((error.details as { dug: string }).dug, 'oak_log')
+      assert.equal((error.details as { incomplete_stage: string }).incomplete_stage, 'pickup')
+      return true
+    })
+  }
+})
+
+test('a low opening permits nearby pickup without entering the item cell or inventing a gain', async () => {
+  const { game, bot, target, inventory } = digFixture()
+  Object.assign(bot.entity, { onGround: true })
+  const originalBlockAt = bot.blockAt
+  Object.assign(bot, {
+    blockAt: (point: Vec3) => point.y === 63 ? { name: 'stone', boundingBox: 'block' } : originalBlockAt(),
+    lookAt: async () => {},
+    setControlState: (control: string, value: boolean) => {
+      if (control === 'forward' && value) inventory.oak_log = 1
+    },
+  })
+  Object.assign(bot.pathfinder, { setGoal: () => {}, goto: async () => { throw new Error('Item cell has no standing space') } })
+  const result = await game.digAt(target, true, new AbortController().signal)
+  assert.deepEqual(result.gained, { oak_log: 1 })
+  assert.deepEqual(bot.entity.position, new Vec3(1.5, 64, .5))
+})
+
+test('pickup follows the observed item when its initial cell changes', async () => {
+  const { game, bot, target, inventory } = digFixture()
+  bot.pathfinder.goto = async (goal?: any) => {
+    const drop = bot.entities[2]
+    drop.position = target.offset(2.5, .1, .5)
+    assert.equal(goal.hasChanged(), true)
+    assert.equal(goal.isEnd(drop.position.floored()), true)
+    inventory.oak_log = 1
+  }
+  const result = await game.digAt(target, true, new AbortController().signal)
+  assert.deepEqual(result.gained, { oak_log: 1 })
+})
+
+test('nearby placement excludes body overlap across a fractional block edge', async () => {
+  const entity = { position: new Vec3(.95, 64, .5), width: .6, height: 1.8 }
+  let selected: { x: number; y: number; z: number } | undefined
+  const game = Object.assign(Object.create(MineflayerGame.prototype), {
+    signal: new AbortController().signal,
+    bot: { entity, inventory: { items: () => [{ name: 'crafting_table', count: 1 }] },
+      blockAt: (p: Vec3) => p.y === 63 ? { name: 'stone', boundingBox: 'block' } : { name: 'air' } },
+    place: async (_name: string, reference: { x: number; y: number; z: number }) => {
+      selected = { ...reference, y: reference.y + 1 }
+      return { position: selected }
+    },
+  }) as MineflayerGame
+  await game.placeNearby('crafting_table', new AbortController().signal)
+  assert.ok(selected)
+  // Both x=0 and x=1 intersect the body at z=0; x=1 is the closest
+  // incorrectly accepted candidate when only the floored feet are excluded.
+  assert.ok(selected.z !== 0 || (selected.x !== 0 && selected.x !== 1))
 })
 
 test('pickup cancellation preserves partial effects through the scheduler and excludes later inventory changes', async () => {

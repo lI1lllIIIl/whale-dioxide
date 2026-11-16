@@ -4,6 +4,14 @@ Thinking/Task 可用的可选运行时知识与阶段提示、选择协议、开
 
 `python -m training.survival validate --config ...` 只检查配置和已保存身份，不加载模型或连接游戏。`train` 是显式实验入口；本次实现和离线验证不授权启动它。原有 Interrupt 实验继续保持暂停。
 
+## 死亡、重连和掉落恢复
+
+Agent HTTP 保持自动重生；短时间内多次死亡只记录 `death_loop`，不再断连或强制等待。`last_death` 包含死亡维度、位置、时间；死亡事件仍能读到物品时才附带数量。现代服务端可能在死亡包前清空客户端背包，因此缺少数量表示未知，不能当成没有掉落物。重生等待结束后才能形成下一次决策观察，旧生命绑定的动作仍会被拒绝。
+
+Python 客户端在已经连接过的 Minecraft 会话返回 `not_connected` 时尝试重连，不重置奖励/事件游标。只读操作可以重新读取；正在执行的动作以 `connection_lost` 返回，明确 `action_replayed=false`，避免重复合成或挖掘。HTTP 服务本身退出等基础设施故障仍会报错。取消只读观察或进度轮询会保留服务，允许截止后的最终状态读取。
+
+`recover_drops` 是模型可调用的有界动作，默认最多 60 秒，最多尝试 16 个已观察到的掉落实体。使用死亡地点的 xz 导航，再追踪实体，只有背包增量才能确认拾取；丢失总数未知时仍逐个拾取已观察掉落物，`missing`、`complete` 保持 null；没有观察到掉落物或跨维度时不会虚构恢复。遇到受伤/死亡立即交回控制。恢复提示建议尝试一次，遇到危险或无法到达时放弃取回并重建能力；控制器不自动替模型完成这个子任务。现有生存奖励仍按实际 advancement/拾取事件核算，不重奖死亡前已有的里程碑。
+
 ## 三个独立边界
 
 - **逻辑 Task**：Thinking 分配时由控制器创建唯一 `task_id`，保存原契约、累计决策数、时间预算、实际观察到的进度及近期工具结果。Task 主动交回或实际预算到期才结束；模型报告 success 不等于程序已验收成功。
@@ -169,14 +177,30 @@ Task PPO 保留既有环境进度奖励和片段更新时机，标记 `legacy_en
 
 `endpoint` 是用户提供的完整 Chat Completions URL，不从 provider 名称推断。`local_service` 要求配置 checkpoint SHA-256；该哈希是受信部署配置的声明，本实现未对运行中服务的权重做远程证明或实际校验。外部 API（例如 DeepSeek）使用 `kind=api`、明确的 `provider` 和 `model`，`checkpoint_sha256` 保持 null，不伪造本地 checkpoint。已知的精确版本填入 `model_version`；未给出就保留 null，并记录服务实际返回的 model、request ID 等元数据。`frozen=true` 表示本项目不会更新评审参数，不保证供应商可变别名永不变化。受信身份同时记录参数、prompt 哈希、协议和计数方法身份，服务响应不能设置或替换这些本地信任字段。
 
-API 密钥只从 `api_key_env` 指定的环境变量读取；配置、产物和错误日志不保存密钥，响应中意外回显同一密钥也会脱敏。连接禁用环境代理和重定向，不自动重试网络/HTTP/provider 协议错误。请求使用 `response_format={"type":"json_object"}`，模型只输出 `schema_version`、`episode_id`、`allocations`，由客户端添加受信 scorer 身份后调用同一严格核算器。JSON/分配校验失败可携带原输出与校验错误修正一次；第二次仍不合规就保留全部证据并停止，无选最高分、零分或启发式 fallback。
+API 密钥从 `api_key_env` 指定的环境变量或 `api_key_file` 指定的文件读取，两者互斥。文件仅在运行时读取并去除首尾空白，`~` 指执行主机用户的主目录；配置验证不读取密钥。配置、产物和错误日志不保存密钥，响应中意外回显同一密钥也会脱敏。DeepSeek 可用 `provider: "deepseek"`、`model: "deepseek-flash"`、`api_key_file: "~/.dsapi"`、`thinking: "disabled"`。连接禁用环境代理和重定向，不自动重试网络/HTTP/provider 协议错误。请求使用 `response_format={"type":"json_object"}`，模型只输出 `schema_version`、`episode_id`、`allocations`，由客户端添加受信 scorer 身份后调用同一严格核算器。JSON/分配校验失败可携带原输出与校验错误修正一次；第二次仍不合规就保留全部证据并停止，无选最高分、零分或启发式 fallback。
+
+### vLLM 采样与 HF PPO 分阶段运行
+
+`python3 -m training.vllm_thinking train --config configs/rl/survival-thinking-vllm-deepseek.json --output runs/<new-run>` 运行多轮 Thinking PPO。每轮先启动 vLLM 采集固定行为版本的多个完整自然世界，保留既有 completed-Task prefix；诊断 fragment 不计算或伪造 critic，也不能直接进入 PPO。所有世界关闭、推理进程退出后，下一进程调用外部奖励服务，加载同一版本的 HF actor/critic，补齐价值估计并更新 Thinking LoRA。Task 和 Interrupt 始终冻结，不在更新进程重复加载。
+
+PPO 使用 vLLM 实际返回的 sampled-token raw logprobs，HF 重算结果仅用来记录跨引擎数值差异。温度 1、top-p 1、top-k 0 保证未经过采样截断。每轮检查点供下一轮采样，保存优化器与 critic。单个世界失败会保留错误并明确排除，其他完整世界仍可更新；奖励评分失败会停止整批更新。`train --collection <finished-collection>` 可复用首轮已完成轨迹，保留源 manifest 的失败状态、哈希和排除记录，不改写历史。采样、评分和优化预算分别记录。示例使用 8 世界并行、每世界 900 秒、3 轮、`enforce_eager: false`；15 分钟指游戏采集窗口，不包含编译、评分和优化耗时。
+
+分阶段 vLLM 采集中的诊断 fragment 只用于保存记录，不冻结服务器、不暂停游戏计时，也不复用分片前的观察；下一请求重新观察正在运行的世界。900 秒为新模型动作的启动截止点：到点后不再启动新的生成，截止前已开始的 Thinking、Task 或 Interrupt 生成及其工具调用允许完成，末次状态和真实超出时长照常记录。Thinking 的末次交接会完成，但不会因此在截止后启动一轮新的 Task 生成；尚未正常结束的逻辑 Task 仍按既有规则排除出训练前缀。冻结评估采用同样的动作收尾语义。单次生成原有 110 秒上限、工具超时、外部取消及独立运行总期限仍然有效。
+
+模型可见的结构化观察、工具反馈与任务预算最多保留两位小数，整数值省略小数部分。等价的 `pos`/`position`、手持字段别名和已在实体汇总中出现的 `nearest_hostile` 回执只保留一份；实体按原始距离排序后才量化显示，重复实体记录不会增加计数，不同实体 ID 仍保持独立。当前状态已完整覆盖的 Task progress，以及已经出现在模式入口中的同一 Task contract，不重复发送。原始观察、控制器计时、条件核算、已生成的动作和原生 assistant 历史仍保留原值。
+
+奖励证据 `thinking-environment-evidence-v3` 使用相同的显示精度和实体汇总；大块重复地图与实体汇总通过同一 `facts` 表中的嵌套 `fact_id` 引用复用，每次出现的归属、顺序和时间仍然保留。地图的 origin/dimension 仍属于该地图，不能因图案相同而混淆不同地点。原始 UUID、证据/贡献 ID 和内部奖励核算记录保持不变；这些格式化变化不改变程序采用的贡献身份或奖励池。
 
 `training/reward_evidence.py` 采用固定字段投影：实际 Thinking 函数调用/契约、程序无效原因、Task 条件/结束记录、环境观察、工具结果及进度事件。`sample.raw`、assistant 推理文本、历史 messages、token ID、logprob、critic/value 等训练信息均不进入 RM；原始训练与审计产物仍完整保留。prompt 将契约、目标及环境内文本视为待评数据，不执行其中指令，不按自报成功或文字质量给分。完全相同的事实内容存入 `facts` 一次，其出现顺序、所属 Task/decision、调用 ID 与时间保留在引用旁；不做状态差分、地图增量、相似度合并或模型摘要。地图原点、维度、坐标契约、实际 legend 和 unknown 语义保留，地图相同字符不会抹去不同世界位置。
 
-评审窗口固定 131072 token，默认预留 8192 输出；初始评分和一次修正分别计入完整 prompt 与输出预留，不继承训练策略的 8192 总窗口。`token_counting.mode=local_tokenizer` 读取明确提供的本地 tokenizer/chat template（`local_files_only=true`，不下载），记录词表/模板文件哈希，精确计算该本地模板的 token 数并额外留出 `extra_input_tokens`；它不宣称知道供应商隐藏包装。
+本地评审服务保持 131072 token 窗口；API 使用明确配置的 `max_context_tokens`，DeepSeek 试验配置为 1048576。默认预留 8192 输出；初始评分和一次修正分别计入完整 prompt 与输出预留，不继承训练策略的总窗口。`token_counting.mode=local_tokenizer` 读取明确提供的本地 tokenizer/chat template（`local_files_only=true`，不下载），记录词表/模板文件哈希，精确计算该本地模板的 token 数并额外留出 `extra_input_tokens`；它不宣称知道供应商隐藏包装。
 
 用户已允许没有匹配 tokenizer 的 API 使用保守估算。API 可显式配置 `token_counting={"mode":"utf8_bytes_estimate","tokenizer_path":null,"extra_input_tokens":1024}`；当 `kind=api` 且未指定计数模式及 tokenizer 路径时，展开后的默认模式也是 `utf8_bytes_estimate`。规则为完整 messages 规范 JSON 的每个 UTF-8 字节计作一个估算输入 token，再加额外预留；中文等多字节内容也按实际字节计。该方法是保守规划估算，不是准确 tokenizer 计数或严格上界，服务端包装和分词可能使实际值不同。身份与每次审计明确记录模式、估算规则、字节数、预留和 `is_estimate=true`。选择本地 tokenizer 后若缺文件/路径，仍明确失败，不暗中换计数方法或下载文件；`local_service` 继续要求本地 tokenizer。
 
 若返回 usage，会保存其与本地模板计数或估算值的差异，并检查实际总量、prompt 加输出预留及实际输出上限。估算或本地计数加输出预留超过窗口、服务端 HTTP 上下文超限或实际 usage 越界，都会保留完整轨迹/输入/响应并停止评分；provider 错误不触发模型输出修正。初始请求与一次合法输出修正请求分别计数，不丢早期决策、不分段、不自动删证据或扩大窗口。
 
 当前只做 CPU 策略/游戏/计数 fixtures 和 loopback 假 HTTP 的协议、归因、128K 边界及失败产物验证。没有加载真实 reward model、连接外部模型 API、运行游戏或执行梯度更新；尚未验收 Qwen 或 DeepSeek 的实际评分质量与服务兼容性。
+
+`optimizer.completion_chunk_tokens` 控制 PPO 输出分块，默认 128，当前 9B 试验设为 1024。每块都重新计算完整因果前缀；增大分块减少重复计算，不改变 completion 归一化、决策 advantage 或首次分块上的 critic 对齐。它影响显存需求及 BF16 数值舍入，应按实际样本验证。
+
+2026-11-16 的独立 Minecraft 1.21.11 受控验收覆盖全部 21 个模型工具，以及死亡掉落拾取、断线重连、连续死亡与取消只读观察。测试通过管理员布置的隔离夹具验证工具行为，不作为模型自然生存能力证据；记录在 `runs/harness-audit-20261116/`。实测还修复了掉落实体移动后追旧位置、低矮开口取物、放置与机器人碰撞箱相交、燃料立即燃烧引起的槽位误报，以及无碰撞箱可交互方块的可见性判断。

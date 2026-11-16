@@ -272,10 +272,11 @@ def account_scores(request, scores):
             if any(evidence_owner(evidence[ref]) != owner_id for ref in refs):
                 raise ValueError('Milestone evidence belongs to another decision/task')
             contributions = [evidence[ref]['contribution_id'] for ref in refs]
-            if len(set(contributions)) != len(contributions) or allocated_contributions.intersection(contributions):
+            if len(set(contributions)) != len(contributions) or amount > 0 and allocated_contributions.intersection(contributions):
                 raise ValueError('Repeated contribution cannot receive milestone credit again')
-            allocated_contributions.update(contributions)
-            milestone_used.update(contributions)
+            if amount > 0:
+                allocated_contributions.update(contributions)
+                milestone_used.update(contributions)
             milestone_score += amount
         for item in allocation['process']:
             _fields(item, ('evidence_id', 'score'), 'process allocation')
@@ -283,10 +284,10 @@ def account_scores(request, scores):
             if not isinstance(identifier, str) or identifier not in evidence or evidence_owner(evidence[identifier]) != owner_id:
                 raise ValueError('Unknown process evidence ID or decision/task mapping')
             contribution = evidence[identifier]['contribution_id']
-            if contribution in process_used:
-                raise ValueError('Repeated contribution cannot receive process credit again')
-            process_used.add(contribution)
             amount = _number(item['score'], 'process allocation')
+            if amount > 0 and contribution in process_used:
+                raise ValueError('Repeated contribution cannot receive process credit again')
+            if amount > 0: process_used.add(contribution)
             process_total += amount; process_score += amount
         value = milestone_score + process_score
         if decision_mode:

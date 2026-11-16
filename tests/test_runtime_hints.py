@@ -138,13 +138,12 @@ for (const [output, [count, ingredients]] of Object.entries(input.recipes)) {
         worn = facts(state({'iron_pickaxe': 1}, durability=2))
         self.assertEqual(candidates(worn)[0], 'repair')
 
-    def test_unrewarded_advancement_is_history_not_present_capability(self):
+    def test_historical_advancement_is_not_present_capability(self):
         tracker = GameProgress()
         mine_stone = dict(id='minecraft:story/mine_stone', status='completed', completed_at=0)
         progress = tracker.update(dict(alive=True, dimension='overworld'), {}, [], [mine_stone], baseline=True)
-        self.assertNotIn('story/mine_stone', MILESTONES)
         self.assertEqual(progress['reward'], 0)
-        self.assertEqual(progress['completed'], [])
+        self.assertIn('cobblestone', progress['completed'])
         self.assertIn(mine_stone['id'], progress['actual_progress']['completed_advancements'])
         basis = facts(state(), progress)
         self.assertFalse(basis['pick_available'])

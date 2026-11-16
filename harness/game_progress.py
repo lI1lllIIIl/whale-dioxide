@@ -5,7 +5,8 @@ import time
 from .game_tools import point
 
 MILESTONES = {
-    'story/root': ('crafting_table', 1.), 'story/upgrade_tools': ('stone_pickaxe', 1.5),
+    'story/root': ('crafting_table', 1.), 'story/mine_stone': ('cobblestone', 1.),
+    'story/upgrade_tools': ('stone_pickaxe', 1.5),
     'story/iron_tools': ('iron_pickaxe', 2.5), 'story/obtain_armor': ('iron_armor', 2.5),
     'story/shiny_gear': ('diamond_armor', 1.5), 'nether/root': ('enter_nether', 4.),
     'nether/find_fortress': ('find_fortress', 5.), 'nether/obtain_blaze_rod': ('blaze_rod', 5.),

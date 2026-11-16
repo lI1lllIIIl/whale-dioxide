@@ -5,6 +5,7 @@ import { Vec3 } from 'vec3'
 import { ActionError } from '../runtime/errors.ts'
 import type { MineflayerGame } from './mineflayer.ts'
 import { GoalVisibleBlock } from './block-goal.ts'
+import { intersectsPlayerCell } from './placement.ts'
 import { arrowSolution, crossbowState } from './ranged.ts'
 import { effects, itemPayload, vehicle } from './http-observe.ts'
 import { air, badArgs, isObject, name, number, pos, position, round, type Body } from './http-values.ts'
@@ -207,8 +208,7 @@ export class AgentActions {
     }
     if (!support) throw new ActionError('path_not_found', 'No supporting face could be reached')
     const { point, face } = support
-    const feet = bot.entity.position.floored()
-    if (target.equals(vector(feet)) || target.equals(vector(feet).offset(0, 1, 0))) throw new ActionError('blocked_by_self', 'Bot occupies the destination')
+    if (intersectsPlayerCell(target, bot.entity)) throw new ActionError('blocked_by_self', 'Bot body overlaps the destination')
     bot.setControlState('sneak', true)
     try {
       await this.game.place(item, point, face, signal)

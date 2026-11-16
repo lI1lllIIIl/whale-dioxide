@@ -77,7 +77,8 @@ function countAt(port: SlotPort, slot: number, key: string) {
 }
 function total(port: SlotPort, key: string) { return port.slots().reduce((sum, item) => sum + (item && itemKey(item) === key ? item.count : 0), 0) }
 
-export async function moveSlots(port: SlotPort, source: number, target: number, count: number, key: string, signal: AbortSignal) {
+export async function moveSlots(port: SlotPort, source: number, target: number, count: number, key: string, signal: AbortSignal,
+                                consumed?: () => number) {
   signal.throwIfAborted()
   if (source === target) throw new ActionError('same_slot', 'Source and target must differ')
   const item = sourceItem(port, source, key), targetItem = port.slots()[target]
@@ -91,10 +92,13 @@ export async function moveSlots(port: SlotPort, source: number, target: number, 
   else for (let index = 0; index < count; index++) await click(target, 1)
   if (port.cursor()) await click(source, 0)
   await port.confirm(); signal.throwIfAborted()
-  if (port.cursor() || (beforeSource === count && port.slots()[source]) || countAt(port, source, key) !== beforeSource - count || countAt(port, target, key) !== beforeTarget + count || total(port, key) !== beforeTotal) {
+  const used = consumed?.() ?? 0
+  if (!Number.isInteger(used) || used < 0 || used > count || port.cursor() || (beforeSource === count && port.slots()[source]) ||
+      countAt(port, source, key) !== beforeSource - count || countAt(port, target, key) !== beforeTarget + count - used || total(port, key) !== beforeTotal - used) {
     throw new ActionError('effect_unconfirmed', 'Server slot state did not confirm the exact item transfer')
   }
-  return { source_slot: source, target_slot: target, moved: count, item: itemView(port.slots()[target]) }
+  return { source_slot: source, target_slot: target, moved: count, item: itemView(port.slots()[target]),
+    ...(used ? { consumed: used } : {}) }
 }
 
 export async function swapSlots(port: SlotPort, source: number, target: number, sourceKey: string, targetKey: string | null, signal: AbortSignal) {

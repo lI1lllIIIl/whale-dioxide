@@ -394,7 +394,7 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(game.closed)
         process.terminate.assert_called_once()
 
-    async def test_http_timeout_and_cancellation_reap_owned_service(self):
+    async def test_http_timeout_reaps_service_but_cancelled_observation_keeps_it_for_final_reads(self):
         from unittest.mock import AsyncMock
         for cancelled in (False, True):
             with tempfile.TemporaryDirectory() as directory:
@@ -415,6 +415,13 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
                     running.cancel()
                 with self.assertRaises(asyncio.CancelledError if cancelled else TransportError):
                     await running
+                if cancelled:
+                    self.assertFalse(game.closed)
+                    self.assertIsNone(process.returncode)
+                    self.assertFalse(stderr.closed)
+                    client.aclose.assert_not_awaited()
+                    game.connected = False
+                    await game.close()
                 self.assertTrue(game.closed)
                 self.assertIsNotNone(process.returncode)
                 self.assertTrue(stderr.closed)

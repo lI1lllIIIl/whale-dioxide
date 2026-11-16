@@ -79,7 +79,7 @@ class WorldCoordinatesTests(unittest.TestCase):
             self.assertNotIn('global_position',value['state'])
             self.assertEqual(value['state']['local_map'],old['local_map'])
             cow=next(group['cow']['nearest'][0] for group in value['state']['nearby_entities']['sectors'].values() if 'cow' in group)
-            self.assertEqual(cow['position'],dict(x=1.125,y=100.5,z=-2.25))
+            self.assertEqual(cow['position'],dict(x=1.12,y=100.5,z=-2.25))
             self.assertEqual(value['global_progress']['recovery'], recovery)
             self.assertEqual(value['memory']['containers'][0]['dimension'],'overworld')
             self.assertEqual(value['memory']['containers'][0]['position'],dict(x=50,y=100,z=-2))

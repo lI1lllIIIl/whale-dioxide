@@ -92,7 +92,6 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
   let scheduler: Scheduler | undefined
   let activeAction: string | null = null
   let actions: AgentActions | undefined
-  let lastDisconnected = -Infinity
   let postureBusy = false
   const events = new AgentEvents()
   const gameConfig = { ...config, runtime: { ...config.runtime, stop_on_damage: false, respawn_on_death: true } }
@@ -118,13 +117,6 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
     if (path === '/connect') {
       if (game && !game.signal.aborted) return { ok: true, already_connected: true }
       if (connecting || activeAction) throw new ActionError('busy', 'The previous operation is still running')
-      const now = Date.now()
-      if (events.cooldownUntil > now) throw new ActionError('death_loop_cooldown', 'Bot is cooling down after repeated deaths', {
-        cooldown_remaining_seconds: Math.ceil((events.cooldownUntil - now) / 1000),
-      })
-      if (lastDisconnected + 30_000 > now) throw new ActionError('reconnect_cooldown', 'Reconnect after 30 seconds', {
-        cooldown_remaining_seconds: Math.ceil((lastDisconnected + 30_000 - now) / 1000),
-      })
       disconnect()
       const controller = new AbortController()
       connecting = controller
@@ -136,8 +128,9 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
         }
         game = session
         actions = new AgentActions(session)
-        events.attach(session.bot, () => { if (game === session) disconnect() })
-        session.signal.addEventListener('abort', () => { lastDisconnected = Date.now() }, { once: true })
+        // Repeated deaths are game outcomes. Keep automatic respawn and the
+        // event stream alive so an owning rollout can observe/score them.
+        events.attach(session.bot, () => { if (game === session) session.stop() })
         scheduler = new Scheduler(() => session.stop(), () => session.disconnect(), log, config.runtime.cancellation_grace_ms)
         return { ok: true }
       } finally { connecting = undefined }

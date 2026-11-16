@@ -37,7 +37,8 @@ def world_model_interface():
     from .runtime_hints import contract as hint_contract
     root = Path(__file__).resolve().parents[1]
     sources = {}
-    for name in ('harness/model_coordinates.py', 'harness/game_tools.py', 'harness/game.py', 'harness/navigation_feedback.py'):
+    for name in ('harness/model_coordinates.py', 'harness/game_tools.py', 'harness/game.py', 'harness/navigation_feedback.py',
+                 'harness/presentation.py', 'harness/context.py', 'harness/entity_observation.py'):
         with (root/name).open('rb') as stream:
             sources[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
     return dict(coordinates=coordinate_contract(), tools=TOOLS,
@@ -142,7 +143,8 @@ class DecisionCoordinates:
                 else:
                     message['content'] = json.dumps(_public(content), ensure_ascii=False, separators=(',', ':'))
             messages.append(message)
-        return messages
+        from .presentation import compact_messages
+        return compact_messages(messages)
 
     def resolve_message(self, message):
         """Validate a dispatch copy and attach stale-action protection."""

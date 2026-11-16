@@ -64,7 +64,10 @@ def read_config(path):
     if data.get('role') == 'thinking':
         data['task_policy'] = read_policy(data['task_policy'])
     o = data['optimizer']
-    object_keys(o, 'learning_rate clip_range kl_beta epochs_per_group max_grad_norm', 'optimizer')
+    object_keys(o, 'learning_rate clip_range kl_beta epochs_per_group max_grad_norm'+
+                (' completion_chunk_tokens' if 'completion_chunk_tokens' in o else ''), 'optimizer')
+    if 'completion_chunk_tokens' in o:
+        bounded(o['completion_chunk_tokens'], 1, 2048, 'completion_chunk_tokens', True)
     for key, low, high in [('learning_rate', 1e-8, 1e-3), ('clip_range', .01, .5), ('kl_beta', 0, 1), ('max_grad_norm', .01, 10)]:
         bounded(o[key], low, high, key)
     bounded(o['epochs_per_group'], 1, 8 if data['schema_version'] == 2 else 1, 'epochs_per_group', True)
@@ -108,7 +111,7 @@ def read_policy(value):
     import re
     if not isinstance(p['revision'], str) or not re.fullmatch('[0-9a-f]{40}', p['revision']): raise ValueError('Pin a full model revision')
     local_path(p['model_dir'])
-    for key, low, high in [('max_context_tokens', 1024, 16384), ('max_new_tokens', 16, 2048), ('history_turns', 1, 12), ('lora_r', 1, 64), ('lora_alpha', 1, 128)]:
+    for key, low, high in [('max_context_tokens', 1024, 131072), ('max_new_tokens', 16, 2048), ('history_turns', 1, 12), ('lora_r', 1, 64), ('lora_alpha', 1, 128)]:
         bounded(p[key], low, high, key, True)
     if p['max_new_tokens'] >= p['max_context_tokens'] or p['quantization'] not in ['nf4', 'none']:
         raise ValueError('Invalid context or quantization setting')

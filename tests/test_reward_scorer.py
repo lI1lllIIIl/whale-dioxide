@@ -90,6 +90,22 @@ class RewardScorerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audit['status'], 'scored')
         self.assertEqual(account_scores(request, output)['scoring_status'], 'scored')
 
+    async def test_runtime_key_file_and_deepseek_options_do_not_expose_secret(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'key'; path.write_text('  file-only-test-secret\n')
+            config = backend_config(self.endpoint)
+            config.update(provider='deepseek', api_key_env=None, api_key_file=str(path), thinking='disabled')
+            # Dependency-free validation never opens the credential file.
+            with patch.object(Path, 'read_text', side_effect=AssertionError('credential read during validation')):
+                settings(config)
+            scorer = FrozenRewardScorer(config, counter=CounterFixture())
+            request = scoring_request(self.episode, config_fixture(), scorer)
+            await scorer.score(request)
+            self.assertEqual(self.requests[-1]['authorization'], 'Bearer file-only-test-secret')
+            self.assertEqual(self.requests[-1]['body']['thinking'], dict(type='disabled'))
+            self.assertNotIn('file-only-test-secret', json.dumps(scorer.last_audit))
+            self.assertNotIn('file-only-test-secret', json.dumps(scorer.identity))
+
     async def test_projection_omits_agent_reasoning_and_training_data_and_deduplicates_facts(self):
         episode = copy.deepcopy(self.episode)
         for step in episode['steps']:
@@ -245,6 +261,10 @@ class RewardScorerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_api_context_is_explicit_and_independent_of_local_128k_window(self):
+        self.assertEqual(settings(dict(kind='api',max_context_tokens=1048576))['max_context_tokens'],1048576)
+        with self.assertRaises(ValueError):settings(dict(kind='local_service',max_context_tokens=1048576))
+
     def test_missing_configuration_and_secret_fail_without_requests_or_policy_loading(self):
         with self.assertRaisesRegex(ValueError, 'Configure Step 3'): FrozenRewardScorer(None)
         config = backend_config('http://127.0.0.1:1/chat/completions')

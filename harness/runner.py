@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import json
 from .coordinates import COORDINATE_VERSION
+from .presentation import compact_messages
 from .context import ContextMemory, clean, compact_turn
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -352,6 +353,7 @@ async def _run(options, payload, runtime):
             raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
         if saved:
             messages, tools = copy.deepcopy(saved['messages']), copy.deepcopy(saved['tools'])
+        messages = compact_messages(messages)
         runtime.global_progress = copy.deepcopy(global_progress)
         runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools, observation=state))
         options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools),

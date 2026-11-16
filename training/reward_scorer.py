@@ -44,7 +44,9 @@ No coverage, path uniqueness or exploration algorithm is supplied. Do not invent
 Do not reward repeated observations, recovered resources or the same contribution twice. A
 contribution_id may be rewarded once, and cannot receive both milestone and process credit.
 Observation facts and tool outputs can show evidence without proving a new achievement. Facts are
-stored once in the facts table, referenced by fact_id. Occurrences preserve owner, order and timing.
+stored once in the facts table, referenced by fact_id. Large repeated observation sections can also
+be fact_id references; resolve them from the same table. Occurrences preserve owner, order and timing.
+Displayed numbers have at most two decimal places; this rounding does not itself prove progress.
 Map origin and dimension identify its world position; identical map characters at another origin
 do not mean the same location. Respect coordinates, map legend and unknown/unloaded cells.
 
@@ -57,7 +59,8 @@ unsupported credit. The server cannot supply or change the trusted scorer identi
 PROMPT_SHA256 = hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest()
 DEFAULTS = dict(id='frozen-thinking-reward', kind='local_service', provider='local',
     model='Qwen/Qwen3.5-35B-A3B', model_version=None, checkpoint_sha256=None,
-    endpoint=None, api_key_env=None, timeout_seconds=300, max_context_tokens=131072,
+    endpoint=None, api_key_env=None, api_key_file=None, thinking=None,
+    timeout_seconds=300, max_context_tokens=131072,
     max_output_tokens=8192, temperature=0., top_p=1., seed=None,
     token_counting=dict(mode=None, tokenizer_path=None, extra_input_tokens=1024))
 
@@ -87,7 +90,7 @@ def settings(value=None):
     for name in ('id', 'provider', 'model'):
         if not isinstance(result[name], str) or not result[name].strip(): raise ValueError('Invalid RM ' + name)
     if result['kind'] not in ('local_service', 'api'): raise ValueError('RM kind must be local_service or api')
-    for name in ('model_version', 'checkpoint_sha256', 'endpoint', 'api_key_env'):
+    for name in ('model_version', 'checkpoint_sha256', 'endpoint', 'api_key_env', 'api_key_file'):
         if result[name] is not None and (not isinstance(result[name], str) or not result[name].strip()):
             raise ValueError('Invalid RM ' + name)
     if result['checkpoint_sha256'] is not None and not re.fullmatch(r'[0-9a-f]{64}', result['checkpoint_sha256']):
@@ -96,6 +99,11 @@ def settings(value=None):
         raise ValueError('API RM cannot claim a local checkpoint SHA-256')
     if result['api_key_env'] is not None and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', result['api_key_env']):
         raise ValueError('RM api_key_env must name an environment variable')
+    if result['api_key_env'] and result['api_key_file']:
+        raise ValueError('Choose one RM api_key_env or api_key_file')
+    if result['thinking'] is not None and (result['provider'] != 'deepseek' or
+            result['thinking'] not in ('enabled', 'disabled')):
+        raise ValueError('RM thinking requires deepseek and enabled/disabled')
     if result['endpoint'] is not None:
         parsed = urlsplit(result['endpoint'])
         if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None or parsed.password is not None
@@ -105,7 +113,7 @@ def settings(value=None):
             raise ValueError('RM endpoint port is invalid')
     for name in ('timeout_seconds', 'max_context_tokens', 'max_output_tokens'):
         if type(result[name]) is not int or result[name] < 1: raise ValueError('Invalid RM ' + name)
-    if result['max_context_tokens'] != 131072:
+    if result['kind'] == 'local_service' and result['max_context_tokens'] != 131072:
         raise ValueError('This RM protocol uses the confirmed 128K context window')
     if result['max_output_tokens'] >= result['max_context_tokens']:
         raise ValueError('RM output reserve must fit its context window')
@@ -193,12 +201,19 @@ class FrozenRewardScorer:
                 counting['mode'] != 'local_tokenizer' or not counting['tokenizer_path']):
             raise ValueError('Configure RM token_counting with a matching local tokenizer before training')
         self.key = os.environ.get(c['api_key_env']) if c['api_key_env'] else None
+        if c['api_key_file']:
+            try:
+                self.key = Path(c['api_key_file']).expanduser().read_text(encoding='utf-8').strip()
+            except (OSError, ValueError, RuntimeError):
+                raise ValueError('Could not read RM api_key_file') from None
+            if not self.key: raise ValueError('RM api_key_file is empty')
         if c['api_key_env'] and not self.key: raise ValueError('RM API key environment variable is not set')
         if self.key and any(character in self.key for character in ('\r', '\n')):
-            raise ValueError('RM API key environment variable contains an invalid header value')
+            raise ValueError('RM API key contains an invalid header value')
         self.counter = counter if counter is not None else (
             EstimatedTokenCounter(counting) if counting['mode'] == 'utf8_bytes_estimate' else LocalTokenCounter(counting))
         self.parameters = dict(max_tokens=c['max_output_tokens'], temperature=c['temperature'], top_p=c['top_p'])
+        if c['thinking'] is not None: self.parameters['thinking'] = dict(type=c['thinking'])
         if c['seed'] is not None: self.parameters['seed'] = c['seed']
         identity = dict(id=c['id'], frozen=True, kind=c['kind'], provider=c['provider'], model=c['model'],
             model_version=c['model_version'], protocol=SCORER_PROTOCOL, prompt_sha256=PROMPT_SHA256,
@@ -247,7 +262,10 @@ class FrozenRewardScorer:
                     reserved_output_tokens=self.config['max_output_tokens'])
                 self.last_audit['attempts'].append(attempt)
                 if count['input_budget_tokens'] + self.config['max_output_tokens'] > self.config['max_context_tokens']:
-                    raise RewardScoringError('context_overflow', 'Deduplicated full evidence exceeds 128K including output reserve')
+                    basis = 'Conservative UTF-8 byte estimate' if count.get('is_estimate') else 'Local template token budget'
+                    raise RewardScoringError('context_overflow',
+                        f"{basis} ({count['input_budget_tokens']} input + {self.config['max_output_tokens']} output reserve) "
+                        f"exceeds configured {self.config['max_context_tokens']} context; request was not sent")
                 body = dict(model=self.config['model'], messages=messages, response_format=dict(type='json_object'),
                             stream=False, **self.parameters)
                 attempt['request'] = copy.deepcopy(body)

@@ -118,6 +118,8 @@ class GameClient:
 
     async def _observe(self):
         status = await self._request('GET', '/status')
+        if status.get('alive') is False:
+            status = await self._ready()
         inventory = await self._request('GET', '/inventory')
         scan = await self._post('/get_entities', radius=32)
         entities = scan['entities']
@@ -255,6 +257,25 @@ class GameClient:
             error.details = dict(interrupted_by='interrupt_manager')
             raise error
 
+    async def _dispatch(self, method, arguments):
+        if self.process is not None and self.process.returncode is not None:
+            raise TransportError('game_transport', 'Game HTTP service exited')
+        if method == 'spec':
+            return {'tools': TOOLS}
+        if method == 'connect':
+            await self._post('/connect')
+            self.connected = True
+            await self._ready()
+            await self._progress(baseline=True)
+            return {'observation': await self._observe()}
+        if method == 'observe':
+            return await self._observe()
+        if method == 'progress':
+            return await self._progress(**arguments)
+        if method == 'step':
+            return await self._step(**arguments)
+        raise ValueError('Unknown game operation')
+
     async def rpc(self, method, **arguments):
         async with self.lock:
             if self.closed:
@@ -264,24 +285,28 @@ class GameClient:
             if method == 'close':
                 return await self._close_locked()
             try:
-                if self.process is not None and self.process.returncode is not None:
-                    raise TransportError('game_transport', 'Game HTTP service exited')
-                if method == 'spec':
-                    return {'tools': TOOLS}
-                if method == 'connect':
+                try:
+                    return await self._dispatch(method, arguments)
+                except TransportError as error:
+                    if error.code != 'not_connected' or not self.connected or method not in ('observe', 'progress', 'step'):
+                        raise
+                    # The HTTP event stream survives a Minecraft disconnect.
+                    # Reconnect once without resetting advancement/death credit.
                     await self._post('/connect')
-                    self.connected = True
                     await self._ready()
-                    await self._progress(baseline=True)
-                    return {'observation': await self._observe()}
-                if method == 'observe':
-                    return await self._observe()
-                if method == 'progress':
-                    return await self._progress(**arguments)
-                if method == 'step':
-                    return await self._step(**arguments)
-                raise ValueError('Unknown game operation')
+                    if method == 'step':
+                        # Earlier calls in a composite action may have taken
+                        # effect. Never replay a mutation after reconnecting.
+                        return dict(call_id=arguments['call_id'], tool=arguments['tool'], status='failed',
+                            error=dict(code='connection_lost', message='Minecraft reconnected; observe and choose a new action',
+                                details=dict(reconnected=True, action_replayed=False)),
+                            started_at=stamped(), elapsed_ms=0)
+                    return await self._dispatch(method, arguments)
             except BaseException as error:
+                if isinstance(error, asyncio.CancelledError) and method in ('observe', 'progress', 'spec'):
+                    # Cancelling a read at a rollout deadline must not destroy
+                    # the service needed for final observation/progress polls.
+                    raise
                 # A failed transport may have delivered the mutation.
                 try:
                     if self.process is None and self.connected:

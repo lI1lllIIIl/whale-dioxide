@@ -56,6 +56,19 @@ test('partial moves conserve exact items and clear the cursor after server confi
   assert.equal(w.port.cursor(), null); assert.equal(w.confirmations(), 1)
 })
 
+test('fuel transfer accepts one immediately consumed item only with observed burning evidence', async () => {
+  for (const burning of [false, true]) {
+    const w = windowPort([stack(1, 2), null])
+    w.port.confirm = async () => { w.slots[1]!.count--; if (!w.slots[1]!.count) w.slots[1] = null }
+    const operation = moveSlots(w.port,0,1,1,itemKey(w.slots[0]!),signal(),() => burning ? 1 : 0)
+    if (burning) {
+      const result=await operation
+      assert.equal(result.moved,1);assert.equal(result.consumed,1)
+      assert.equal(w.slots[0]?.count,1);assert.equal(w.slots[1],null)
+    } else await assert.rejects(operation,(error: unknown) => error instanceof ActionError && error.code==='effect_unconfirmed')
+  }
+})
+
 test('stale identity, insufficient source and full/incompatible destination cannot send clicks', async () => {
   for (const [source, target, count, key] of [[stack(), null, 1, 'wrong'], [stack(), null, 11, itemKey(stack())],
     [stack(), stack(1, 64), 1, itemKey(stack())], [stack(), stack(2), 1, itemKey(stack())]] as const) {

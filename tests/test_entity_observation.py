@@ -65,14 +65,15 @@ class EntityObservationTests(unittest.IsolatedAsyncioTestCase):
         summary = model.state['nearby_entities']
         self.assertEqual(summary['count'], 85)
         self.assertEqual(summary['radius'], 32)
-        self.assertEqual(summary['origin'], ORIGIN)
+        self.assertEqual(summary['origin'], dict(x=.12, y=64, z=-.38))
         self.assertEqual(tuple(summary['sectors']), tuple(HEADINGS))
         self.assertEqual(sum(group['count'] for sector in summary['sectors'].values() for group in sector.values()), 85)
         for index, direction in enumerate(HEADINGS):
             group = summary['sectors'][direction]['skeleton']
             self.assertEqual(group['count'], 4 if direction == 'N' else 3)
             self.assertEqual([e['id'] for e in group['nearest']], [102 + 3 * index, 101 + 3 * index])
-            self.assertEqual(group['nearest'][0]['position'], dict(zip(('x', 'y', 'z'), raw[60 + 3 * index + 2]['pos'])))
+            self.assertEqual(group['nearest'][0]['position'], dict(zip(('x', 'y', 'z'),
+                [round(value, 2) for value in raw[60 + 3 * index + 2]['pos']])))
         self.assertEqual(summary['sectors']['E']['cow']['count'], 60)
         self.assertEqual(len(summary['sectors']['E']['cow']['nearest']), 2)
         self.assertEqual(state, original)

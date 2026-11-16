@@ -47,6 +47,7 @@ def tool(name, description, *, required=None, **parameters):
 TOOLS = [
     tool('observe', 'Read status, inventory and nearby entities.'),
     tool('inspect_inventory', 'Read inventory stacks, equipment, durability and available space.'),
+    tool('recover_drops', 'After respawn, try to retrieve items near the last recorded death in the current dimension. Uses bounded pathfinding and observed item entities, confirms inventory gains, and reports missing items. No teleport or item restoration. Stops on damage/death; abandon an unsafe route and rebuild.', required=[], timeout=integer(1000, 60000)),
     tool('inspect_block', 'Read the actual registry name and properties of one block at an integer world xyz position.', position=POSITION),
     tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Returns absolute world block positions for inspection, digging or interaction; these are not player feet destinations. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
     tool('navigate', 'Move the player feet within distance 1 of an integer world destination via the pathfinder. Provide xyz for a 3D feet goal, or omit y for a horizontal xz goal at any height. A block position from find_blocks is not a standing position. Use dig_block, collect_blocks or interact to approach block targets. Horizontal arrival does not confirm dig/interact reach or item pickup.',
@@ -153,6 +154,9 @@ async def execute(game, name, args):
         return await game._observe()
     if name == 'inspect_inventory':
         return await game._request('GET', '/inventory')
+    if name == 'recover_drops':
+        from .recovery import recover_drops
+        return await recover_drops(game, args.get('timeout', 60000))
     if name == 'inspect_block':
         result = await post('/get_block', pos=coords(args['position']))
         return {**result, 'position': point(result['pos'])}

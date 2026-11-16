@@ -15,6 +15,7 @@ from harness.coordinates import COORDINATE_VERSION, coordinate_contract
 from harness.model_coordinates import model_request, resolve_model_message
 from harness.task_conditions import evaluate_conditions, payload_conditions
 from harness.runtime_hints import RuntimeHints, CONTEXT_CHARS
+from harness.presentation import compact_messages
 from .interface import model_tools
 
 
@@ -189,7 +190,7 @@ class TaskLifecycle:
                 else: value.pop('runtime_hints', None)
                 message['content'] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
                 break
-        if not task: return messages
+        if not task: return compact_messages(messages)
         for message in reversed(messages):
             if message['role'] != 'user': continue
             try: value = json.loads(message['content'])
@@ -230,7 +231,7 @@ class TaskLifecycle:
                     seconds_remaining=max(0., task['max_seconds']-(self.clock.now()-task['started_game_seconds'])))
                 message['content'] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
                 break
-        return messages
+        return compact_messages(messages)
 
     def record(self, result):
         if self.current and self.current['status'] in ('active', 'suspended'):
@@ -240,7 +241,8 @@ class TaskLifecycle:
 class FragmentCollector:
     def __init__(self, options, policies, mode, goal, interface_sha256, *, decisions=8,
                  world_id='natural-survival', seed=0, task_max_decisions=64, task_max_seconds=600,
-                 stop=None, pause=None, clock=None, generation_budget=None):
+                 stop=None, pause=None, clock=None, generation_budget=None, defer_behavior_scoring=False,
+                 pause_between_fragments=True, finish_action_after_time_budget=False):
         self.options, self.policies, self.mode = options, policies, Mode(mode)
         if self.mode not in (Mode.TASK, Mode.THINKING) or type(decisions) is not int or decisions < 1:
             raise ValueError('Collect Task or Thinking fragments with a positive decision limit')
@@ -256,6 +258,11 @@ class FragmentCollector:
         self.runtime = HarnessState()
         self.stop, self.pause = stop or (lambda: None), pause
         self.generation_budget = generation_budget or (lambda: 110)
+        if defer_behavior_scoring and self.mode != Mode.THINKING:
+            raise ValueError('Deferred boundary scoring requires terminal Thinking prefix collection')
+        self.defer_behavior_scoring = defer_behavior_scoring
+        self.pause_between_fragments = pause_between_fragments
+        self.finish_action_after_time_budget = finish_action_after_time_budget
         self.reward, self.observation, self.progress = 0., None, None
         self.fragment, self.index, self.sample_index = None, 0, 0
         self.world_episode_id = uuid.uuid4().hex
@@ -395,11 +402,13 @@ class FragmentCollector:
             game_seconds=(self.clock.now() if game_seconds is None else game_seconds)-previous['game_seconds_before'])
 
     async def _boundary(self, messages, tools, *, terminal, reason):
-        # Freeze before the final reward poll and bootstrap. Re-render the fresh
-        # observation in the exact request retained for continuation.
-        if self.options.interrupts: await self.options.interrupts.suspend()
-        if self.pause: await self.pause()
-        self.clock.pause()
+        # Online updates need a frozen bootstrap/continuation request. Phased
+        # collection only writes diagnostics here; its world and clock keep
+        # running while the caller persists the fragment.
+        if self.pause_between_fragments:
+            if self.options.interrupts: await self.options.interrupts.suspend()
+            if self.pause: await self.pause()
+            self.clock.pause()
         observer = self.options.modes[Mode(self.runtime.pending_request['mode'])].observe
         if observer: self.observation = await observer()
         await self.read_progress()
@@ -423,13 +432,18 @@ class FragmentCollector:
         self._finish_previous(terminal=terminal, reason=reason)
         # Score complete accepted samples while the world is frozen, before
         # changing the behavior policy version. Interrupt/frozen peers stay out.
-        for step in self.fragment['steps']:
-            if step['sample'].get('scoring_pending'):
-                await model_operation(self.policies[self.mode].score_sample, step['sample'])
+        if not self.defer_behavior_scoring:
+            for step in self.fragment['steps']:
+                if step['sample'].get('scoring_pending'):
+                    await model_operation(self.policies[self.mode].score_sample, step['sample'])
         if self.fragment['steps']:
             self.fragment['steps'][-1]['transition']['truncated'] = not terminal
         bootstrap = 0.
-        if not terminal:
+        if not terminal and self.defer_behavior_scoring:
+            # This diagnostic fragment cannot enter PPO. The retained Thinking
+            # prefix is terminal and receives its real critic scores after play.
+            bootstrap = None
+        elif not terminal:
             policy = self.policies[self.mode]
             model_messages = messages
             if self.options.coordinate_binding:
@@ -452,6 +466,10 @@ class FragmentCollector:
         self.base_log('training_fragment_boundary', dict(index=self.index, mode=self.mode.value,
             task_id=self.fragment.get('logical_task_id'), reason=reason, terminal=terminal,
             decisions=len(self.fragment['steps']), policy_version=self.fragment['policy_version']))
+        if not self.pause_between_fragments:
+            # No paused state to replay: observe the live world on the next
+            # request instead of reusing a snapshot from before the file write.
+            self.runtime.pending_request = None
         raise FragmentBoundary()
 
     def _task_context(self, messages):
@@ -506,11 +524,12 @@ class FragmentCollector:
         else:
             sample = policy.sample(ids, model_tools(tools), sample_seed,
                 reference=False, max_time=self.generation_budget())
-        # Preserve the provider output even when the collection deadline won
-        # the race with generation. Such a reply was never a model decision.
+        # The phased world's play window admits new actions; it does not cancel
+        # a generation already admitted before the cutoff. Hard run limits and
+        # cancellation still revoke replies before dispatch.
         self.base_log('generation', dict(coordinate_version=COORDINATE_VERSION, coordinate_space='world', mode=mode.value, sample=sample, task_id=task['task_id'] if task else None))
         stop = self.stop()
-        if stop:
+        if stop and not (stop == 'world_time_budget' and self.finish_action_after_time_budget):
             self.base_log('generation_discarded', dict(policy_version=sample['policy_version'],
                 sampling_seed=sample.get('sampling_seed'), reason=stop, eligible_for_update=False))
             self.world_done, self.stop_reason = True, stop

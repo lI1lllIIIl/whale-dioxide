@@ -1,4 +1,4 @@
-"""Frozen vLLM sampling for the survival harness; no optimizer or training state."""
+"""vLLM sampling for the survival harness; optimization uses a separate HF phase."""
 import asyncio
 import copy
 import hashlib
@@ -75,12 +75,14 @@ async def finish_cleanup(task):
 
 class VLLMPolicy:
     trainable = False
+    record_logprobs = False
     # Keep the exact existing native chat template and context-budget check.
     encode = HFPolicy.encode
 
     def __init__(self, config, tokenizer, engine, *, thinking=False, adapter=None, saved=None, metadata=None, log=None):
         self.config, self.tokenizer, self.engine = config, tokenizer, engine
         self.enable_thinking, self.adapter = thinking, adapter
+        self.record_logprobs = False
         self.version = saved['policy_version'] if saved else 0
         directory = local_path(config['model_dir'])
         generation_file = directory/'generation_config.json'
@@ -99,12 +101,13 @@ class VLLMPolicy:
 
     async def sample_async(self, prompt_ids, tools, seed, reference=False, max_time=110, *, defer_scoring=True):
         if reference or not defer_scoring:
-            raise ValueError('vLLM backend currently supports frozen evaluation only')
+            raise ValueError('vLLM sampling defers behavior/critic scoring to the HF phase')
         from vllm import SamplingParams
         request_id = uuid.uuid4().hex
         params = SamplingParams(temperature=self.config['temperature'], top_p=self.config['top_p'],
             top_k=self.config['top_k'] or -1, repetition_penalty=1., seed=seed,
-            max_tokens=self.config['max_new_tokens'], stop_token_ids=self.stop_ids)
+            max_tokens=self.config['max_new_tokens'], stop_token_ids=self.stop_ids,
+            logprobs=0 if self.record_logprobs else None)
         started = time.monotonic()
         latest, first_token = None, None
 
@@ -145,6 +148,12 @@ class VLLMPolicy:
             error = str(caught); message = dict(role='assistant', content=text)
         elapsed = time.monotonic()-started
         engine_finish_reason = latest.outputs[0].finish_reason if latest else None
+        behavior = None
+        if self.record_logprobs:
+            entries = latest.outputs[0].logprobs if latest else []
+            behavior = [float(entry[token].logprob) for token, entry in zip(ids, entries)]
+            if len(behavior) != len(ids) or any(not math.isfinite(v) for v in behavior):
+                raise ValueError('Incomplete vLLM behavior logprobs')
         return dict(policy_version=self.version, prompt_ids=prompt_ids, completion_ids=ids,
             completion_mask=[1]*len(ids), old_logprobs=None, reference_logprobs=None,
             scoring_pending=True, reference_requested=False, scoring_seconds=None,
@@ -153,7 +162,7 @@ class VLLMPolicy:
             generation_seconds=elapsed, inference_seconds=elapsed, first_token_seconds=first_token,
             finish_reason='time_limit' if timed_out else engine_finish_reason,
             engine_finish_reason=engine_finish_reason,
-            backend='vllm')
+            backend='vllm', **(dict(behavior_logprobs=behavior) if self.record_logprobs else {}))
 
 
 class VLLMPolicies:

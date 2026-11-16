@@ -1,5 +1,6 @@
 """Offline control/race tests with explicit model and HTTP doubles, no game/GPU."""
 import asyncio
+import gc
 import json
 import threading
 import time
@@ -196,6 +197,24 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AsyncPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancellation_racing_a_completed_model_error_leaves_no_unretrieved_exception(self):
+        loop=asyncio.get_running_loop();unhandled=[]
+        previous=loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop,context:unhandled.append(context))
+        try:
+            async def exercise():
+                owner=asyncio.current_task()
+                async def completed():
+                    loop.call_soon(owner.cancel)
+                    raise RuntimeError('model reached its world boundary')
+                await manager().guard(completed,mode=Mode.TASK,phase='generation')
+            running=asyncio.create_task(exercise())
+            with self.assertRaises(asyncio.CancelledError):await running
+            del running
+            gc.collect();await asyncio.sleep(0)
+            self.assertEqual(unhandled,[])
+        finally:loop.set_exception_handler(previous)
+
     async def test_cancelling_waiter_joins_the_real_worker_thread(self):
         # Exercise the actual HF async wrapper with a CPU worker double. This
         # checks ownership/cancellation, not Transformers or model quality.

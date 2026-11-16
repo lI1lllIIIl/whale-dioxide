@@ -60,6 +60,9 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
     if not policy.trainable: raise ValueError('Policy was loaded as frozen')
     epochs = settings['epochs_per_group']
     if type(epochs) is not int or not 1 <= epochs <= 8: raise ValueError('Invalid update epoch count')
+    chunk_tokens = settings.get('completion_chunk_tokens', 128)
+    if type(chunk_tokens) is not int or chunk_tokens < 1:
+        raise ValueError('completion_chunk_tokens must be a positive integer')
     targets = None
     if algorithm['name'] == 'grpo':
         advantages = group_advantages([episode['reward'] for episode in episodes])
@@ -109,8 +112,8 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
                         # Score long reasoning completions in bounded logit chunks.
                         # Each chunk still recomputes its complete causal prefix,
                         # so this changes peak memory rather than the objective.
-                        for start in range(0, n, 128):
-                            end = min(n, start+128)
+                        for start in range(0, n, chunk_tokens):
+                            end = min(n, start+chunk_tokens)
                             chunk = sample['completion_ids'][start:end]
                             prompt = sample['prompt_ids'] + sample['completion_ids'][:start]
                             new, values = completion_statistics(policy.model, prompt, chunk,
