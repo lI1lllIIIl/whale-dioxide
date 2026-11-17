@@ -11,6 +11,7 @@ import uuid
 from harness.runner import ControllerTransition, HarnessError, HarnessState, Mode, run_harness
 from training.config import ROOT, local_path
 from training.fragments import GameClock, TaskLifecycle
+from training.generation import output_error, normalize_finish
 from training.interface import model_tools
 from training.policy import HFPolicy
 from training.survival import SurvivalWorld, interface, prepare_server
@@ -49,6 +50,20 @@ def evaluation_config(c, checkpoints):
         checkpoints=copy.deepcopy(checkpoints))
     for role in ('task','thinking','interrupt'):
         result[role+'_adapter'] = str(Path(checkpoints[role])/'adapter') if checkpoints[role] else None
+    return result
+
+
+def thinking_evaluation_config(training, checkpoint):
+    """Translate the phased experiment's eval split to the frozen harness."""
+    if training.get('split') != 'eval' or not checkpoint:
+        raise ValueError('Frozen Thinking evaluation requires split=eval and the final checkpoint')
+    result = copy.deepcopy(training)
+    result.update(role='survival-evaluation', policy=copy.deepcopy(training['task_policy']),
+        thinking_policy=copy.deepcopy(training['policy']), thinking_adapter=str(local_path(checkpoint)/'adapter'),
+        checkpoints=dict(thinking=checkpoint, task=None, interrupt=None),
+        world_seeds=list(range(training['world_seed_start'], training['world_seed_start']+training['max_worlds'])))
+    for role in ('task', 'interrupt'): result.setdefault(role+'_adapter', None)
+    validate_evaluation(result)
     return result
 
 
@@ -116,7 +131,7 @@ class FrozenRollout:
 
     async def complete(self, mode, messages, tools):
         self.task_decision = None
-        self.tasks.observe(self.runtime.pending_request['observation'])
+        await self.tasks.observe(self.runtime.pending_request['observation'])
         if self.progress and 'kill_dragon' in self.progress.get('completed',[]):
             raise EvaluationBoundary('kill_dragon')
         self.check_time_budget()
@@ -125,11 +140,13 @@ class FrozenRollout:
         task = self.tasks.current
         if mode == Mode.TASK and task and task.get('end_kind') == 'death':
             raise ControllerTransition(Mode.THINKING, None, 'task_death')
+        if mode == Mode.TASK and task and task['condition_assessment'].get('reason')=='invalid_task_conditions':
+            raise ControllerTransition(Mode.THINKING,None,'invalid_task_conditions')
         if mode == Mode.TASK and self.tasks.expired():
             raise ControllerTransition(Mode.THINKING,None,'task_budget_expired')
         if mode == Mode.TASK and self.tasks.hints.invalidated:
             raise ControllerTransition(Mode.THINKING,None,self.tasks.hints.invalidated)
-        messages = self.tasks.context(messages, mode, session=self.runtime.sessions.get(mode))
+        messages = await self.tasks.context(messages, mode, session=self.runtime.sessions.get(mode))
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
         decision, model_messages = None, messages
         if self.options.coordinate_binding:
@@ -147,23 +164,16 @@ class FrozenRollout:
             observation = self.runtime.pending_request['observation']
             task['progress'] = {k:copy.deepcopy(observation[k]) for k in ('inventory','position','health','dimension')
                                 if k in observation}
+        normalize_finish(sample)
         self.base_log('generation',dict(coordinate_version=COORDINATE_VERSION,coordinate_space='world',mode=mode.value,sample=sample,eligible_for_update=False,
             task_id=task['task_id'] if task else None))
         self.check_time_budget(include_episode=False)
-        if (sample['parse_error'] or not sample['message'].get('tool_calls')
-                or sample.get('backend') == 'api' and sample.get('finish_reason') in ('length', 'time_limit')):
-            reason = sample.get('finish_reason')
-            code = {'length':'generation_token_limit', 'time_limit':'generation_time_limit'}.get(
-                reason, 'invalid_model_output')
-            message = ('Generation stopped at the output token limit. No action was executed.' if code == 'generation_token_limit' else
-                       'Generation reached its time limit. No action was executed.' if code == 'generation_time_limit' else
-                       'Emit one complete function call. No action was executed; '+
-                       (sample['parse_error'] or 'Generation ended without a function call.'))
-            error = HarnessError(code, message)
-            error.details = dict(finish_reason=reason, engine_finish_reason=sample.get('engine_finish_reason'),
-                                 parse_error=sample['parse_error'], completion_tokens=(sample.get('usage') or {}).get('completion_tokens')
-                                     if sample.get('backend') == 'api' else len(sample.get('completion_ids', [])),
-                                 generation_seconds=sample.get('generation_seconds'))
+        error = output_error(sample)
+        if error:
+            if error.code in ('generation_revoked', 'world_time_budget', 'generation_failure'):
+                self.task_decision = None
+                if error.code != 'world_time_budget': raise error
+                raise EvaluationBoundary(error.code)
             if sample.get('native_message'):
                 # A rejected generation is retained as provider history, never
                 # resolved or dispatched as a world action.
@@ -360,9 +370,15 @@ def main():
     p.add_argument('--config',required=True)
     p.add_argument('--set',dest='overrides',action='append',default=[])
     p.add_argument('--output')
+    p.add_argument('--thinking-experiment', action='store_true')
     args=p.parse_args()
-    shared=load_config(args.config,args.overrides,for_evaluation=True)
-    c=evaluation_config(shared,{r:e['checkpoint'] for r,e in shared['roles'].items()})
+    if args.thinking_experiment:
+        if args.overrides: raise ValueError('Thinking experiment uses its saved configuration')
+        source = json.loads(Path(args.config).read_text())
+        c = thinking_evaluation_config(source, source.get('initial_checkpoint'))
+    else:
+        shared=load_config(args.config,args.overrides,for_evaluation=True)
+        c=evaluation_config(shared,{r:e['checkpoint'] for r,e in shared['roles'].items()})
     if args.command=='validate':
         print(json.dumps(dict(valid=True,config=c,interface=interface(c)),indent=2)); return
     if not args.output: raise ValueError('--output is required')

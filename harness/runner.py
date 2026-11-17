@@ -176,12 +176,6 @@ class HarnessState:
 
 
 def entry_messages(options, entry):
-    if entry.target == Mode.TASK:
-        from .task_conditions import payload_conditions
-        try:
-            payload_conditions(entry.payload)
-        except ValueError as error:
-            raise HarnessError('invalid_task_conditions', str(error)) from error
     if options.validate_entry:
         options.validate_entry(entry)
     messages = options.format_entry(entry)
@@ -286,8 +280,11 @@ def reenter_session(session, delivered, payload):
     session.entry_payload = payload
 
 
-def controller_switch(options, runtime, source, target, payload, reason, turn):
+async def controller_switch(options, runtime, source, target, payload, reason, turn):
     """Commit a controller transition without an invented assistant sample."""
+    if target == Mode.TASK:
+        from .task_conditions import normalize_task_payload
+        payload=await asyncio.to_thread(normalize_task_payload,payload)
     entry = options.prepare_entry(Entry(source, target, payload), reason)
     delivered = entry_messages(options.modes[target], entry)
     if target in runtime.sessions and target != Mode.INTERRUPT:
@@ -314,7 +311,7 @@ async def enter_interrupt(options, runtime, source, interruption, turn):
     state = await observe() if observe else {}
     payload = manager.enter(source, state, phase=interruption.phase, result=interruption.result,
                             fallback_context=source_context(runtime, source))
-    try: controller_switch(options, runtime, source, Mode.INTERRUPT, payload, 'event_interrupt', turn)
+    try: await controller_switch(options, runtime, source, Mode.INTERRUPT, payload, 'event_interrupt', turn)
     except BaseException:
         manager.abort_entry()
         raise
@@ -325,6 +322,9 @@ async def _run(options, payload, runtime):
     manager = options.interrupts
     machine = StateMachine(runtime.mode or options.initial_mode)
     if runtime.mode is None:
+        if machine.mode == Mode.TASK:
+            from .task_conditions import normalize_task_payload
+            payload=await asyncio.to_thread(normalize_task_payload,payload)
         runtime.mode = machine.mode
         runtime.sessions[machine.mode] = Session(entry_messages(options.modes[machine.mode], Entry(None, machine.mode, payload)),
                                                entry_payload=payload)
@@ -382,7 +382,7 @@ async def _run(options, payload, runtime):
             continue
         except ControllerTransition as handoff:
             target = machine.check(handoff.target)
-            controller_switch(options, runtime, mode, target, handoff.payload, handoff.reason, turn)
+            await controller_switch(options, runtime, mode, target, handoff.payload, handoff.reason, turn)
             machine.switch(target)
             switches = runtime.switches
             continue
@@ -468,15 +468,25 @@ async def _run(options, payload, runtime):
                     payload_chars = call.get('_coordinate_frame', {}).get('payload_chars')
                     payload = args.get('payload')
                     if isinstance(payload, dict):
-                        if mode == Mode.THINKING and args.get('mode') == Mode.TASK.value:
-                            from .task_conditions import validate_task_handoff
-                            payload = validate_task_handoff(payload, dimension=state.get('dimension'))
                         payload = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
                     if set(args) != {'mode', 'payload'} or not isinstance(args['mode'], str) or not (
                             payload is None or isinstance(payload, str)
                             and (len(payload) if payload_chars is None else payload_chars) <= 8192):
                         raise HarnessError('invalid_arguments', 'Expected mode and an object, string or null payload (at most 8192 characters)')
                     target = machine.check(args['mode'])
+                    # Managed Interrupt returns use the controller's saved
+                    # contract. Validate new Task entries before the final
+                    # interrupt check so no await splits check from commit.
+                    if target == Mode.TASK and not (manager and mode == Mode.INTERRUPT):
+                        from .task_conditions import normalize_task_payload
+                        try:
+                            payload=await asyncio.to_thread(normalize_task_payload,payload,
+                                structured=mode == Mode.THINKING and (options.coordinate_binding or '_coordinate_frame' in call or isinstance(args['payload'],dict)),
+                                dimension=state.get('dimension') if isinstance(state,dict) else None,observation=state)
+                        except ValueError as error: raise HarnessError('invalid_task_conditions',str(error)) from error
+                        if manager and manager.check(mode):
+                            await manager._stop()
+                            raise InterruptRequested('dispatch')
                     if manager and target == Mode.INTERRUPT:
                         await manager._stop()
                         fresh = await options.modes[Mode.INTERRUPT].observe() if options.modes[Mode.INTERRUPT].observe else {}
@@ -511,10 +521,9 @@ async def _run(options, payload, runtime):
                     status='cancelled', error=dict(code='interrupted', message='Interrupted before dispatch'))
             except TransportError:
                 raise
-            except Exception as error:
+            except HarnessError as error:
                 result = {'call_id': call['id'], 'tool': call['function']['name'], 'status': 'failed',
-                          'error': {'code': getattr(error, 'code', 'invalid_arguments' if isinstance(error, json.JSONDecodeError) else 'execution_error'),
-                                    'message': str(error)}}
+                          'error': {'code': error.code, 'message': str(error)}}
             # A managed switch is committed without yielding after its final
             # event/quiet-window check; a new event cannot slip into this gap.
             if not (manager and entry): await checkpoint()

@@ -52,6 +52,8 @@ async def run(config_path, payload, output):
             (directory/'config.json').write_text(json.dumps(snapshot, indent=2, ensure_ascii=False)+'\n')
             if config.get('interrupts', {}).get('enabled'):
                 for model in models.values(): await model.prepare_cancellation()
+            from .native_item_predicates import prepare
+            await prepare()
             game = await GameClient.start(environment_path, directory/'game-events.jsonl', timeout=max(
                 environment['runtime']['connect_timeout_ms'], environment['runtime']['tool_timeout_ms'])/1000 + 10,
                 local_map=config['local_map'])

@@ -3,7 +3,7 @@ import copy
 import json
 import math
 from .entity_observation import summarize_entities
-from .presentation import compact_data, redundant_fields
+from .presentation import compact_data, redundant_fields, model_data
 
 CONTEXT_VERSION = 'private-facts-navigation-feedback-v5'
 RUNTIME_FIELDS = {'observed_at', 'started_at', 'elapsed_ms', 'call_id', 'tick'}
@@ -12,7 +12,7 @@ READ_ONLY = {'observe', 'inspect_inventory', 'inspect_block', 'inspect_container
 
 def clean(value):
     if isinstance(value, dict):
-        value = summarize_entities(value)
+        value = summarize_entities(model_data(value))
         return redundant_fields({k: clean(v) for k, v in value.items() if k not in RUNTIME_FIELDS})
     if isinstance(value, list):
         return [clean(v) for v in value]

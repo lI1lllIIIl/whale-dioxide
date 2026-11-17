@@ -1,3 +1,4 @@
+import { ItemTags } from './item-components.ts'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import mineflayer, { type Bot, type EquipmentDestination } from 'mineflayer'
@@ -33,6 +34,7 @@ export class MineflayerGame implements GamePort {
   life = new AbortController()
   progress = new GlobalProgressTracker()
   advancements = new AgentAdvancements()
+  itemTags = new ItemTags()
   known = new Map<string, { dimension: string; position: Position }>()
   log: Log
   radius: number
@@ -46,6 +48,7 @@ export class MineflayerGame implements GamePort {
     })
     const bot = this.bot
     bot.loadPlugin(pathfinderPlugin.pathfinder)
+    bot._client.on('tags', packet => this.itemTags.update(packet, bot.registry))
     bot.on('physicsTick', () => { this.ticks++ })
     const abort = (code: string, message: string) => {
       this.log('environment_event', { code, message, tick: this.ticks })

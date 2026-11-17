@@ -111,7 +111,10 @@ class GameProgress:
             if event['type'] == 'death':
                 settle('next_death')
                 self.deaths += 1
-                changes.append(dict(kind='death', component='base', death=self.deaths, reward=-.05))
+                changes.append(dict(kind='death', component='base', death=self.deaths, reward=-.05,
+                                    occurred_at_unix_ms=event.get('t'), event_seq=event.get('seq'),
+                                    **({'occurred_local_time_bounds_ms':copy.deepcopy(event['_local_time_bounds_ms'])}
+                                       if '_local_time_bounds_ms' in event else {})))
                 self.pending = dict(deadline=event['t'] + 300_000, dimension=event.get('dimension') or self.dimension,
                                     position=point(event['pos']), recovered={}, before={
                                         item: self.last_inventory[item] for item in STRATEGIC_VALUE if item in self.last_inventory

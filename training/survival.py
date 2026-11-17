@@ -329,6 +329,8 @@ class SurvivalWorld:
         self.log('training_world_resumed', dict(level=self.level, optimizer_pause_seconds=paused))
 
     async def open(self):
+        from harness.native_item_predicates import prepare
+        await prepare()
         self.directory.mkdir(exist_ok=False)
         self.events = (self.directory/'events.jsonl').open('x')
         seed = self.world_seed()
@@ -391,7 +393,7 @@ class SurvivalWorld:
         return FragmentCollector(options, self.policies, mode, self.c['goal'], self.contract['sha256'],
             decisions=self.c['fragment_decisions'], world_id=self.level, seed=self.c['seed']+self.index*100000,
             task_max_decisions=self.c['task_max_decisions'], task_max_seconds=self.c['task_max_seconds'],
-            pause=self.pause, stop=stop,
+            pause=self.pause, stop=stop, finish_action_after_time_budget=True,
             generation_budget=lambda:max(1,min(110,self.deadline-time.monotonic()-120)))
 
     def snapshot(self):

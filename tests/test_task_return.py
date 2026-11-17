@@ -1,6 +1,7 @@
 """Offline end-to-end planning handoffs; no model, GPU or Minecraft server."""
 import copy
 import json
+import time
 import unittest
 
 from harness.runner import Mode
@@ -34,7 +35,7 @@ class ReturnGame(GameDouble):
     async def progress(self):
         value = await super().progress()
         if self.death and self.gathers and not self.death_sent:
-            value['events'] = [dict(kind='death', component='base')]
+            value['events'] = [dict(kind='death', component='base', death=1, occurred_at_unix_ms=time.time()*1000)]
             self.death_sent = True
         return value
 
@@ -145,7 +146,7 @@ class TaskReturnTests(unittest.IsolatedAsyncioTestCase):
                 ended = copy.deepcopy(session.tasks.records[0])
                 self.assertEqual(ended['condition_assessment']['state'], 'satisfied')
                 self.assertEqual(ended['final_observation']['inventory']['oak_log'], 1)
-                session.tasks.observe(observation['state'])
+                await session.tasks.observe(observation['state'])
                 self.assertEqual(session.tasks.records[0], ended)
                 later = policies[Mode.THINKING].requests[2]
                 prior_reports = [json.loads(v['payload']) for v in user_values(later)

@@ -1,3 +1,4 @@
+import { componentView } from './item-components.ts'
 import type { Bot } from 'mineflayer'
 import type { MineflayerGame } from './mineflayer.ts'
 import { ActionError } from '../runtime/errors.ts'
@@ -30,26 +31,32 @@ export function entities(bot: Bot, radius: number, types?: string[]) {
     })
 }
 
-export function itemPayload(item: Item | null | undefined, slot?: number) {
+export function itemPayload(item: Item | null | undefined, slot?: number, registry?: any) {
   const view = itemView(item)
   if (!view || !item) return null
+  const native = componentView(item, registry)
+  const maximum = native.components?.['minecraft:max_damage']
+  const damage = native.components?.['minecraft:damage']
+  const enchants = native.components?.['minecraft:enchantments']
+  const nativeDurability = native.components ? (maximum === undefined ? { durability: null } :
+    typeof damage === 'number' ? { durability: [maximum - damage, maximum] } : {}) : null
   const data = item.nbt?.type === 'compound' ? item.nbt.value as Record<string, { value?: unknown }> : undefined
   const blockEntity = data?.BlockEntityTag?.value as Record<string, { value?: unknown }> | undefined
   return { name: view.name, count: view.count, slot: slot ?? item.slot,
-    ...(view.durability?.remaining != null ? { durability: [view.durability.remaining, view.durability.maximum] } : {}),
-    ...(view.durability === null ? { durability: null } : {}),
-    enchantments: view.enchants,
+    ...(native.components ? { _predicate: native } : {}),
+    ...(nativeDurability ?? (view.durability?.remaining != null ? { durability: [view.durability.remaining, view.durability.maximum] } : view.durability === null ? { durability: null } : {})),
+    ...(native.components ? (enchants ? { enchantments: Object.entries(enchants).map(([name, level]) => ({ name, level })) } : {}) : { enchantments: view.enchants }),
     ...(item.customName ? { custom_name: item.customName } : {}),
     ...(data?.Potion?.value ? { potion: data.Potion.value } : {}),
     ...(blockEntity?.Patterns?.value ? { banner_patterns: blockEntity.Patterns.value } : {}),
   }
 }
 
-export function inventory({ bot }: MineflayerGame) {
-  const at = (slot: number) => itemPayload(bot.inventory.slots[slot], slot)
+export function inventory({ bot, itemTags }: MineflayerGame) {
+  const at = (slot: number) => itemPayload(bot.inventory.slots[slot], slot, bot.registry)
   const storage = Array.from({ length: 36 }, (_, index) => at(9 + index))
   const items = storage.filter(item => item !== null)
-  return { items, armor: { head: at(5), chest: at(6), legs: at(7), feet: at(8) },
+  return { item_tags: itemTags?.items ?? null, enchantment_tags: itemTags?.enchantments ?? null, items, armor: { head: at(5), chest: at(6), legs: at(7), feet: at(8) },
     offhand: at(45), held: at(36 + bot.quickBarSlot), empty_slots: storage.length - items.length }
 }
 
@@ -163,7 +170,8 @@ export class AgentEvents {
     const limit = number(body.limit ?? 50, 'limit', 1, 500)
     const matching = this.events.filter(event => event.seq > since)
     const events = matching.slice(0, limit)
-    return { since, last_seq: events.at(-1)?.seq ?? this.seq, total: matching.length, events, has_more: matching.length > limit }
+    return { since, last_seq: events.at(-1)?.seq ?? this.seq, total: matching.length, events,
+      has_more: matching.length > limit, read_at_unix_ms: Date.now() }
   }
 }
 

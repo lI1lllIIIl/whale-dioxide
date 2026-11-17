@@ -244,7 +244,12 @@ class HFPolicy:
                 'completion_mask': [1] * len(ids), 'old_logprobs': None, 'reference_logprobs': None,
                 'scoring_pending': True, 'reference_requested': reference, 'scoring_seconds': None,
                 'raw': raw, 'message': message, 'parse_error': error, 'sampling_seed': seed,
-                'eos_reached': bool(ids and ids[-1] in self.stop_ids), 'generation_seconds': generation_seconds}
+                'eos_reached': bool(ids and ids[-1] in self.stop_ids), 'generation_seconds': generation_seconds,
+                'finish_reason': ('stop' if ids and ids[-1] in self.stop_ids else
+                    'length' if len(ids) >= self.config['max_new_tokens'] else 'time_limit'),
+                'engine_finish_reason': None}
+        from training.generation import normalize_finish
+        normalize_finish(sample)
         if not defer_scoring:
             self.score_sample(sample)
         # Deferred samples report action-ready latency, excluding later scoring.

@@ -316,7 +316,16 @@ def main():
     parser.add_argument('--config',required=True)
     parser.add_argument('--output')
     parser.add_argument('--collection')
-    args=parser.parse_args(); c=load_config(args.config)
+    args=parser.parse_args()
+    source = json.loads(Path(args.config).read_text())
+    if source.get('split') == 'eval':
+        if args.command != 'collect': raise ValueError('Eval split only supports frozen collection')
+        if not args.output: raise ValueError('--output is required')
+        from training.survival_eval import thinking_evaluation_config, run as frozen_run
+        result = frozen_run(thinking_evaluation_config(source, source.get('initial_checkpoint')), args.output)
+        if result['status'] != 'completed': raise RuntimeError('Frozen evaluation did not complete')
+        return
+    c=load_config(args.config)
     if args.command=='validate':
         print(json.dumps(dict(valid=True,config=c),indent=2)); return
     if not args.output: raise ValueError('--output is required')

@@ -7,7 +7,7 @@ from harness.context import clean
 from harness.presentation import compact_data, compact_messages
 from harness.identifiers import ModelIdentifiers
 from harness.model_coordinates import DecisionCoordinates
-from training.reward_evidence import model_evidence
+from training.reward_evidence import model_evidence, boundary_state
 
 
 class PresentationTests(unittest.TestCase):
@@ -75,43 +75,37 @@ class PresentationTests(unittest.TestCase):
         single=compact_messages([messages[-1]])
         self.assertIn('contract',json.loads(single[-1]['content'])['logical_task'])
 
-    def test_reward_outcomes_are_inline_and_share_large_sections_without_losing_maps_or_identity(self):
+    def test_reward_boundary_handles_missing_entity_scan_and_wall_clock_fields(self):
+        from training.reward_evidence import boundary_state
+        state=boundary_state(dict(position=dict(x=0,y=64,z=0),nearby_entities=[],
+            last_death=dict(t=12345,pos=[0,64,0]),observed_at='wall time'),2.12345,None)
+        self.assertEqual(state['nearby_entities']['count'],0)
+        self.assertNotIn('t',state['last_death']);self.assertNotIn('observed_at',state)
+        self.assertIsNone(state['inventory']);self.assertEqual(state['game_seconds'],2.12)
+        unknown=boundary_state(dict(nearby_entities=[]),None,None)
+        self.assertIsNone(unknown['position']);self.assertEqual(unknown['nearby_entities'],[])
+
+    def test_reward_boundaries_preserve_world_maps_without_identity_or_references(self):
         local_map=dict(origin=[100,64,200],radius=4,layers=[dict(dy=i,rows=['石 '*9]*9) for i in (-1,0,1)])
-        position=dict(x=100.123456,y=64,z=200.123456)
-        first=dict(position=position,pos=list(position.values()),health=20.12345,
-            local_map=local_map,nearby_entities=[dict(id=1,name='cow',type='animal',position=dict(x=101.12345,y=64,z=200.12345))])
+        first=dict(position=dict(x=100.123456,y=64,z=200.123456),health=20.12345,local_map=local_map)
         second=copy.deepcopy(first);second['health']=19.12345
-        owners=[dict(task_id='raw-task',assigned_by_decision_id='raw-decision',
-            contract=json.dumps(dict(subgoal='stone',budget=dict(max_seconds=60))),
-            environment_evidence=[],initial_observation=first,final_observation=second,
-            environment_results=[])]
-        request=dict(schema_version='fixture',episode_id='raw-episode-id',goal='stone',milestone_rewards={},
-            available_milestones={},process_pool=.5,tasks=owners,
-            thinking_decisions=[dict(decision_id='raw-decision')],process_evidence=[
-                dict(evidence_id='raw-evidence-id',contribution_id='raw-contribution-id',task_id='raw-task',source='observation',
-                     fact=dict(first,observed_at='a-timestamp')),
-                dict(evidence_id='another-evidence',contribution_id='another-contribution',task_id='raw-task',source='observation',
-                     fact=second)],raw_progress_events=[])
-        original=copy.deepcopy(request);identifiers=ModelIdentifiers()
-        payload=model_evidence(request, identifiers=identifiers)
-        task=payload['trajectory'][0]['tasks'][0]
-        evidence=task['result']['evidence']
-        before,after=[item['fact'] for item in evidence]
+        request=dict(goal='stone',available_milestones={},process_pool=.5,
+            states=[boundary_state(first,0,None),boundary_state(second,1,None)],intervals=[dict(index=0,before=0,after=1)])
+        original=copy.deepcopy(request);payload=model_evidence(request)
+        before,after=payload['states']
         self.assertEqual((before['health'],after['health']),(20.12,19.12))
-        self.assertNotIn('pos',before)
-        self.assertEqual(before['local_map']['value'],local_map)
-        self.assertEqual(before['local_map']['section_id'],after['local_map']['same_as'])
-        restored=identifiers.data(evidence[0],decode=True,strict=True)
-        self.assertEqual(restored['evidence_id'],'raw-evidence-id')
-        self.assertEqual(restored['contribution_id'],'raw-contribution-id')
-        self.assertEqual(task['content'],dict(subgoal='stone'))
-        self.assertNotIn('facts',payload);self.assertNotIn('process_evidence',payload)
+        self.assertEqual(before['local_map'],local_map)
+        self.assertEqual(after['local_map'],local_map)
         self.assertEqual(request,original)
-        # Identical map symbols at another origin still identify another place.
-        changed=copy.deepcopy(request);changed['process_evidence'][1]['fact']['local_map']['origin'][0]=101
-        distinct=model_evidence(changed)
-        end=distinct['trajectory'][0]['tasks'][0]['result']['evidence'][1]['fact']
-        self.assertEqual(end['local_map']['origin'][0],101)
+        payload['states'][1]['local_map']['origin'][0]=101
+        self.assertEqual(request,original)
+
+    def test_native_predicate_literals_are_preserved_when_machine_data_is_hidden(self):
+        predicate=dict(components={'minecraft:custom_data':dict(unknown_components=['literal'],item_tags={'x':[1]})})
+        contract=dict(overall_goal='g',subgoal='s',success_conditions=[dict(kind='item',count=1,predicate=predicate)])
+        source=[dict(role='user',content=json.dumps(dict(payload=contract)))]
+        displayed=compact_messages(source)
+        self.assertEqual(json.loads(displayed[0]['content'])['payload']['success_conditions'][0]['predicate'],predicate)
 
 
 if __name__ == '__main__': unittest.main()

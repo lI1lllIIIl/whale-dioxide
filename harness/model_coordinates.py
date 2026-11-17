@@ -87,6 +87,9 @@ def _handoff(value):
         if key.endswith('_ref') and key[:-4] in POSITION_FIELDS:
             raise ValueError('Location references belong to the old local coordinate contract; use world positions and dimension')
         if key in POSITION_FIELDS and item is not None:
+            if key == 'target_position' and item == {}:
+                result[key]=None
+                continue
             point = dict(zip(AXES, item)) if isinstance(item, (list, tuple)) and len(item) == 3 else item
             _coordinates(point, block=False, horizontal=True)
         elif key in JSON_FIELDS and isinstance(item, str):
@@ -182,9 +185,6 @@ class DecisionCoordinates:
                         raise ValueError('Handoff payload must be a JSON object with world locations') from error
                     if not isinstance(payload, dict):
                         raise ValueError('Handoff payload must be a JSON object')
-                    if self.mode == 'thinking' and args.get('mode') == 'task':
-                        from .task_conditions import validate_task_handoff
-                        payload = validate_task_handoff(payload, dimension=self.binding['dimension'])
                     payload = _handoff(payload)
                     payload.setdefault('dimension', self.binding['dimension'])
                     args['payload'] = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))

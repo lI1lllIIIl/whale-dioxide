@@ -7,6 +7,32 @@ import math
 JSON_FIELDS = {'contract', 'payload', 'arguments', 'request', 'report', 'return_payload'}
 
 
+MACHINE_FIELDS = {'_predicate', 'known_components', 'unknown_components', 'components_complete',
+                  'component_presence', 'item_tags', 'enchantment_tags'}
+
+
+def model_data(value):
+    """Project runtime predicate data out of every model-facing structured view."""
+    if isinstance(value, list): return [model_data(item) for item in value]
+    if not isinstance(value, dict): return copy.deepcopy(value)
+    stack = isinstance(value.get('name'), str) and 'slot' in value and 'count' in value
+    result = {}
+    for key,item in value.items():
+        if key in MACHINE_FIELDS or stack and key == 'components': continue
+        if key in ('predicate','custom_data','minecraft:custom_data'):
+            result[key]=copy.deepcopy(item) # User-declared native JSON/NBT is not runtime metadata.
+            continue
+        if key in JSON_FIELDS and isinstance(item,str):
+            try: decoded=json.loads(item)
+            except (ValueError,TypeError): pass
+            else:
+                if isinstance(decoded,(dict,list)):
+                    result[key]=json.dumps(model_data(decoded),ensure_ascii=False,separators=(',',':'))
+                    continue
+        result[key]=model_data(item)
+    return result
+
+
 def number(value):
     if not math.isfinite(value):
         return value  # Existing JSON/protocol validation owns invalid numbers.
@@ -70,7 +96,7 @@ def compact_messages(messages):
         except (ValueError, TypeError): continue
         if not isinstance(value, (dict, list)): continue
         original = value
-        value = compact_data(value)
+        value = compact_data(model_data(value))
         decoded.append((message, value, original))
         if isinstance(value, dict) and value.get('kind') == 'mode_entry' and value.get('to') == 'task':
             contracts.append(value.get('payload'))

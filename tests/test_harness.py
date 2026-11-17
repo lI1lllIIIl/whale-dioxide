@@ -53,6 +53,29 @@ TOOL = {'name': 'local_tool', 'description': 'Test-only local tool', 'parameters
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_programming_errors_propagate_without_model_feedback(self):
+        async def model(*_):return reply(call('broken','local_tool',{}))
+        async def execute(*_):raise KeyError('missing_internal_state')
+        config=options(task=ModelDouble(model))
+        config.modes[Mode.TASK].tools=[TOOL];config.modes[Mode.TASK].execute=execute
+        with self.assertRaisesRegex(KeyError,'missing_internal_state'):await run_harness(config)
+        self.assertEqual(len(config.modes[Mode.TASK].model.requests),1)
+
+    async def test_invalid_handoff_schema_is_feedback_before_entry_and_can_be_corrected(self):
+        good=dict(overall_goal='survive',subgoal='collect logs',dimension='overworld')
+        for bad in (dict(subgoal='north'),dict(good,extra='unsupported')):
+            with self.subTest(bad=bad):
+                turn=0
+                async def thinking(messages,_):
+                    nonlocal turn
+                    turn+=1
+                    if turn==1:return switch('bad','task',bad)
+                    self.assertIn('invalid_task_conditions',json.dumps(messages))
+                    return switch('corrected','task',good)
+                config=options(thinking=ModelDouble(thinking));config.initial_mode=Mode.THINKING
+                self.assertEqual((await run_harness(config))['switches'],1)
+                self.assertEqual(len(config.modes[Mode.TASK].model.requests),1)
+
     async def test_reentry_has_one_current_entry_and_keeps_prior_feedback_as_history(self):
         from harness.runner import ControllerTransition
         for controlled in (False, True):
@@ -172,7 +195,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         def validate(entry):
             self.assertEqual(set(entry.envelope()), {'from', 'to', 'payload'})
             if entry.payload != 'allowed':
-                raise ValueError('payload rejected')
+                raise HarnessError('invalid_entry','payload rejected')
         config.modes[Mode.THINKING].validate_entry = validate
         config.modes[Mode.THINKING].format_entry = lambda entry: [{'role': 'user', 'content': 'formatted '+entry.payload}]
         self.assertEqual((await run_harness(config, 'private-source'))['switches'], 1)

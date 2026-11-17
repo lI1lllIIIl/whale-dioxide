@@ -5,7 +5,7 @@ import unittest
 
 from harness.game_progress import GameProgress, MILESTONES
 from harness.model_coordinates import DecisionCoordinates
-from harness.task_conditions import evaluate_conditions, validate_conditions
+from harness.task_conditions import evaluate_conditions, validate_conditions, normalize_task_payload
 from training.fragments import GameClock, TaskLifecycle
 from training.task_rewards import REWARD_VERSION, account_scores, budget_cost, reward_input
 
@@ -99,44 +99,97 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(target['position']['x'], 14)
 
 
-class LifecycleTests(unittest.TestCase):
-    def make(self):
+class NativePredicateTests(unittest.TestCase):
+    def test_native_id_tag_components_multistack_and_physical_aliases(self):
+        items=[dict(slot=36,name='oak_log',count=2,components={'minecraft:custom_data':{'origin':'forest'}},
+                    known_components=['minecraft:custom_data']),
+               dict(slot=9,name='birch_log',count=3,components={'minecraft:custom_data':{'origin':'forest'}},
+                    known_components=['minecraft:custom_data'])]
+        observed=state(items);observed.update(item_tags={'minecraft:logs':['minecraft:oak_log','minecraft:birch_log']},
+                                             held_item=copy.deepcopy(items[0]))
+        wanted=dict(kind='item',count=5,predicate=dict(items='#minecraft:logs',components={'custom_data':{'origin':'forest'}}))
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'satisfied')
+        wanted['count']=6
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unsatisfied')
+        wanted['count']=5;observed['inventory_items'][1]['components']['minecraft:custom_data']['extra']=True
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unsatisfied') # Equality is exact.
+        wanted['predicate']['components']={};wanted['predicate']['predicates']={'custom_data':{'origin':'forest'}}
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'satisfied') # Partial compound match.
+        self.assertEqual(evaluate_conditions([dict(kind='item',item='log',count=1)],observed)['state'],'unsatisfied')
+
+    def test_native_component_existence_damage_enchantment_and_unknown_sources(self):
+        item=dict(slot=9,name='diamond_pickaxe',count=1,components={'minecraft:damage':20,'minecraft:max_damage':1561,
+                  'minecraft:enchantments':{'minecraft:efficiency':2}},
+                  component_presence=['minecraft:damage','minecraft:max_damage','minecraft:enchantments'],
+                  known_components=['minecraft:damage','minecraft:max_damage','minecraft:enchantments'])
+        observed=state([item])
+        wanted=dict(kind='item',count=1,predicate=dict(items='diamond_pickaxe',predicates={
+            'enchantments':[dict(enchantments='efficiency',levels=dict(min=2))],
+            'damage':dict(durability=dict(min=1500))}))
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'satisfied')
+        item['components']['minecraft:damage']=100
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unsatisfied')
+        del item['components']['minecraft:damage'];item['known_components'].remove('minecraft:damage')
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unknown')
+        wanted['predicate']=dict(predicates={'tool':{}})
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unsatisfied')
+        del item['component_presence']
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unknown')
+        wanted['predicate']=dict(items='#minecraft:logs')
+        self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unknown')
+        observed['item_tags']={}
+        with self.assertRaisesRegex(ValueError,'Unknown registry tag'):evaluate_conditions([wanted],observed)
+
+    def test_invalid_native_predicates_are_errors_and_nullable_handoff_is_preserved(self):
+        for predicate in (dict(items='not_a_real_item'),dict(items='#log!'),dict(components={'fake_component':3}),
+                          dict(count=dict(min=4,max=1)),dict(predicates={'damage':dict(durability='good')})):
+            with self.subTest(predicate=predicate),self.assertRaises(ValueError):
+                validate_conditions([dict(kind='item',count=1,predicate=predicate)])
+        from harness.task_conditions import validate_task_handoff
+        normalized=validate_task_handoff(dict(overall_goal='survive',subgoal='collect',target_position=dict(x=1,z=2),
+            success_conditions=None,budget=None,confirmed_facts=None,next_action=None),dimension='overworld')
+        self.assertEqual(normalized['target_position'],dict(x=1,z=2));self.assertIsNone(normalized['success_conditions'])
+        self.assertEqual(normalized['budget'],{})
+
+
+class LifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def make(self):
         self.now = 0.
         tasks = TaskLifecycle(GameClock(clock=lambda: self.now))
-        tasks.observe(state())
-        tasks.transition(dict(**{'from': 'thinking', 'to': 'task'}, payload=json.dumps(
-            dict(success_conditions=[condition()], budget=dict(max_seconds=60)))))
+        await tasks.observe(state())
+        tasks.transition(dict(**{'from': 'thinking', 'to': 'task'}, payload=normalize_task_payload(json.dumps(
+            dict(success_conditions=[condition()], budget=dict(max_seconds=60))))))
         return tasks
 
-    def test_return_freezes_final_assessment_and_future_observations_do_not_reassign_evidence(self):
-        tasks = self.make()
+    async def test_return_freezes_final_assessment_and_future_observations_do_not_reassign_evidence(self):
+        tasks = await self.make()
         observation = state([dict(name='diamond_pickaxe', slot=9, count=1)])
         observation['inventory'] = dict(diamond_pickaxe=1)
-        tasks.observe(observation)
+        await tasks.observe(observation)
         self.now = 20
         tasks.transition(dict(**{'from': 'task', 'to': 'thinking'}, payload='report'))
         ended = copy.deepcopy(tasks.records[0])
-        tasks.observe(state())
+        await tasks.observe(state())
         tasks.record_evidence('observation', 'later', dict(position=dict(x=30, y=70, z=40)))
         self.assertEqual(tasks.records[0], ended)
         self.assertEqual(tasks.current['condition_assessment']['state'], 'satisfied')
         self.assertEqual(ended['elapsed_game_seconds'], 20)
         self.assertEqual(ended['end_kind'], 'returned')
 
-    def test_death_waits_for_the_fresh_state_before_freezing(self):
-        tasks = self.make()
-        tasks.observe(state([dict(name='diamond_pickaxe', slot=9, count=1)]))
-        tasks.progress_events([dict(kind='death', component='base', reward=-.05)])
-        tasks.observe(state())
+    async def test_death_waits_for_the_fresh_state_before_freezing(self):
+        tasks = await self.make()
+        await tasks.observe(state([dict(name='diamond_pickaxe', slot=9, count=1)]))
+        tasks.progress_events([dict(kind='death', component='base', reward=-.05, occurred_at_unix_ms=1000)])
+        await tasks.observe(state())
         self.assertEqual(tasks.records[0]['end_kind'], 'death')
         self.assertEqual(tasks.records[0]['condition_assessment']['state'], 'unsatisfied')
         self.assertFalse(tasks.records[0]['normal_return'])
 
-    def test_inventory_high_water_does_not_recredit_repeated_or_recovered_resources(self):
-        tasks = self.make()
+    async def test_inventory_high_water_does_not_recredit_repeated_or_recovered_resources(self):
+        tasks = await self.make()
         observation = state(); observation['inventory'] = dict(oak_log=2)
-        tasks.observe(observation); tasks.observe(observation)
-        tasks.observe(state()); tasks.observe(observation)
+        await tasks.observe(observation); await tasks.observe(observation)
+        await tasks.observe(state()); await tasks.observe(observation)
         self.assertEqual(len(tasks.current['environment_evidence']), 2)
         tasks.record(dict(tool='inspect_block', status='succeeded', data=dict(name='oak_log')))
         self.assertEqual(len(tasks.current['environment_results']), 1)
@@ -153,119 +206,146 @@ def task_fixture(identifier, evidence_id, contribution, *, end_kind='returned'):
                 environment_evidence=[evidence])
 
 
-def request_fixture(*, milestone=False):
-    tasks = [task_fixture('t1', 'e1', 'inventory:oak_log:1'), task_fixture('t2', 'e2', 'inventory:oak_log:2')]
-    events = [dict(kind='milestone', id='crafting_table', weight=1.)] if milestone else []
-    return reward_input('episode-fixture', tasks, events,
-                        [t['environment_evidence'][0] for t in tasks], 600, scorer=SCORER_FIXTURE,
-                        progress_rewards=GameProgress().reward_config)
+def request_fixture(*, events=(), config=None):
+    tasks = [task_fixture('t1','e1','c1'), task_fixture('t2','e2','c2')]
+    decisions = []
+    for i, task in enumerate(tasks):
+        owner = 'd'+str(i)
+        task.update(assigned_by_decision_id=owner, assigned_by_mode='thinking')
+        decisions.append(dict(decision_id=owner,accepted=True,invalid_reasons=[],
+                              issued_task_id=task['task_id'],assignment_id=task['assignment_id']))
+    return reward_input('episode-fixture', tasks, list(events), 900, scorer=SCORER_FIXTURE,
+        thinking_decisions=decisions, states=[
+            dict(completed_milestones=[],completed_advancements=[],advancements_ready=True),
+            dict(completed_milestones=['crafting_table','cobblestone'],completed_advancements=[],advancements_ready=True),
+            dict(completed_milestones=['crafting_table','cobblestone'],completed_advancements=[],advancements_ready=True)],
+        progress_rewards=GameProgress().reward_config, config=config)
 
 
 def score_fixture():
     return dict(schema_version=REWARD_VERSION, episode_id='episode-fixture', model=SCORER_FIXTURE,
-        allocations=[dict(task_id='t1', milestones=[], process=[dict(evidence_id='e1', score=.2)]),
-                     dict(task_id='t2', milestones=[], process=[dict(evidence_id='e2', score=.2)])])
+        allocations=[dict(interval_index=i, milestones=[], process=.2) for i in range(2)])
 
 
 class RewardTests(unittest.TestCase):
-    def test_zero_allocations_do_not_reserve_contributions_or_conflict_with_positive_credit(self):
-        request=request_fixture(milestone=True);scores=score_fixture()
-        scores['allocations'][0]['milestones']=[dict(id='crafting_table',score=0.,evidence_ids=['e1'])]
-        self.assertEqual(account_scores(request,scores)['role_rewards'][0]['outcome_score'],.2)
-        scores['allocations'][0]['milestones'][0]['score']=.1
-        with self.assertRaisesRegex(ValueError,'Milestone contributions'):
-            account_scores(request,scores)
-        scores['allocations'][0]['process'][0]['score']=0.
-        self.assertEqual(account_scores(request,scores)['role_rewards'][0]['outcome_score'],.1)
-
-    def test_stone_age_is_a_deduplicated_milestone_and_visible_to_scorer(self):
-        tracker=GameProgress()
-        status=dict(alive=True,dimension='overworld')
-        advancements=[dict(id='minecraft:story/mine_stone')]
-        first=tracker.update(status,dict(cobblestone=1),[],advancements)
-        self.assertEqual(first['reward'],1.)
-        self.assertEqual(first['events'][0]['id'],'cobblestone')
-        self.assertIn('minecraft:story/mine_stone',first['actual_progress']['completed_advancements'])
-        self.assertEqual(tracker.update(status,dict(cobblestone=2),[],advancements)['reward'],0.)
-        fixture=request_fixture()
-        request=reward_input(fixture['episode_id'],fixture['tasks'],first['events'],
-            fixture['process_evidence'],900,scorer=SCORER_FIXTURE,progress_rewards=tracker.reward_config)
-        self.assertEqual(request['available_milestones'],dict(cobblestone=1.))
-
     def test_scale_and_process_pool_and_pearl_reward(self):
-        self.assertEqual(min(value for _, value in MILESTONES.values()), 1)
         tracker = GameProgress()
-        progress = tracker.update(dict(alive=True, dimension='overworld'), dict(ender_pearl=1), [],
-                                  [dict(id='minecraft:story/root')])
-        self.assertEqual(progress['reward'], 6)
-        self.assertEqual(request_fixture()['process_pool'], .5)
-        self.assertEqual(tracker.update(dict(alive=True, dimension='overworld'), dict(ender_pearl=1), [], [])['reward'], 0)
+        progress = tracker.update(dict(alive=True,dimension='overworld'),dict(ender_pearl=1),[],
+            [dict(id='minecraft:story/root')])
+        self.assertEqual(progress['reward'],6.)
+        self.assertEqual(request_fixture()['process_pool'],.5)
+        self.assertEqual(request_fixture()['available_milestones']['cobblestone'],1.)
+        self.assertEqual(tracker.update(dict(alive=True,dimension='overworld'),dict(ender_pearl=1),[],[])['reward'],0)
+        with self.assertRaises(ValueError): request_fixture(config=dict(process_pool_fraction=.6))
 
-    def test_actual_config_controls_pool_and_cannot_raise_fraction_above_half(self):
-        request = request_fixture()
-        rewards = copy.deepcopy(request['progress_rewards'])
-        rewards['milestone_rewards'] = {name: 2*value for name, value in rewards['milestone_rewards'].items()}
-        actual = reward_input(request['episode_id'], request['tasks'], [], request['process_evidence'], 600,
-                              progress_rewards=rewards, scorer=SCORER_FIXTURE)
-        self.assertEqual(actual['process_pool'], 1)
-        with self.assertRaises(ValueError):
-            reward_input(request['episode_id'], request['tasks'], [], request['process_evidence'], 600,
-                         progress_rewards=rewards, config=dict(process_pool_fraction=.6))
-
-    def test_role_rewards_share_outcome_and_only_thinking_pays_cost(self):
-        result = account_scores(request_fixture(), score_fixture())
+    def test_each_death_is_counted_once_and_predecision_events_are_not_assigned_forward(self):
+        event = dict(kind='death', component='base', death=1,thinking_decision_id='d0')
+        events = [event,event,dict(event,death=2),dict(event,death=3,thinking_decision_id=None),
+                  dict(kind='milestone',id='crafting_table',weight=1.)]
+        result = account_scores(request_fixture(events=events),score_fixture())
         reward = result['role_rewards'][0]
-        self.assertEqual(reward['task_terminal_reward'], .2)
-        self.assertAlmostEqual(reward['thinking_reward'], .2-.1*60/600-.1*40/600)
-        self.assertEqual(result['training_integration'], 'not_connected')
+        self.assertEqual(reward['death_penalty'],.1)
+        self.assertEqual(len(reward['deaths']),2)
+        self.assertAlmostEqual(reward['thinking_reward'],.2-.01-.01*40/60-.1)
+        self.assertEqual(reward['outcome_score'],.2)
+        self.assertEqual(result,account_scores(request_fixture(events=events),score_fixture()))
 
-    def test_truncation_and_infrastructure_waive_both_costs_and_no_timeout_penalty(self):
-        for kind in ('world_truncated', 'infrastructure_failure', 'budget_exhausted', 'death'):
-            task = task_fixture('t', 'e', 'c', end_kind=kind)
-            cost = budget_cost(task, 600)
-            self.assertEqual(cost['unused_budget_cost'], 0)
-            self.assertAlmostEqual(cost['total_cost'], 0 if kind in ('world_truncated', 'infrastructure_failure') else .01)
+    def test_budget_zero_unused_preserves_seconds_formula_and_waivers(self):
+        for kind in ('returned','budget_exhausted','death','world_completed','world_truncated','infrastructure_failure'):
+            task = task_fixture('t','e','c',end_kind=kind)
+            for coefficient in (0,.01):
+                cost = budget_cost(task,900,dict(unused_budget_per_minute=coefficient))
+                waived = kind in ('world_truncated','infrastructure_failure')
+                unused = 40 if kind=='returned' else 0
+                self.assertEqual(cost['unused_budget_seconds'],unused)
+                self.assertAlmostEqual(cost['total_cost'],0 if waived else .01+coefficient*unused/60)
+        self.assertEqual(__import__('training.task_rewards',fromlist=['settings']).settings()['unused_budget_per_minute'],.01)
 
-    def test_no_scorer_no_scores_or_wrong_checkpoint_cannot_silently_be_zero(self):
-        request = request_fixture(); request['scorer'] = None
-        with self.assertRaises(ValueError): account_scores(request, score_fixture())
-        with self.assertRaises(ValueError): account_scores(request_fixture(), None)
-        score = score_fixture(); score['allocations'].pop()
-        with self.assertRaises(ValueError): account_scores(request_fixture(), score)
-        score = copy.deepcopy(score_fixture()); score['model']['checkpoint_sha256'] = 'b'*64
-        with self.assertRaises(ValueError): account_scores(request_fixture(), score)
-
-    def test_process_pool_is_shared_and_repeated_resource_evidence_is_not_recredited(self):
+    def test_pool_limits_coverage_types_and_no_environment_reward_addition(self):
         score = score_fixture()
-        for item in score['allocations']: item['process'][0]['score'] = .3
-        with self.assertRaises(ValueError): account_scores(request_fixture(), score)
-        request = request_fixture()
-        request['tasks'][1]['environment_evidence'][0]['contribution_id'] = 'inventory:oak_log:1'
-        request['process_evidence'][1]['contribution_id'] = 'inventory:oak_log:1'
-        with self.assertRaises(ValueError): account_scores(request, score_fixture())
-
-    def test_milestone_allocation_is_not_added_to_raw_progress_or_process_again(self):
-        score = score_fixture()
-        score['allocations'][0].update(milestones=[dict(id='crafting_table', score=.7, evidence_ids=['e1'])], process=[])
-        result = account_scores(request_fixture(milestone=True), score)
-        self.assertEqual(result['role_rewards'][0]['outcome_score'], .7)
-        score['allocations'][0]['process'] = [dict(evidence_id='e1', score=.1)]
-        with self.assertRaises(ValueError): account_scores(request_fixture(milestone=True), score)
-
-    def test_strict_ids_mapping_evidence_amounts_and_pool_limits(self):
-        mutations = [lambda s: s['allocations'][0].update(task_id='unknown'),
-                     lambda s: s['allocations'][0]['process'][0].update(evidence_id='unknown'),
-                     lambda s: s['allocations'][0]['process'][0].update(evidence_id='e2'),
-                     lambda s: s['allocations'][0]['process'][0].update(score=-1),
-                     lambda s: s['allocations'][0]['process'][0].update(score=True),
-                     lambda s: s['allocations'][0]['process'][0].update(score=float('nan')),
-                     lambda s: s['allocations'][0].update(milestones=[dict(id='crafting_table', score=1.01, evidence_ids=['e1'])]),
-                     lambda s: s['allocations'][0].update(milestones=[dict(id='crafting_table', score=.1, evidence_ids=['e2'])])]
-        for mutation in mutations:
-            score = copy.deepcopy(score_fixture()); mutation(score)
-            with self.subTest(score=score), self.assertRaises(ValueError):
-                account_scores(request_fixture(milestone=True), score)
+        score['allocations'][0].update(milestones=[dict(id='crafting_table',score=.7)],process=0.)
+        request = request_fixture(events=[dict(kind='milestone',id='crafting_table',weight=1.)])
+        self.assertEqual(account_scores(request,score)['role_rewards'][0]['outcome_score'],.7)
+        for change in (dict(interval_index=1),dict(interval_index=-1),dict(interval_index=True),
+                       dict(process=-1),dict(process=True),dict(process=float('nan')),dict(process=.51),
+                       dict(milestones=[dict(id='crafting_table',score=1.01)]),dict(evidence_ids=['old-protocol'])):
+            broken=score_fixture();broken['allocations'][0].update(change)
+            with self.subTest(change=change),self.assertRaises(ValueError):account_scores(request,broken)
+        for broken in (None,dict(score,allocations=[]),dict(score,schema_version='task-role-rewards-v2')):
+            with self.assertRaises(ValueError):account_scores(request,broken)
 
 
-if __name__ == '__main__':
-    unittest.main()
+
+class NativeCodecConformanceTests(unittest.TestCase):
+    def test_native_written_book_predicate_is_valid_and_matches_by_author(self):
+        condition_=dict(kind='item',count=1,predicate=dict(items='written_book',predicates={
+            'written_book_content':dict(author='Ada')}))
+        item=dict(name='written_book',slot=9,count=1,_predicate=dict(components_complete=True,unknown_components=[],
+            component_presence=['minecraft:written_book_content'],components={'minecraft:written_book_content':
+                dict(pages=[],author='Ada',title='Research',generation=0,resolved=False)}))
+        self.assertEqual(evaluate_conditions([condition_],state([item]))['state'],'satisfied')
+        item['_predicate']['components']['minecraft:written_book_content']['author']='Bob'
+        self.assertEqual(evaluate_conditions([condition_],state([item]))['state'],'unsatisfied')
+        item['_predicate']['unknown_components']=['minecraft:written_book_content']
+        del item['_predicate']['components']['minecraft:written_book_content']
+        self.assertEqual(evaluate_conditions([condition_],state([item]))['state'],'unknown')
+
+    def test_native_codec_rejects_invalid_component_values_and_subpredicate_shapes(self):
+        for predicate in (dict(components={'max_stack_size':0}),dict(components={'damage':'undamaged'}),
+                          dict(predicates={'written_book_content':dict(author=17)}),
+                          dict(predicates={'potion_contents':dict(potions=17)})):
+            with self.subTest(predicate=predicate),self.assertRaises(ValueError):
+                validate_conditions([dict(kind='item',count=1,predicate=predicate)])
+
+    def test_native_damage_reads_max_damage_and_unknown_tag_is_not_false(self):
+        item=dict(slot=9,name='diamond_pickaxe',count=1,_predicate=dict(components={'minecraft:damage':10},
+            components_complete=False,unknown_components=[],component_presence=['minecraft:damage','minecraft:max_damage']))
+        condition_=dict(kind='item',count=1,predicate=dict(predicates={'damage':dict(durability=dict(min=100))}))
+        self.assertEqual(evaluate_conditions([condition_],state([item]))['state'],'unknown')
+        enchanted=dict(slot=10,name='diamond_pickaxe',count=1,_predicate=dict(components_complete=True,unknown_components=[],
+            components={'minecraft:enchantments':{'minecraft:efficiency':2}},component_presence=['minecraft:enchantments']))
+        tagged=dict(kind='item',count=1,predicate=dict(predicates={'enchantments':[
+            dict(enchantments='#minecraft:mining',levels=dict(min=2))]}))
+        observation=state([enchanted]);observation['enchantment_tags']=None
+        self.assertEqual(evaluate_conditions([tagged],observation)['state'],'unknown')
+        observation['enchantment_tags']={'minecraft:mining':['minecraft:efficiency']}
+        self.assertEqual(evaluate_conditions([tagged],observation)['state'],'satisfied')
+
+class AdditionalNativeCodecTests(unittest.TestCase):
+    def test_native_potion_selector_and_exact_named_holder_set_equality(self):
+        potion=dict(slot=9,name='potion',count=1,_predicate=dict(components_complete=True,unknown_components=[],
+            components={'minecraft:potion_contents':{'potion':'minecraft:healing'}},component_presence=['minecraft:potion_contents']))
+        wanted=dict(kind='item',count=1,predicate=dict(predicates={'potion_contents':'minecraft:healing'}))
+        self.assertEqual(evaluate_conditions([wanted],state([potion]))['state'],'satisfied')
+        tool=dict(slot=9,name='diamond_pickaxe',count=1,_predicate=dict(components_complete=True,unknown_components=[],
+            components={'minecraft:repairable':{'items':'#minecraft:diamond_tool_materials'}},component_presence=['minecraft:repairable']))
+        wanted=dict(kind='item',count=1,predicate=dict(components={'repairable':{'items':'#minecraft:diamond_tool_materials'}}))
+        observation=state([tool]);observation['item_tags']={'minecraft:diamond_tool_materials':['minecraft:diamond']}
+        self.assertEqual(evaluate_conditions([wanted],observation)['state'],'satisfied')
+
+    def test_unobserved_trim_tag_is_unknown_and_valid_native_count_shapes_are_accepted(self):
+        armor=dict(slot=9,name='iron_chestplate',count=1,_predicate=dict(components_complete=True,unknown_components=[],
+            components={'minecraft:trim':{'material':'minecraft:iron','pattern':'minecraft:sentry'}},component_presence=['minecraft:trim']))
+        wanted=dict(kind='item',count=1,predicate=dict(predicates={'trim':{'material':'#minecraft:custom_materials'}}))
+        self.assertEqual(evaluate_conditions([wanted],state([armor]))['state'],'unknown')
+        for native in (dict(count={}),dict(count=-1),dict(items=[])):
+            validated=validate_conditions([dict(kind='item',count=1,predicate=native)])
+            self.assertTrue(validated)
+
+    def test_unrelated_undecoded_component_does_not_hide_a_known_native_count_or_component(self):
+        item=dict(slot=9,name='oak_log',count=2,_predicate=dict(components_complete=True,
+            components={'minecraft:max_stack_size':64,'minecraft:damage':'malformed observation'},
+            unknown_components=[],component_presence=['minecraft:max_stack_size','minecraft:damage']))
+        for predicate in (dict(count=dict(min=2)),dict(components={'max_stack_size':64})):
+            wanted=dict(kind='item',count=2,predicate=predicate)
+            self.assertEqual(evaluate_conditions([wanted],state([item]))['state'],'satisfied')
+
+    def test_native_optional_null_fields_and_resource_ids_use_the_vanilla_codec(self):
+        from harness.item_predicates import validate
+        self.assertEqual(validate(dict(items=None,count=None,components=None,predicates=None)),{})
+        self.assertEqual(validate(dict(items=':oak_log'))['items'],'minecraft:oak_log')
+        self.assertEqual(validate(dict(items='#:logs'))['items'],'#minecraft:logs')
+        self.assertEqual(validate(dict(components={':damage':0}))['components'],{'minecraft:damage':0})
+
+
+if __name__=='__main__':unittest.main()

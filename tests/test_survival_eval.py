@@ -46,6 +46,19 @@ def rollout(game,policies):
 
 
 class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_engine_fault_is_not_a_completed_frozen_world(self):
+        from harness.runner import HarnessError
+        game=GameDouble()
+        class FaultPolicy(FrozenPolicy):
+            def sample(self,*args,**kwargs):
+                sample=super().sample(*args,**kwargs)
+                sample.update(finish_reason='error',engine_finish_reason='error')
+                return sample
+        policies={m:FaultPolicy(m,game) for m in Mode};session=rollout(game,policies)
+        with self.assertRaises(HarnessError) as caught:await session.evaluate()
+        self.assertEqual(caught.exception.code,'generation_failure')
+        self.assertEqual(game.gathers,0)
+
     async def test_generation_limits_have_distinct_feedback_and_use_the_existing_turn_budget(self):
         for reason,parse_error,expected in [('stop','Incomplete native tool call','invalid_model_output'),
                                            ('length','Incomplete native tool call','generation_token_limit'),

@@ -108,9 +108,7 @@ class WorldCoordinatesTests(unittest.TestCase):
 
     def test_rejects_legacy_references_metadata_malformed_handoffs_and_invalid_positions(self):
         decision=DecisionCoordinates(request(),'thinking')
-        for payload in (None,'go to row 2',json.dumps(dict(subgoal='north')),
-                        json.dumps(assignment(dict(x=1))),json.dumps(assignment(dict(x=True,z=2))),
-                        json.dumps(assignment(extra='unsupported'))):
+        for payload in (None,'go to row 2',json.dumps(assignment(dict(x=1))),json.dumps(assignment(dict(x=True,z=2)))):
             with self.subTest(payload=payload),self.assertRaises(ValueError):
                 decision.resolve_message(message('switch_mode',dict(mode='task',payload=payload)))
         task=DecisionCoordinates(request())

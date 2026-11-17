@@ -5,9 +5,10 @@ import math
 import re
 
 from .coordinates import _coordinates
+from . import item_predicates
 
 
-CONDITION_VERSION = 'task-conditions-v4'
+CONDITION_VERSION = 'task-conditions-v6'
 SATISFIED, UNSATISFIED, UNKNOWN = 'satisfied', 'unsatisfied', 'unknown'
 _ID = re.compile(r'(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+\Z')
 
@@ -15,8 +16,12 @@ _ID = re.compile(r'(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+\Z')
 POSITION_SCHEMA = dict(type='object', additionalProperties=False, required=['x', 'z'],
     properties={axis: dict(type='number') for axis in ('x', 'y', 'z')})
 ITEM_CONDITION_SCHEMA = dict(type='object', additionalProperties=False,
-    required=['kind', 'item', 'count'], properties=dict(
+    required=['kind', 'count'], anyOf=[dict(required=['item']), dict(required=['predicate'])], properties=dict(
         kind=dict(type='string', enum=['item']), item=dict(type='string', minLength=1),
+        predicate=dict(type='object', additionalProperties=False, properties=dict(
+            items=dict(oneOf=[dict(type='string'),dict(type='array',items=dict(type='string')),dict(type='null')]),
+            count=dict(oneOf=[dict(type='integer'),dict(type='object'),dict(type='null')]),
+            components=dict(type=['object','null']), predicates=dict(type=['object','null']))),
         count=dict(type='integer', minimum=1),
         enchantments=dict(type=['array', 'null'], items=dict(type='object', additionalProperties=False,
             required=['id', 'min_level'], properties=dict(id=dict(type='string', minLength=1),
@@ -61,7 +66,7 @@ def _number(value, name, *, low=0, high=float('inf'), integer=False):
     return value
 
 
-def validate_conditions(value):
+def validate_conditions(value, *, observation=None):
     """None means no machine-verifiable criterion, including open exploration."""
     if value is None or value == []:
         return None
@@ -80,10 +85,13 @@ def validate_conditions(value):
                 raise ValueError('Position condition requires a dimension')
             _number(condition['radius'], 'position radius')
         elif kind == 'item':
-            if not {'kind', 'item', 'count'} <= set(condition) <= {
-                    'kind', 'item', 'count', 'enchantments', 'durability'}:
+            if not {'kind', 'count'} <= set(condition) or not ({'item','predicate'} & set(condition)) or not set(condition) <= {
+                    'kind', 'item', 'predicate', 'count', 'enchantments', 'durability'}:
                 raise ValueError('Item condition requires kind, item, count and only supported predicates')
-            _identifier(condition['item'])
+            if 'item' in condition:
+                if not isinstance(condition['item'],str): raise ValueError('item must be an exact ID or explicit tag')
+                condition['item'] = item_predicates.selector(condition['item'])
+            if 'predicate' in condition: condition['predicate'] = item_predicates.validate(condition['predicate'])
             _number(condition['count'], 'item count', low=1, integer=True)
             if condition.get('enchantments') is None or condition.get('enchantments') == []:
                 condition.pop('enchantments', None)
@@ -117,7 +125,17 @@ def validate_conditions(value):
                     del condition['durability']
         else:
             raise ValueError('Only position and item success conditions are supported')
+    validate_condition_registry(value, observation)
     return value
+
+
+def validate_condition_registry(conditions, observation):
+    """Only registry readiness/membership changes after a contract is accepted."""
+    if conditions is None or not isinstance(observation,dict):return
+    for condition in conditions:
+        if condition['kind']=='item':
+            item_predicates.validate_registry(condition.get('predicate',{}),observation)
+            if 'item' in condition:item_predicates.validate_registry(dict(items=condition['item']),observation)
 
 
 def validate_task_handoff(contract, *, dimension=None):
@@ -173,14 +191,33 @@ def validate_task_handoff(contract, *, dimension=None):
 
 
 def payload_conditions(payload):
+    """Read conditions from a payload already normalized at the entry boundary."""
     try:
         contract = json.loads(payload)
     except (ValueError, TypeError):
         return None  # Existing free-text contracts carry no structured criterion.
-    if isinstance(contract, dict) and 'hint_ids' in contract:
-        from .runtime_hints import validate_ids
-        validate_ids(contract['hint_ids'])
-    return validate_conditions(contract.get('success_conditions')) if isinstance(contract, dict) else None
+    return contract.get('success_conditions') if isinstance(contract, dict) else None
+
+
+def normalize_task_payload(payload, *, structured=False, dimension=None, observation=None):
+    """Validate/normalize once before accepting a model or initial Task entry."""
+    try:contract=json.loads(payload) if isinstance(payload,str) else payload
+    except ValueError:
+        if structured:raise
+        return payload # Generic harness entries also allow free-text goals.
+    if structured:
+        contract=validate_task_handoff(contract,dimension=dimension)
+    elif isinstance(contract,dict):
+        contract=copy.deepcopy(contract)
+        if 'hint_ids' in contract:
+            from .runtime_hints import validate_ids
+            validate_ids(contract['hint_ids'])
+        if 'success_conditions' in contract:
+            contract['success_conditions']=validate_conditions(contract['success_conditions'])
+    if isinstance(contract,dict):
+        validate_condition_registry(contract.get('success_conditions'),observation)
+        return json.dumps(contract,ensure_ascii=False,separators=(',',':'))
+    return payload
 
 
 def _all(states):
@@ -245,7 +282,9 @@ def _items(observation):
             complete = False
             continue
         slot = item['slot']
-        if slot in slots and slots[slot] != item:
+        if slot in slots and slots[slot] is None:
+            complete = False
+        elif slot in slots and slots[slot] != item:
             # Conflicting aliases are insufficient evidence, never extra items.
             slots[slot] = None
             complete = False
@@ -255,9 +294,15 @@ def _items(observation):
 
 
 def evaluate_conditions(conditions, observation):
-    conditions = validate_conditions(conditions)
+    """One-shot public evaluation of a raw condition list."""
+    return assess_conditions(validate_conditions(conditions),observation)
+
+
+def assess_conditions(conditions, observation):
+    """Evaluate accepted conditions without revalidating their static structure."""
     if conditions is None:
         return dict(state=UNKNOWN, reason='no_verifiable_conditions', conditions=[])
+    validate_condition_registry(conditions,observation)
     observation = observation if isinstance(observation, dict) else {}
     results = []
     for condition in conditions:
@@ -287,9 +332,13 @@ def evaluate_conditions(conditions, observation):
                 except ValueError:
                     complete = False
                     continue
-                if identifier != _identifier(condition['item']):
-                    continue
-                predicates = _stack_state(item, condition)
+                native = copy.deepcopy(condition.get('predicate', {}))
+                selection = item_predicates.matches(native,item,observation)
+                if 'item' in condition:
+                    legacy = item_predicates.matches(dict(items=condition['item']),item,observation)
+                    selection = False if False in (selection,legacy) else None if None in (selection,legacy) else True
+                if selection is False: continue
+                predicates = _all([_stack_state(item, condition), UNKNOWN if selection is None else SATISFIED])
                 if predicates == SATISFIED:
                     matched += count
                 elif predicates == UNKNOWN:

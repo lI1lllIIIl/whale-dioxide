@@ -28,8 +28,8 @@ class ScorerFixture:
     async def score(self, request):
         self.requests.append(copy.deepcopy(request))
         return dict(schema_version=REWARD_VERSION, episode_id=request['episode_id'], model=self.identity,
-            allocations=[dict(decision_id=d['decision_id'], milestones=[], process=[])
-                         for d in request['thinking_decisions']])
+            allocations=[dict(interval_index=i, milestones=[], process=0.)
+                         for i in range(len(request['thinking_decisions']))])
 
 
 def config_fixture():
@@ -74,7 +74,7 @@ async def collect_fixture(session):
 
 
 class ThinkingSegmentTests(unittest.IsolatedAsyncioTestCase):
-    async def test_generation_time_limit_before_world_deadline_is_still_an_invalid_decision(self):
+    async def test_generation_time_limit_is_not_an_invalid_decision(self):
         game = GameDouble(); session, policies = session_fixture(game, invalid=True)
         sample = policies[Mode.THINKING].sample
         def timed_sample(*args, **kwargs):
@@ -88,10 +88,27 @@ class ThinkingSegmentTests(unittest.IsolatedAsyncioTestCase):
         first = episode['steps'][0]
         self.assertTrue(first['accepted'])
         self.assertEqual(first['sample']['finish_reason'], 'time_limit')
-        self.assertEqual(first['invalid_reasons'], ['invalid_model_output'])
+        self.assertEqual(first['invalid_reasons'], [])
         scorer = ScorerFixture(); request = scoring_request(episode, config_fixture(), scorer)
         apply_scores(episode, request, await scorer.score(request))
-        self.assertEqual(first['transition']['reward'], -.1)
+        self.assertEqual(first['transition']['reward'], 0.)
+
+    async def test_zero_token_generation_limit_remains_raw_and_is_not_a_trainable_decision(self):
+        game=GameDouble();session,policies=session_fixture(game,invalid=True)
+        original=policies[Mode.THINKING].sample
+        def sample(*args,**kwargs):
+            value=original(*args,**kwargs)
+            if policies[Mode.THINKING].n==1:
+                value.update(finish_reason='time_limit',completion_ids=[],completion_mask=[],old_logprobs=[])
+            return value
+        policies[Mode.THINKING].sample=sample
+        await collect_fixture(session)
+        episode=retained_episode(session,collection_reason='world_time_budget')
+        self.assertTrue(all(step['sample']['completion_ids'] for step in episode['steps']))
+        self.assertTrue(all(not step['invalid_reasons'] for step in episode['steps']))
+        raw=[data for kind,data in game.events if kind=='generation' and data['mode']=='thinking']
+        self.assertEqual(raw[0]['sample']['completion_ids'],[])
+        self.assertEqual(raw[0]['sample']['normalized_finish_reason'],'time_limit')
 
     async def test_world_budget_during_generation_excludes_output_and_preserves_valid_tail(self):
         for first_task in (False, True):
@@ -144,8 +161,8 @@ class ThinkingSegmentTests(unittest.IsolatedAsyncioTestCase):
         episode['steps'][0]['invalid_reasons'].append('invalid_arguments')
         scorer = ScorerFixture(); request = scoring_request(episode, config_fixture(), scorer)
         self.assertEqual(request['available_milestones'], {})
-        self.assertEqual(request['raw_progress_events'], [])
-        self.assertNotIn(session.tasks.current['task_id'], {t['task_id'] for t in request['tasks']})
+        self.assertEqual(request['deaths'], [])
+        self.assertNotIn(session.tasks.current['task_id'], {t['task_id'] for t in request['task_costs']})
         self.assertTrue(all(s['accepted'] for s in episode['steps']))
         self.assertEqual(episode['steps'][0]['sample']['raw'], 'invalid fixture')
         self.assertEqual(episode['steps'][0]['sample']['old_logprobs'], [-1.])
@@ -235,10 +252,7 @@ class ThinkingSegmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(episode['steps']), 1)
         scorer = ScorerFixture(); request = scoring_request(episode, config_fixture(), scorer)
         scores = await scorer.score(request)
-        evidence = request['process_evidence'][0]
-        self.assertIsNone(evidence['task_id'])
-        self.assertEqual(evidence['decision_id'], episode['steps'][0]['decision_id'])
-        scores['allocations'][0]['process'] = [dict(evidence_id=evidence['evidence_id'], score=.2)]
+        scores['allocations'][0]['process'] = .2
         apply_scores(episode, request, scores)
         self.assertEqual(episode['reward'], .2)
         self.assertEqual(episode['reward_accounting']['role_rewards'][0]['budget_costs'], [])
@@ -270,7 +284,7 @@ class ThinkingSegmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('issued_task_id', episode['steps'][0])
         request = scoring_request(episode, config_fixture(), scorer)
         scores = await scorer.score(request)
-        scores['allocations'][0]['process'] = [dict(evidence_id=request['process_evidence'][0]['evidence_id'], score=.2)]
+        scores['allocations'][0]['process'] = .2
         apply_scores(episode, request, scores)
         self.assertEqual(episode['reward'], .2)
         self.assertEqual(episode['reward_accounting']['role_rewards'][0]['budget_costs'], [])
@@ -330,6 +344,32 @@ class ThinkingSegmentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(updates), 1); self.assertEqual(len(worlds), 1)
                 self.assertEqual(manifest['optimizer_steps'], 1)
                 self.assertEqual(checkpoints, [{}])  # finished world: no fake continuation
+
+    async def test_collected_deaths_reach_ppo_once_without_positive_environment_rewards(self):
+        game=GameDouble();session,_=session_fixture(game)
+        original=game.progress;emitted=False
+        async def progress():
+            nonlocal emitted
+            result=await original()
+            if game.gathers==1 and not emitted:
+                emitted=True
+                result.update(reward=.9,events=[dict(kind='death',component='base',death=1,reward=-.05,occurred_at_unix_ms=time.time()*1000),
+                    dict(kind='death',component='base',death=1,reward=-.05,occurred_at_unix_ms=time.time()*1000),
+                    dict(kind='death',component='base',death=2,reward=-.05,occurred_at_unix_ms=time.time()*1000),
+                    dict(kind='milestone',id='crafting_table',weight=1.)])
+            return result
+        session.base_progress=progress
+        await collect_fixture(session)
+        episode=retained_episode(session,collection_reason='world_time_budget')
+        scorer=ScorerFixture();request=scoring_request(episode,config_fixture(),scorer)
+        self.assertEqual(len(request['deaths']),2)
+        apply_scores(episode,request,await scorer.score(request))
+        self.assertAlmostEqual(sum(s['transition']['components']['death_penalty'] for s in episode['steps']),.1)
+        for step,account in zip(episode['steps'],episode['reward_accounting']['role_rewards']):
+            self.assertEqual(step['transition']['reward'],account['thinking_reward'])
+            self.assertEqual(step['transition']['components']['external_outcome'],0.)
+        self.assertEqual(len(ppo_targets(episode,PPO)['returns']),len(episode['steps']))
+        with self.assertRaisesRegex(ValueError,'only be applied once'):apply_scores(episode,request,await scorer.score(request))
 
     async def test_missing_scorer_fails_before_any_world(self):
         with patch('training.survival.SurvivalWorld') as world:

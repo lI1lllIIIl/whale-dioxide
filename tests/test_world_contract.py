@@ -17,18 +17,14 @@ from scripts.experiments import local_map_sft as sft
 class WorldContractTests(unittest.TestCase):
 
 
-    def test_reward_evidence_preserves_recorded_old_contract_instead_of_relabelling_it(self):
-        request=dict(schema_version='fixture',episode_id='old-rollout',goal='survive',milestone_rewards={},
-                     available_milestones=[],process_pool=0,tasks=[],thinking_decisions=[],
-                     process_evidence=[],raw_progress_events=[])
-        self.assertEqual(model_evidence(request)['coordinates']['version'],'unrecorded')
-        old=dict(version='role-world-local-xyz-v4',role_coordinates=dict(thinking='world',task='observation-local'))
-        request['coordinates']=old
+    def test_reward_model_view_keeps_boundary_world_coordinates_and_no_legacy_evidence(self):
+        request=dict(goal='survive',available_milestones={},process_pool=0,states=[dict(position=dict(x=100,y=70,z=20))],
+            intervals=[],coordinates=dict(version='recorded-old-contract'),tasks=[],raw_progress_events=[])
         original=copy.deepcopy(request)
-        self.assertEqual(model_evidence(request)['coordinates'],old)
+        self.assertEqual(model_evidence(request)['states'],request['states'])
+        self.assertNotIn('coordinates',model_evidence(request))
+        self.assertNotIn('tasks',model_evidence(request))
         self.assertEqual(request,original)
-        request['coordinates']=coordinate_contract()
-        self.assertEqual(model_evidence(request)['coordinates'],coordinate_contract())
 
 
 class WorldDatasetTests(unittest.TestCase):

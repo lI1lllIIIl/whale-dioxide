@@ -268,4 +268,74 @@ class SchedulingTests(unittest.TestCase):
         self.assertNotIn('thinking_adapter',c)
 
 
+class ExperimentEvaluationTests(unittest.TestCase):
+    def test_real_launcher_config_reaches_frozen_eval_with_final_checkpoint_and_failure_status(self):
+        from scripts.experiments.thinking_experiment import run
+        from training.survival_eval import thinking_evaluation_config, FrozenRollout
+        from tests.test_survival_eval import FrozenPolicy, rollout
+        source=json.loads((ROOT/'configs/rl/survival-thinking-vllm-deepseek.json').read_text())
+        commands=[]
+        def launch(command,**kwargs):
+            commands.append(command)
+            path=Path(command[command.index('--output')+1]);path.mkdir()
+            config=json.loads(Path(command[command.index('--config')+1]).read_text())
+            if len(commands)==1:
+                result=dict(status='completed',checkpoint='runs/fixture-final-checkpoint')
+            else:
+                self.assertIn('training.survival_eval',command)
+                self.assertIn('--thinking-experiment',command)
+                frozen=thinking_evaluation_config(config,config['initial_checkpoint'])
+                self.assertEqual(frozen['thinking_adapter'],str(ROOT/'runs/fixture-final-checkpoint/adapter'))
+                self.assertEqual(frozen['policy'],source['task_policy'])
+                game=GameDouble();policies={m:FrozenPolicy(m,game) for m in Mode}
+                rollout(game,policies) # Constructor enforces every role frozen.
+                self.assertTrue(all(not p.trainable for p in policies.values()))
+                result=dict(status='failed')
+            (path/'manifest.json').write_text(json.dumps(result))
+            return SimpleNamespace(returncode=0 if len(commands)==1 else 1)
+        with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-launcher-test-') as temp:
+            config=Path(temp)/'source.json';config.write_text(json.dumps(source))
+            output=Path(temp)/'result'
+            with self.assertRaisesRegex(RuntimeError,'evaluation failed'):run(config,output,launch=launch)
+            result=json.loads((output/'finished.json').read_text())
+            self.assertEqual(result['training_status'],'completed')
+            self.assertEqual(result['evaluation_status'],'failed')
+            self.assertEqual(result['status'],'failed')
+
+    def test_legacy_eval_collect_routes_to_frozen_run_without_training_load(self):
+        from training.vllm_thinking import main
+        source=json.loads((ROOT/'configs/rl/survival-thinking-vllm-deepseek.json').read_text())
+        source.update(split='eval',initial_checkpoint='runs/final-saved')
+        with tempfile.TemporaryDirectory() as directory:
+            config=Path(directory)/'eval.json';config.write_text(json.dumps(source))
+            with patch('sys.argv',['vllm_thinking','collect','--config',str(config),'--output','runs/frozen-only']), \
+                 patch('training.vllm_thinking.load_config',side_effect=AssertionError('train validation')), \
+                 patch('training.survival_eval.run',return_value=dict(status='failed')) as frozen:
+                with self.assertRaisesRegex(RuntimeError,'did not complete'):main()
+                passed=frozen.call_args.args[0]
+                self.assertEqual(passed['split'],'eval');self.assertEqual(passed['role'],'survival-evaluation')
+                self.assertEqual(passed['thinking_adapter'],str(ROOT/'runs/final-saved/adapter'))
+
+    def test_launcher_training_failure_marks_evaluation_not_run(self):
+        from scripts.experiments.thinking_experiment import run
+        source=json.loads((ROOT/'configs/rl/survival-thinking-vllm-deepseek.json').read_text())
+        with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-launcher-test-') as directory:
+            config=Path(directory)/'source.json';config.write_text(json.dumps(source))
+            out=Path(directory)/'result'
+            with self.assertRaisesRegex(OSError,'launch fixture'):
+                run(config,out,launch=lambda *args,**kwargs: (_ for _ in ()).throw(OSError('launch fixture')))
+            result=json.loads((out/'finished.json').read_text())
+            self.assertEqual(result['training_status'],'failed');self.assertEqual(result['evaluation_status'],'not_run')
+
+    def test_eval_split_cannot_enter_ppo_or_train_validation(self):
+        from training.vllm_thinking import main
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'eval.json'
+            path.write_text(json.dumps(dict(split='eval',initial_checkpoint='runs/final')))
+            with patch('sys.argv',['vllm_thinking','train','--config',str(path)]), \
+                 patch('training.vllm_thinking.update') as update:
+                with self.assertRaisesRegex(ValueError,'only supports frozen'):main()
+                update.assert_not_called()
+
+
 if __name__=='__main__': unittest.main()

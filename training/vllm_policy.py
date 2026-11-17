@@ -151,17 +151,19 @@ class VLLMPolicy:
                     first_token = time.monotonic()-started
                     self.log('vllm_first_token', dict(request_id=request_id, seconds=first_token))
 
-        async def stop():
+        async def stop(reason):
             await self.engine.abort(request_id)
             # Request-scoped abort keeps other worlds and role requests alive.
-            self.log('vllm_generation_cancelled', dict(request_id=request_id, stopped=True))
+            self.log('vllm_generation_cancelled', dict(request_id=request_id, stopped=True,
+                finish_reason=reason, normalized_finish_reason='time_limit' if reason == 'time_limit' else 'revoked',
+                engine_finish_reason=latest.outputs[0].finish_reason if latest else None))
 
         worker = asyncio.create_task(generate())
         timed_out = False
         try:
             await asyncio.wait_for(asyncio.shield(worker), max_time)
         except (asyncio.CancelledError, asyncio.TimeoutError) as error:
-            await finish_cleanup(asyncio.create_task(stop()))
+            await finish_cleanup(asyncio.create_task(stop('cancelled' if isinstance(error, asyncio.CancelledError) else 'time_limit')))
             worker.cancel()
             try: await finish_cleanup(worker)
             except asyncio.CancelledError: pass
@@ -193,6 +195,8 @@ class VLLMPolicy:
             generation_seconds=elapsed, inference_seconds=elapsed, first_token_seconds=first_token,
             finish_reason='time_limit' if timed_out else engine_finish_reason,
             engine_finish_reason=engine_finish_reason,
+            normalized_finish_reason=('time_limit' if timed_out else
+                {'stop':'completed', 'length':'token_limit', 'abort':'revoked'}.get(engine_finish_reason, engine_finish_reason)),
             backend='vllm', **(dict(behavior_logprobs=behavior) if self.record_logprobs else {}))
 
 

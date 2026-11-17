@@ -1,5 +1,6 @@
 """Async client for local and remote standard Agent API sessions."""
 import asyncio
+import copy
 import contextvars
 import math
 from pathlib import Path
@@ -127,7 +128,8 @@ class GameClient:
         local_map = await self._read_local_map(status['pos'])
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
-                'inventory_items': inventory['items'], 'empty_slots': inventory['empty_slots'],
+                'inventory_items': inventory['items'],
+                'item_tags': inventory.get('item_tags'), 'enchantment_tags': inventory.get('enchantment_tags'), 'empty_slots': inventory['empty_slots'],
                 'held_item': (inventory['held'] or {}).get('name'),
                 'offhand_item': inventory.get('offhand'),
                 'local_map': local_map,
@@ -174,8 +176,19 @@ class GameClient:
         cursor = tracker.cursor
         events = []
         while True:
+            sent=time.time()*1000
             batch = await self._post('/events', since=cursor, limit=500)
-            events.extend(batch['events'])
+            received=time.time()*1000
+            for original in batch['events']:
+                event=copy.deepcopy(original)
+                occurred=event.get('t');read_at=batch.get('read_at_unix_ms')
+                if type(occurred) in (int,float) and type(read_at) in (int,float) and received>=sent:
+                    # Offset bounds handle a remote API clock without assuming synchronization.
+                    event['_local_time_bounds_ms']=[sent+occurred-read_at,received+occurred-read_at]
+                elif urlsplit(self.base_url).hostname in ('localhost','127.0.0.1','::1') and type(occurred) in (int,float):
+                    event['_local_time_bounds_ms']=[occurred,occurred]
+                else:event['_local_time_bounds_ms']=None
+                events.append(event)
             next_cursor = batch['last_seq']
             if not batch.get('has_more'):
                 cursor = next_cursor

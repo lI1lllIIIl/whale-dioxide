@@ -3,6 +3,7 @@
 The harness and game remain alive between calls. The caller owns scheduling,
 world freezing, optimization and durable model checkpoints.
 """
+import asyncio
 import copy
 import json
 import math
@@ -13,10 +14,12 @@ from harness.runner import ControllerTransition, Entry, HarnessError, HarnessSta
 from training.policy import model_operation
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
 from harness.model_coordinates import model_request, resolve_model_message
-from harness.task_conditions import evaluate_conditions, payload_conditions
+from harness.task_conditions import assess_conditions, payload_conditions
 from harness.runtime_hints import RuntimeHints, CONTEXT_CHARS
 from harness.presentation import compact_messages
 from .interface import model_tools
+from .generation import output_error, normalize_finish
+from .reward_evidence import boundary_progress
 
 
 TASK_RETURN_VERSION = 'current-state-task-return-v1'
@@ -56,6 +59,8 @@ class TaskLifecycle:
         self.records, self.raw_progress_events = [], []
         self.inventory_high_water = None
         self.pending_death = False
+        self.thinking_acceptance = []
+        self.latest_observation = None
         self.on_finish, self.unassigned_evidence = on_finish, unassigned_evidence
         self.hints = RuntimeHints(runtime_hints, log=log)
 
@@ -86,17 +91,24 @@ class TaskLifecycle:
             contribution_id=contribution_id, task_id=self.current['task_id'], source=source,
             fact=copy.deepcopy(fact)))
 
-    def observe(self, observation):
+    async def observe(self, observation):
         if not isinstance(observation, dict):
             return
         task = self.current
+        if task and 'end_kind' not in task:
+            try:assessment = await asyncio.to_thread(assess_conditions,task['success_conditions'],observation)
+            except ValueError as error:
+                assessment = dict(state='unknown',reason='invalid_task_conditions',error=str(error),conditions=[])
+        # Only pure assessment runs in a worker. Commit lifecycle state on the
+        # event loop after the await; cancellation cannot publish a late result.
+        self.latest_observation = copy.deepcopy(observation)
         self.hints.observe(observation, task)
         if task and 'end_kind' not in task:
             task.setdefault('initial_observation', copy.deepcopy(observation))
             task['final_observation'] = copy.deepcopy(observation)
             task['progress'] = {k: copy.deepcopy(observation[k]) for k in
                                ('inventory', 'position', 'health', 'dimension') if k in observation}
-            task['condition_assessment'] = evaluate_conditions(task['success_conditions'], observation)
+            task['condition_assessment'] = assessment
         inventory = observation.get('inventory')
         if self.pending_death:
             self.pending_death = False
@@ -114,8 +126,34 @@ class TaskLifecycle:
                     dict(item=name, inventory_high_water=unit))
             self.inventory_high_water[name] = max(previous, count)
 
+    def accept_thinking(self, decision_id, accepted_at_unix_ms):
+        if any(entry['decision_id']==decision_id for entry in self.thinking_acceptance):return
+        self.thinking_acceptance.append(dict(decision_id=decision_id,accepted_at_unix_ms=accepted_at_unix_ms))
+
+    def death_owner(self, event):
+        if 'occurred_local_time_bounds_ms' in event:
+            bounds=event['occurred_local_time_bounds_ms']
+            if not isinstance(bounds,list) or len(bounds)!=2:
+                raise RuntimeError('Death event requires local occurrence time bounds')
+        else:
+            occurred=event.get('occurred_at_unix_ms')
+            bounds=[occurred,occurred] # Direct same-clock sources; HTTP supplies explicit bounds.
+        if any(type(value) not in (int,float) or not math.isfinite(value) for value in bounds) or bounds[0]>bounds[1]:
+            raise RuntimeError('Death event has missing or invalid occurrence time')
+        def owner_at(occurred):
+            return next((entry['decision_id'] for entry in reversed(self.thinking_acceptance)
+                         if entry['accepted_at_unix_ms'] < occurred),None)
+        before,after=map(owner_at,bounds)
+        if before!=after:
+            raise RuntimeError('Death occurrence time spans Thinking acceptance; attribution is unresolved')
+        return before # None is reserved for a death before the first accepted decision.
+
     def progress_events(self, events):
-        self.raw_progress_events.extend(copy.deepcopy(events))
+        for event in events:
+            event = copy.deepcopy(event)
+            if event.get('kind')=='death' and event.get('component')=='base':
+                event['thinking_decision_id'] = self.death_owner(event)
+            self.raw_progress_events.append(event)
         for event in events:
             if event.get('kind') == 'milestone':
                 self.record_evidence('progress_event', 'milestone:'+event['id'], event)
@@ -128,12 +166,13 @@ class TaskLifecycle:
             if source == 'interrupt' and self.current and self.current['status'] == 'suspended':
                 self.current['status'] = 'active'
                 return
+            conditions=payload_conditions(event['payload'])
             self.current = dict(task_id=uuid.uuid4().hex, contract=event['payload'], status='active',
                 started_game_seconds=self.clock.now(), decisions=0, progress={},
                 max_decisions=self.max_decisions, max_seconds=self.max_seconds,
                 assignment_id=uuid.uuid4().hex, assigned_by_turn=event.get('turn'), assigned_by_mode=source,
-                success_conditions=payload_conditions(event['payload']), environment_evidence=[], environment_results=[],
-                condition_assessment=evaluate_conditions(payload_conditions(event['payload']), None))
+                success_conditions=conditions, environment_evidence=[], environment_results=[],
+                condition_assessment=assess_conditions(conditions, None))
             try: contract = json.loads(event['payload'])
             except (TypeError, ValueError): contract = {}
             self.hints.select(event['payload'], self.current)
@@ -174,9 +213,11 @@ class TaskLifecycle:
         report = dict(kind='task_return', overall_goal=self.goal, task_id=task['task_id'],
             end_reason=task.get('end_reason', reason),
             condition_state=task['condition_assessment']['state'])
+        if task['condition_assessment'].get('reason')=='invalid_task_conditions':
+            report['validation_error']=dict(code='invalid_task_conditions',message=task['condition_assessment']['error'])
         return Entry(entry.source, entry.target, json.dumps(report, ensure_ascii=False, separators=(',', ':')))
 
-    def context(self, messages, mode=Mode.TASK, *, session=None):
+    async def context(self, messages, mode=Mode.TASK, *, session=None):
         messages = copy.deepcopy(messages)
         task = self.current
         # Replace any saved copy rather than accumulating hints in history/retries.
@@ -199,7 +240,10 @@ class TaskLifecycle:
                 if mode == Mode.THINKING:
                     # Assess against the very state Thinking sees, without
                     # rewriting the frozen task/reward evidence after return.
-                    assessment = evaluate_conditions(task['success_conditions'], value.get('state'))
+                    try: assessment = await asyncio.to_thread(assess_conditions,task['success_conditions'],
+                        self.latest_observation if isinstance(self.latest_observation,dict) else value.get('state'))
+                    except ValueError as error:
+                        assessment = dict(state='unknown',reason='invalid_task_conditions',error=str(error),conditions=[])
                     for entry in messages:
                         if entry['role'] != 'user': continue
                         try:
@@ -294,6 +338,8 @@ class FragmentCollector:
             sample = self.candidate[3]
             if self.fragment['steps'] and self.fragment['steps'][-1]['sample'] is sample:
                 self.fragment['steps'][-1]['accepted'] = True
+                if self.mode == Mode.THINKING:
+                    self.tasks.accept_thinking(self.fragment['steps'][-1]['decision_id'],time.time()*1000)
         self.candidate = None
 
     def _decision_evidence(self, source, contribution_id, fact):
@@ -335,7 +381,8 @@ class FragmentCollector:
         self.valid_prefix = dict(steps=steps, logical_tasks=copy.deepcopy(self.tasks.records),
             raw_progress_events=copy.deepcopy(self.tasks.raw_progress_events),
             decision_evidence=copy.deepcopy(self.decision_evidence),
-            final_observation=copy.deepcopy(self.observation), game_seconds=self.clock.now(),
+            final_observation=copy.deepcopy(self.observation),
+            final_boundary_progress=boundary_progress(self.progress), game_seconds=self.clock.now(),
             final_task_id=final_task_id, reason=reason)
 
     def discard_candidate(self, reason='event_before_dispatch'):
@@ -412,7 +459,7 @@ class FragmentCollector:
         observer = self.options.modes[Mode(self.runtime.pending_request['mode'])].observe
         if observer: self.observation = await observer()
         await self.read_progress()
-        self.tasks.observe(self.observation)
+        await self.tasks.observe(self.observation)
         messages = copy.deepcopy(messages)
         for message in reversed(messages):
             if message['role'] != 'user': continue
@@ -425,7 +472,7 @@ class FragmentCollector:
                 value['global_progress'] = clean({k: v for k, v in self.progress.items() if k not in ('reward', 'events')})
                 message['content'] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
                 break
-        messages = self._task_context(messages)
+        messages = await self._task_context(messages)
         self.runtime.pending_request.update(messages=copy.deepcopy(messages), observation=copy.deepcopy(self.observation),
                                             bootstrap_ready=True)
         self.runtime.global_progress = copy.deepcopy({k: v for k, v in self.progress.items() if k not in ('reward', 'events')})
@@ -472,14 +519,14 @@ class FragmentCollector:
             self.runtime.pending_request = None
         raise FragmentBoundary()
 
-    def _task_context(self, messages):
-        return self.tasks.context(messages, self.runtime.mode, session=self.runtime.sessions.get(self.runtime.mode))
+    async def _task_context(self, messages):
+        return await self.tasks.context(messages, self.runtime.mode, session=self.runtime.sessions.get(self.runtime.mode))
 
     async def complete(self, mode, messages, tools):
         if self.mode == Mode.THINKING and self.behavior_versions != {m.value:p.version for m,p in self.policies.items()}:
             raise ValueError('Thinking collection behavior versions changed before segment scoring')
         self.observation = copy.deepcopy(self.runtime.pending_request['observation'])
-        self.tasks.observe(self.observation)
+        await self.tasks.observe(self.observation)
         task = self.tasks.current
         task_ended = self.mode == Mode.TASK and task and task['status'] == 'returned'
         stop = self.stop()
@@ -489,6 +536,9 @@ class FragmentCollector:
             self.tasks.finish('world_completed' if success else 'world_truncated', self.stop_reason)
         if not self.world_done and mode == Mode.TASK and task and task.get('end_kind') == 'death':
             raise ControllerTransition(Mode.THINKING, None, 'task_death')
+        if (not self.world_done and mode == Mode.TASK and task
+                and task['condition_assessment'].get('reason')=='invalid_task_conditions'):
+            raise ControllerTransition(Mode.THINKING,None,'invalid_task_conditions')
         if not self.world_done and mode == Mode.TASK and self.tasks.expired():
             raise ControllerTransition(Mode.THINKING, None, 'task_budget_expired')
         if not self.world_done and mode == Mode.TASK and self.tasks.hints.invalidated:
@@ -508,7 +558,7 @@ class FragmentCollector:
             raise WorldBoundary(self.stop_reason)
         policy = self.policies[mode]
         if not self.runtime.pending_request.get('bootstrap_ready'):
-            messages = self._task_context(messages)
+            messages = await self._task_context(messages)
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
         decision, model_messages = None, messages
         if self.options.coordinate_binding:
@@ -527,17 +577,23 @@ class FragmentCollector:
         # The phased world's play window admits new actions; it does not cancel
         # a generation already admitted before the cutoff. Hard run limits and
         # cancellation still revoke replies before dispatch.
+        normalize_finish(sample)
         self.base_log('generation', dict(coordinate_version=COORDINATE_VERSION, coordinate_space='world', mode=mode.value, sample=sample, task_id=task['task_id'] if task else None))
         stop = self.stop()
         if stop and not (stop == 'world_time_budget' and self.finish_action_after_time_budget):
             self.base_log('generation_discarded', dict(policy_version=sample['policy_version'],
-                sampling_seed=sample.get('sampling_seed'), reason=stop, eligible_for_update=False))
+                sampling_seed=sample.get('sampling_seed'), reason=stop, eligible_for_update=False,
+                normalized_finish_reason='world_deadline' if stop == 'world_time_budget' else 'revoked',
+                engine_finish_reason=sample.get('engine_finish_reason')))
             self.world_done, self.stop_reason = True, stop
             self.tasks.finish('world_truncated', stop)
             raise WorldBoundary(stop)
         if mode == Mode.TASK and task:
             task['decisions'] += 1
-        if mode == self.mode:
+        error = output_error(sample)
+        empty_limit = (error is not None and error.code in ('generation_time_limit','generation_token_limit')
+                       and sample.get('completion_ids') == [])
+        if mode == self.mode and not empty_limit:
             previous = self.fragment['steps'][-1] if self.fragment['steps'] else None
             reward_before = previous.get('_reward_before') if previous is not None else None
             transition = copy.deepcopy(previous.get('transition')) if previous is not None else None
@@ -550,6 +606,7 @@ class FragmentCollector:
                                          task_contract=task['contract'])
             step = dict(messages=copy.deepcopy(model_messages), sample=sample,
                 observation_before=copy.deepcopy(self.observation),
+                boundary_progress=boundary_progress(self.progress),
                 _reward_before=self.reward, environment_reward_before=self.reward, game_seconds_before=before,
                 harness_turn=self.runtime.turns,
                 decision_id=uuid.uuid4().hex, accepted=False, environment_results=[], invalid_reasons=[],
@@ -561,9 +618,11 @@ class FragmentCollector:
             # Frozen Task decisions still consume the same logical-task budget;
             # a reply revoked before dispatch must undo that count as well.
             self.candidate = (None, None, None, sample, task)
-        if sample['parse_error'] or not sample['message'].get('tool_calls'):
-            raise HarnessError('invalid_model_output', 'Emit one complete function call. No action was executed; '+
-                               (sample['parse_error'] or 'Generation ended without a function call.'))
+        if error:
+            if error.code in ('generation_revoked', 'world_time_budget', 'generation_failure'):
+                self.discard_candidate(error.code)
+                raise WorldBoundary(error.code)
+            raise error
         message = resolve_model_message(decision, sample['message']) if decision else sample['message']
         try: validate_message(message)
         except HarnessError as error:
@@ -607,7 +666,7 @@ class FragmentCollector:
             harness=self.runtime.snapshot(), task=self.tasks.current, game_seconds=self.clock.now(),
             reward=self.reward, progress=self.progress, index=self.index, sample_index=self.sample_index,
             task_records=self.tasks.records, raw_progress_events=self.tasks.raw_progress_events,
-            inventory_high_water=self.tasks.inventory_high_water,
+            inventory_high_water=self.tasks.inventory_high_water, thinking_acceptance=self.tasks.thinking_acceptance,
             runtime_hints=self.tasks.hints.snapshot(),
             world_episode_id=self.world_episode_id, thinking_steps=self.thinking_steps,
             decision_evidence=self.decision_evidence, valid_prefix=self.valid_prefix))
@@ -629,6 +688,7 @@ class FragmentCollector:
         self.runtime = HarnessState.restore(value['harness'])
         self.clock.elapsed, self.clock.paused = value['game_seconds'], True
         self.tasks.current = copy.deepcopy(value['task'])
+        self.tasks.latest_observation = copy.deepcopy(live_observation)
         self.tasks.records = copy.deepcopy(value.get('task_records', []))
         self.tasks.raw_progress_events = copy.deepcopy(value.get('raw_progress_events', []))
         self.tasks.inventory_high_water = copy.deepcopy(value.get('inventory_high_water'))
@@ -637,5 +697,6 @@ class FragmentCollector:
         self.index, self.sample_index = value['index'], value['sample_index']
         self.world_episode_id = value.get('world_episode_id', self.world_episode_id)
         self.thinking_steps = copy.deepcopy(value.get('thinking_steps', []))
+        self.tasks.thinking_acceptance = copy.deepcopy(value['thinking_acceptance'])
         self.decision_evidence = copy.deepcopy(value.get('decision_evidence', []))
         self.valid_prefix = copy.deepcopy(value.get('valid_prefix'))

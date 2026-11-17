@@ -5,7 +5,7 @@ import unittest
 
 from harness.model_coordinates import DecisionCoordinates, WorldCoordinateModel
 from harness.runner import HarnessOptions, Mode, ModeOptions, run_harness, switch_tool
-from harness.task_conditions import evaluate_conditions, validate_task_handoff
+from harness.task_conditions import evaluate_conditions, validate_task_handoff, normalize_task_payload
 from scripts.local_model_server import parse_tools
 from training.fragments import GameClock, TaskLifecycle
 from training.interface import model_tools
@@ -40,8 +40,9 @@ class HandoffTests(unittest.TestCase):
         original = copy.deepcopy(payload)
         decision = DecisionCoordinates(messages(), 'thinking')
         resolved = decision.resolve_message(parse(payload))
-        contract = json.loads(json.loads(resolved['tool_calls'][0]['function']['arguments'])['payload'])
-        self.assertEqual(contract['success_conditions'], [dict(kind='item', item='spruce_log', count=3)])
+        contract = json.loads(normalize_task_payload(json.loads(resolved['tool_calls'][0]['function']['arguments'])['payload'],
+            structured=True,dimension='overworld'))
+        self.assertEqual(contract['success_conditions'], [dict(kind='item', item='minecraft:spruce_log', count=3)])
         self.assertEqual(evaluate_conditions(contract['success_conditions'], observation())['state'], 'unsatisfied')
         observed = observation(); observed['inventory_items'] = [dict(slot=9, name='spruce_log', count=3)]
         self.assertEqual(evaluate_conditions(contract['success_conditions'], observed)['state'], 'satisfied')
@@ -140,7 +141,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                     type='function', function=dict(name='switch_mode', arguments=json.dumps(dict(mode='thinking', payload=None))))]))
 
         async def observe():
-            state = observation(); tasks.observe(state); return state
+            state = observation(); await tasks.observe(state); return state
 
         def log(kind, data):
             if kind == 'harness_transition': tasks.transition(data)

@@ -181,25 +181,25 @@ for (const [output, [count, ingredients]] of Object.entries(input.recipes)) {
             with self.assertRaises(ValueError): settings(config)
 
 
-class HintLifecycleTests(unittest.TestCase):
+class HintLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def tasks(self, config=None):
         self.audit = []
         return TaskLifecycle(GameClock(clock=lambda: 0), runtime_hints=config,
                              log=lambda kind, data: self.audit.append((kind, copy.deepcopy(data))))
 
-    def start(self, tasks, observation, ids):
-        tasks.context(envelope(observation), Mode.THINKING)
+    async def start(self, tasks, observation, ids):
+        await tasks.context(envelope(observation), Mode.THINKING)
         tasks.transition({'from': 'thinking', 'to': 'task', 'payload': json.dumps(assignment(ids))})
 
-    def test_model_can_select_unoffered_hint_and_task_keeps_only_it(self):
+    async def test_model_can_select_unoffered_hint_and_task_keeps_only_it(self):
         tasks = self.tasks(); observed = state({'wooden_pickaxe': 1})
-        context = observation_message(tasks.context(envelope(observed), Mode.THINKING))['runtime_hints']
+        context = observation_message(await tasks.context(envelope(observed), Mode.THINKING))['runtime_hints']
         self.assertIn('stone', context['candidate_ids'])
         self.assertNotIn('shelter', context['candidate_ids'])
         self.assertIn('shelter', context['directory'])
         tasks.transition({'from': 'thinking', 'to': 'task', 'payload': json.dumps(assignment(['shelter']))})
         for inventory in ({'wooden_pickaxe': 1}, {'iron_pickaxe': 1}):
-            context = observation_message(tasks.context(envelope(state(inventory)), Mode.TASK))['runtime_hints']
+            context = observation_message(await tasks.context(envelope(state(inventory)), Mode.TASK))['runtime_hints']
             self.assertEqual([e['id'] for e in context['entries']], ['shelter'])
             self.assertNotIn('directory', context)
         self.assertEqual(tasks.current['runtime_hints']['selected_ids'], ['shelter'])
@@ -209,66 +209,66 @@ class HintLifecycleTests(unittest.TestCase):
         shown = [d for k, d in self.audit if k == 'runtime_hint_context'][-1]
         self.assertEqual(shown['entry_versions'], {'shelter': ENTRIES['shelter']['version']})
 
-    def test_missing_facts_never_satisfy_success_and_history_does_not_supply_tools(self):
+    async def test_missing_facts_never_satisfy_success_and_history_does_not_supply_tools(self):
         tasks = self.tasks()
         value = assignment(['stone']); value['success_conditions'] = [dict(kind='item', item='cobblestone', count=1)]
         tasks.transition({'from': 'thinking', 'to': 'task', 'payload': json.dumps(value)})
-        tasks.observe({})
+        await tasks.observe({})
         self.assertEqual(tasks.current['condition_assessment']['state'], 'unknown')
 
-    def test_omitted_selection_uses_first_candidate_and_explicit_empty_selects_none(self):
+    async def test_omitted_selection_uses_first_candidate_and_explicit_empty_selects_none(self):
         for ids, expected in ((None, ['stone']), ([], [])):
             tasks = self.tasks()
-            self.start(tasks, state({'wooden_pickaxe': 1}), ids)
-            shown = observation_message(tasks.context(envelope(state({'wooden_pickaxe': 1})), Mode.TASK))
+            await self.start(tasks, state({'wooden_pickaxe': 1}), ids)
+            shown = observation_message(await tasks.context(envelope(state({'wooden_pickaxe': 1})), Mode.TASK))
             self.assertEqual(shown['runtime_hints']['selected_ids'], expected)
             self.assertEqual([entry['id'] for entry in shown['runtime_hints']['entries']], expected)
 
-    def test_tool_loss_replans_but_missing_observation_and_normal_progress_do_not(self):
+    async def test_tool_loss_replans_but_missing_observation_and_normal_progress_do_not(self):
         tasks = self.tasks(); original = state({'wooden_pickaxe': 1})
-        self.start(tasks, original, ['stone'])
-        tasks.observe(original)
+        await self.start(tasks, original, ['stone'])
+        await tasks.observe(original)
         tasks.current['decisions'] += 1
-        tasks.observe(state({'wooden_pickaxe': 1, 'cobblestone': 1}))
+        await tasks.observe(state({'wooden_pickaxe': 1, 'cobblestone': 1}))
         self.assertIsNone(tasks.hints.invalidated)
-        tasks.observe({})
+        await tasks.observe({})
         self.assertIsNone(tasks.hints.invalidated)
-        tasks.observe(state())
+        await tasks.observe(state())
         self.assertEqual(tasks.hints.invalidated, 'task_prerequisite_changed')
 
-    def test_stagnation_counts_accepted_decisions_and_return_uses_compact_error(self):
+    async def test_stagnation_counts_accepted_decisions_and_return_uses_compact_error(self):
         tasks = self.tasks(dict(stagnation_decisions=3)); original = state({'wooden_pickaxe': 1})
-        self.start(tasks, original, ['stone'])
-        tasks.observe(original)
-        for _ in range(20): tasks.observe(original)
+        await self.start(tasks, original, ['stone'])
+        await tasks.observe(original)
+        for _ in range(20): await tasks.observe(original)
         self.assertIsNone(tasks.hints.invalidated)
         for i in range(1, 4):
             tasks.current['decisions'] = i
-            tasks.observe(original)
+            await tasks.observe(original)
         self.assertEqual(tasks.hints.invalidated, 'task_stagnation')
         tasks.record(dict(status='failed', error=dict(code='no_candidates', details='RAW_DO_NOT_COPY')))
         tasks.finish('returned', 'model_handoff', normal_return=True)
-        context = observation_message(tasks.context(envelope(original), Mode.THINKING))['runtime_hints']
+        context = observation_message(await tasks.context(envelope(original), Mode.THINKING))['runtime_hints']
         self.assertEqual(context['candidate_ids'][0], 'explore')
         self.assertEqual(context['last_task']['last_error'], 'no_candidates')
         self.assertNotIn('RAW_DO_NOT_COPY', json.dumps(context))
 
-    def test_death_reselects_and_snapshot_keeps_selection(self):
-        tasks = self.tasks(); self.start(tasks, state({'stone_pickaxe': 1}), ['iron'])
-        tasks.progress_events([dict(kind='death', component='base')])
-        tasks.observe(state())
+    async def test_death_reselects_and_snapshot_keeps_selection(self):
+        tasks = self.tasks(); await self.start(tasks, state({'stone_pickaxe': 1}), ['iron'])
+        tasks.progress_events([dict(kind='death', component='base', occurred_at_unix_ms=1000)])
+        await tasks.observe(state())
         self.assertEqual(tasks.current['end_kind'], 'death')
-        context = observation_message(tasks.context(envelope(state()), Mode.THINKING))['runtime_hints']
+        context = observation_message(await tasks.context(envelope(state()), Mode.THINKING))['runtime_hints']
         self.assertEqual(context['candidate_ids'][0], 'recovery')
         restored = RuntimeHints()
         restored.restore(json.loads(json.dumps(tasks.hints.snapshot())))
         self.assertEqual(restored.snapshot(), tasks.hints.snapshot())
 
-    def test_context_is_bounded_idempotent_and_disabled_has_no_effect(self):
+    async def test_context_is_bounded_idempotent_and_disabled_has_no_effect(self):
         tasks = self.tasks(); observed = state({'wooden_pickaxe': 1})
-        self.start(tasks, observed, ['stone'])
-        once = tasks.context(envelope(observed), Mode.TASK)
-        self.assertEqual(tasks.context(once, Mode.TASK), once)
+        await self.start(tasks, observed, ['stone'])
+        once = await tasks.context(envelope(observed), Mode.TASK)
+        self.assertEqual(await tasks.context(once, Mode.TASK), once)
         # Check all legal compositions, including entries chosen outside the shortlist.
         tasks.hints.render('thinking', observed, {}, tasks.current)
         for ids in itertools.combinations(ENTRIES, 3):
@@ -279,14 +279,14 @@ class HintLifecycleTests(unittest.TestCase):
                 self.assertLessEqual(len(json.dumps(json.dumps(payload, separators=(',', ':')))) + 24, CONTEXT_CHARS)
         disabled = self.tasks(dict(enabled=False))
         messages = envelope(observed)
-        self.assertEqual(disabled.context(messages, Mode.THINKING), messages)
-        self.start(disabled, observed, ['stone'])
-        disabled.observe(observed)
+        self.assertEqual(await disabled.context(messages, Mode.THINKING), messages)
+        await self.start(disabled, observed, ['stone'])
+        await disabled.observe(observed)
         disabled.current['decisions'] = 50
-        disabled.observe(observed)
+        await disabled.observe(observed)
         self.assertIsNone(disabled.hints.invalidated)
         self.assertNotIn('runtime_hints', disabled.current)
-        self.assertNotIn('runtime_hints', observation_message(disabled.context(messages, Mode.TASK)))
+        self.assertNotIn('runtime_hints', observation_message(await disabled.context(messages, Mode.TASK)))
         self.assertEqual(self.audit, [])
 
 

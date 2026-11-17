@@ -7,7 +7,7 @@ import copy
 
 from harness.runner import Mode
 from training.task_rewards import account_scores, reward_input, scorer_identity
-from training.reward_evidence import projected_records
+from training.reward_evidence import episode_states
 
 
 THINKING_SEGMENT_VERSION = 'thinking-task-prefix-v1'
@@ -65,6 +65,7 @@ def retained_episode(collector, *, collection_reason):
         interface_sha256=collector.interface_sha256, coordinates=copy.deepcopy(collector.fragment['coordinates']), steps=steps, reward=None,
         initial_observation=copy.deepcopy(steps[0]['observation_before']),
         final_observation=copy.deepcopy(prefix['final_observation']),
+        final_boundary_progress=copy.deepcopy(prefix.get('final_boundary_progress')),
         logical_tasks=copy.deepcopy(prefix['logical_tasks']),
         raw_progress_events=copy.deepcopy(prefix['raw_progress_events']),
         decision_evidence=copy.deepcopy(prefix['decision_evidence']),
@@ -83,11 +84,9 @@ def retained_episode(collector, *, collection_reason):
 
 def scoring_request(episode, config, scorer):
     identity = require_scorer(scorer)
-    tasks, decisions, evidence = projected_records(episode)
-    return reward_input(episode['episode_id'], tasks, episode['raw_progress_events'],
-        evidence, config['episode_seconds'], progress_rewards=config['progress_rewards'],
-        config=config['task_reward_accounting'], scorer=identity, thinking_decisions=decisions,
-        goal=episode['task_id'], coordinates=episode.get('coordinates'))
+    return reward_input(episode['episode_id'], episode['logical_tasks'], episode['raw_progress_events'],
+        config['episode_seconds'], progress_rewards=config['progress_rewards'], states=episode_states(episode),
+        config=config['task_reward_accounting'], scorer=identity, thinking_decisions=episode['steps'], goal=episode['task_id'])
 
 
 def apply_scores(episode, request, scores):
@@ -105,7 +104,7 @@ def apply_scores(episode, request, scores):
         step['transition'].update(reward=reward['thinking_reward'], components=dict(
             external_outcome=reward['outcome_score'],
             budget_cost=sum(item['total_cost'] for item in reward['budget_costs']),
-            invalid_decision_penalty=reward['invalid_decision_penalty']))
+            invalid_decision_penalty=reward['invalid_decision_penalty'], death_penalty=reward['death_penalty']))
     episode.update(reward=sum(s['transition']['reward'] for s in episode['steps']),
                    external_reward_status='scored')
     accounting['training_integration'] = THINKING_SEGMENT_VERSION
