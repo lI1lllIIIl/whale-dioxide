@@ -1,10 +1,12 @@
 """vLLM sampling for the survival harness; optimization uses a separate HF phase."""
 import asyncio
 import copy
+from contextlib import contextmanager
 import hashlib
 import importlib.metadata
 import json
 import math
+import os
 import time
 import uuid
 
@@ -16,7 +18,8 @@ from training.policy import HFPolicy
 
 def inference_settings(value=None):
     result = dict(backend='hf', gpu_memory_utilization=dict(task=.6, interrupt=.3),
-                  enforce_eager=False, enable_prefix_caching=True, max_context_tokens=None, max_num_seqs=1)
+                  enforce_eager=False, enable_prefix_caching=True, max_context_tokens=None, max_num_seqs=1,
+                  attention_backend=None, gemm_tuning_file=None)
     if isinstance(value, dict) and 'api_models' in value:
         result['api_models'] = None
     if value is not None:
@@ -27,6 +30,9 @@ def inference_settings(value=None):
         raise ValueError('evaluation.inference.backend must be hf, vllm or api')
     if type(result['max_num_seqs']) is not int or result['max_num_seqs'] < 1:
         raise ValueError('evaluation.inference.max_num_seqs must be a positive integer')
+    for key in ('attention_backend', 'gemm_tuning_file'):
+        if result[key] is not None and (not isinstance(result[key], str) or not result[key].strip()):
+            raise ValueError(f'evaluation.inference.{key} must be a nonempty string or null')
     if result['backend'] == 'api':
         from training.api_policy import api_models
         result['api_models'] = api_models(result.get('api_models'))
@@ -43,6 +49,31 @@ def inference_settings(value=None):
     if limit is not None and (type(limit) is not int or not 1024 <= limit <= 131072):
         raise ValueError('evaluation.inference.max_context_tokens must be null or an integer from 1024 to 131072')
     return result
+
+
+@contextmanager
+def gemm_tuning_environment(filename):
+    """Give spawned inference workers an offline table without enabling live tuning.
+
+    PyTorch substitutes %d with the device ordinal in the filename. Restore the
+    parent's environment so this setting cannot leak into the HF update phase.
+    """
+    if filename is None:
+        yield
+        return
+    values = dict(PYTORCH_TUNABLEOP_ENABLED='1', PYTORCH_TUNABLEOP_TUNING='0',
+                  PYTORCH_TUNABLEOP_RECORD_UNTUNED='0',
+                  PYTORCH_TUNABLEOP_FILENAME=str(local_path(filename)))
+    previous = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def inference_policy(config, settings):
@@ -167,7 +198,7 @@ class VLLMPolicy:
 
 class VLLMPolicies:
     def __init__(self, settings, log=None):
-        self.settings, self.log, self.engines = settings, log or (lambda *_: None), []
+        self.settings, self.log, self.engines = inference_settings(settings), log or (lambda *_: None), []
 
     async def load(self, c):
         from transformers import AutoTokenizer
@@ -191,10 +222,13 @@ class VLLMPolicies:
                 gpu_memory_utilization=self.settings['gpu_memory_utilization'][modes[0].value],
                 enforce_eager=self.settings['enforce_eager'],
                 enable_prefix_caching=self.settings['enable_prefix_caching'],
+                attention_config=({'backend': self.settings['attention_backend']}
+                                  if self.settings['attention_backend'] else {}),
                 language_model_only=True, enable_lora=bool(adapters),
                 max_lora_rank=max(v['lora_r'] for v in configs.values()),
                 max_loras=max(1,len(adapters)), seed=c['seed'])
-            engine = AsyncLLM.from_engine_args(args)
+            with gemm_tuning_environment(self.settings['gemm_tuning_file']):
+                engine = AsyncLLM.from_engine_args(args)
             self.engines.append(engine)
             tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
             for m in modes:
@@ -207,6 +241,8 @@ class VLLMPolicies:
                     max_new_tokens=configs[m]['max_new_tokens'],
                     shared_engine_modes=[v.value for v in modes], evaluated_adapter=evaluated,
                     max_num_seqs=self.settings['max_num_seqs'])
+                metadata.update(attention_backend=self.settings['attention_backend'],
+                                gemm_tuning_file=self.settings['gemm_tuning_file'])
                 policies[m] = VLLMPolicy(configs[m], tokenizer, engine, thinking=m in (Mode.THINKING, Mode.TASK),
                     adapter=adapter, saved=saved, metadata=metadata, log=self.log)
             self.log('vllm_engine_ready', dict(modes=[m.value for m in modes], model=config['model'],

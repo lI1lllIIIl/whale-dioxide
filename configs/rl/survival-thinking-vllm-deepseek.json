@@ -114,7 +114,9 @@
     "gpu_memory_utilization": {
       "task": 0.55,
       "interrupt": 0.35
-    }
+    },
+    "attention_backend": "TRITON_ATTN",
+    "gemm_tuning_file": "environments/gemm/gfx1100-rocm721-bf16-%d.csv"
   },
   "thinking_reward_model": {
     "id": "frozen-thinking-reward",

@@ -16,7 +16,7 @@ HIP_VISIBLE_DEVICES=0 VLLM_PLUGINS='' "$AIMC_VLLM_PYTHON" -B -m training.surviva
 
 上面显式选择服务器容器暴露的 GPU 0。本机实测 PyTorch 的 AMD 管理库报告宿主机 8 卡，而 HIP 运行时只暴露 1 卡；不指定可见设备会在 `manual_seed` 处越界。其他主机应按实际设备选择。`VLLM_PLUGINS=''` 关闭第三方插件自动发现；本入口使用 BF16，不需要外部在线量化插件。
 
-`evaluation.inference` 包含 `backend`、`gpu_memory_utilization.task`、`gpu_memory_utilization.interrupt`、`enforce_eager`、`enable_prefix_caching`、`max_context_tokens` 和 `max_num_seqs`，均可通过现有 `--set` 在运行前覆盖。显存比例按整张 GPU 计算；Task 的份额由 Task/Thinking 共用。当前 9B 评估配置分别为 0.55、0.35。两个引擎的比例之和需小于 1。
+`evaluation.inference` 包含 `backend`、`gpu_memory_utilization.task`、`gpu_memory_utilization.interrupt`、`enforce_eager`、`enable_prefix_caching`、`max_context_tokens`、`max_num_seqs`、`attention_backend` 和 `gemm_tuning_file`，均可通过现有 `--set` 在运行前覆盖。显存比例按整张 GPU 计算；Task 的份额由 Task/Thinking 共用。当前 9B 评估配置分别为 0.55、0.35。两个引擎的比例之和需小于 1。
 
 当前 9B 评估配置通过 `evaluation.inference.max_context_tokens=131072` 为三个角色指定 128K 总窗口（输入加预留输出），同时用于请求预算检查和 vLLM 的 `max_model_len`。省略该参数或设为 `null` 时沿用各角色 policy 的窗口。覆盖按当前评估配置应用，不改写 checkpoint 或训练配置；HF 评估也采用同一请求预算覆盖。vLLM 启动仍须通过模型长度与 KV 缓存容量检查。角色输出上限、历史保留规则不随窗口增大而改变。
 
@@ -53,6 +53,18 @@ uv pip install --python "$AIMC_PYTHON" --no-deps --no-build-isolation \
 服务器所需 OpenMPI、hwloc、libevent pthreads、libdw、ROCm profiler SDK/AQLprofile 仅解包到 `.runtime/vllm-rocm721/sysroot`。Triton 编译使用现有 `/opt/rocm/llvm/bin/clang` 与 `ld.lld`；Python 3.12 开发头文件也仅解包到该 sysroot。激活脚本追加库路径并设置 `CC` 到包含这些头文件路径的编译器包装脚本，不安装或覆盖系统包。初始安装记录保存在 `runs/vllm-preparation-20261113T124628Z/`，后续真实运行及工具链补充记录在 `runs/vllm-runtime-check-20261113T133824Z/`。包导入和小矩阵计算通过仅证明运行库就绪，真实模型、LoRA、取消和游戏联调需分别检查运行结果。
 
 ## 真实推理检查
+
+### gfx1100 上的 Triton attention 与 GEMM 调优
+
+`configs/rl/survival-thinking-vllm-deepseek.json` 的顶层 `inference` 显式使用 `attention_backend="TRITON_ATTN"`，保留 BF16、LoRA、图编译及 prefix caching。`null` 沿用 vLLM 的自动选择。该硬件上的 9B attention 参数会使默认 ROCm 路径回退；显式选择 Triton 的收益须用相同输入的实际生成测量。
+
+`gemm_tuning_file="environments/gemm/gfx1100-rocm721-bf16-%d.csv"` 让推理 worker 读取离线 TunableOp 表，`%d` 由 PyTorch 替换为设备序号。启动 worker 时启用 TunableOp、关闭在线调优和未调优尺寸记录；启动完成后恢复父进程环境，HF 更新阶段不继承这项设置。表中未覆盖的尺寸使用默认 BLAS 算法。`null` 不设置相关环境变量；配置选择及表来源记录在策略 metadata 和 `environments/gemm/gfx1100-rocm721-bf16.json` 中。
+
+随仓库提供的表只针对 gfx1100、Torch 2.10.0、ROCm 7.2.1 及清单中列出的 rocBLAS/hipBLASLt 版本，覆盖真实 9B/4B 推理记录中的 45 种 BF16 GEMM 尺寸。换硬件或运行库后应重新采集并调优，或把 `gemm_tuning_file` 设为 `null`。调优脚本是 `scripts/experiments/inference_optimization_20261117/tune_gemm.py`；它用独立的 GPU 锁离线搜索，并逐尺寸比较所选算法与默认算法的随机输入输出。
+
+`scripts/experiments/inference_optimization_20261117/benchmark.py` 用当前 `VLLMPolicies` 回放归档的三个角色 prompt token IDs，比较 1、4、8 个同时请求；加载、预热和 profiler 采集均不计入计时批次。`--config` 选择归档模型和 adapter，`--inference-config` 选择当前推理设置，`--inputs` 选择归档输入，`--output` 必须是新目录。加 `--gemm-tuning-file off` 可测仅 Triton 的对照。默认每组重复三次、每请求生成 128 tokens，同时记录单请求 decode token/s、含首 token 等待的总吞吐、TTFT 和 Thinking 的原生采样 logprobs。这是固定提示词的预热后推理测试；真实多世界混合请求及游戏进展需单独评估。
+
+### 早期后端验收记录
 
 2026-11-13 在上述 gfx1100 服务器上使用三个先前 HF 运行的最终请求验证。请求 token IDs 逐个一致，分别为 2024、5357、5483。Task 请求日志早于控制器注入 `logical_task`；对比输入从原始 token 记录恢复该字段，并重新编码确认一致。没有删减上下文或工具。
 

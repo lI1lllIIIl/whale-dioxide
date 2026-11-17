@@ -1,0 +1,24 @@
+{
+  "created_at": "2026-11-17T07:35:41.200048+00:00",
+  "gpu_arch": "gfx1100",
+  "torch": "2.10.0+git8514f05",
+  "vllm": "0.20.2rc1.dev15+g321fa2d6d.rocm721",
+  "dtype": "bfloat16",
+  "source_run": "runs/inference-optimized-20261117T072800Z",
+  "entries": 45,
+  "table_sha256": "f8e88ece69790ede61f0e209e4844c51554ccdc190d6650268229e3151e57c18",
+  "max_relative_l2": 0.00020877507631666958,
+  "tuning": {
+    "max_duration_ms": 10,
+    "max_iterations": 50,
+    "rotating_buffer_mb": 256
+  },
+  "scope": "Recorded 9B and 4B decode batch sizes <=16 and prefill batch size 2048; unmatched sizes use the default BLAS kernel; no online tuning.",
+  "validators": {
+    "GCN_ARCH_NAME": "gfx1100",
+    "HIPBLASLT_VERSION": "100202-dabb6df2b9",
+    "HIP_VERSION": "702",
+    "PT_VERSION": "2.10.0",
+    "ROCBLAS_VERSION": "5.2.0.dabb6df2b9"
+  }
+}
