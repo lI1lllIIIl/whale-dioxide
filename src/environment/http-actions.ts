@@ -60,8 +60,12 @@ export class AgentActions {
     try { await this.bot.pathfinder.goto(goal) }
     catch (error) {
       this.check(signal)
-      throw new ActionError(error instanceof Error && error.name === 'Timeout' ? 'timeout' : 'path_not_found',
-        error instanceof Error ? error.message : 'No route to the target')
+      const searchTimeout = error instanceof Error && error.name === 'Timeout'
+      // goto has settled, but a timed-out search can leave its partial route active.
+      if (searchTimeout) this.bot.pathfinder.setGoal(null)
+      throw new ActionError(searchTimeout ? 'timeout' : 'path_not_found',
+        error instanceof Error ? error.message : 'No route to the target',
+        searchTimeout ? { timeout_kind: 'path_search' } : undefined)
     }
     this.check(signal)
     if (!goal.isEnd(this.bot.entity.position.floored() as unknown as Parameters<typeof goal.isEnd>[0])) throw new ActionError('path_not_found', 'Path ended outside the goal')

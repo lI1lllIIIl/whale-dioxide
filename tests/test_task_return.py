@@ -5,6 +5,7 @@ import time
 import unittest
 
 from harness.runner import Mode
+from harness.native_item_predicates import prepare
 from tests.test_survival_eval import FrozenPolicy, rollout
 from tests.test_survival_fragments import GameDouble, PolicyDouble, collector
 
@@ -67,6 +68,10 @@ def user_values(messages):
 
 
 class TaskReturnTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Real worlds prepare the codec before their clock/deadline starts.
+        await prepare()
+
     async def run_session(self, backend, ending, conditions, *, clear_on_return=False, null_return=False):
         game = ReturnGame(death=ending == 'death', clear_on_return=clear_on_return, null_return=null_return)
         policy_type = FrozenReturnPolicy if backend == 'evaluation' else TrainingReturnPolicy

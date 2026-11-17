@@ -2,6 +2,7 @@
 import copy
 import json
 import unittest
+from unittest.mock import patch
 
 from harness.model_coordinates import DecisionCoordinates, WorldCoordinateModel
 from harness.runner import HarnessOptions, Mode, ModeOptions, run_harness, switch_tool
@@ -113,6 +114,71 @@ class HandoffTests(unittest.TestCase):
 
 
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_handoff_rejects_invalid_predicates_before_task_and_accepts_correction(self):
+        invalid=[dict(item='minecraft:log'),dict(predicate=dict(items='minecraft:log')),
+                 dict(item='#minecraft:missing_tag'),dict(predicate=dict(items='#minecraft:missing_tag')),
+                 dict(item='minecraft:log',predicate=dict(items='oak_log')),
+                 dict(item='diamond_pickaxe',enchantments=[dict(id='minecraft:not_a_real_enchantment',min_level=1)]),
+                 dict(predicate=dict(items='diamond_pickaxe'),
+                      enchantments=[dict(id='minecraft:not_a_real_enchantment',min_level=1)]),
+                 dict(predicate=dict(items='#logs',predicates={'damage':dict(durability='good')}))]
+        for wrapped in (False,True):
+            for selector in invalid:
+                with self.subTest(wrapped=wrapped,selector=selector):
+                    tasks=TaskLifecycle(GameClock(clock=lambda:0))
+                    transitions=[];turns=0
+                    good=dict(overall_goal='Obtain cobblestone',subgoal='Collect wood',
+                        success_conditions=[dict(kind='item',item='oak_log',count=3)])
+                    bad=dict(good,success_conditions=[dict(kind='item',count=3,**selector)])
+                    async def observe():
+                        state=observation();state['item_tags']={'minecraft:logs':['minecraft:oak_log']}
+                        await tasks.observe(state)
+                        return state
+                    class Thinking:
+                        async def complete(inner,messages,tools):
+                            nonlocal turns
+                            turns+=1
+                            self.assertIsNone(tasks.current)
+                            self.assertEqual(transitions,[])
+                            if turns==2:
+                                feedback=next(json.loads(m['content']) for m in reversed(messages) if m['role']=='tool')
+                                self.assertEqual(feedback['status'],'failed')
+                                self.assertEqual(feedback['error']['code'],'invalid_task_conditions')
+                            return dict(message=parse(bad if turns==1 else good))
+                    class Task:
+                        async def complete(inner,messages,tools):
+                            self.assertEqual(turns,2)
+                            self.assertEqual(len(transitions),1)
+                            self.assertEqual(tasks.current['success_conditions'],[dict(kind='item',item='minecraft:oak_log',count=3)])
+                            return dict(message=dict(role='assistant',content='done'))
+                    def log(kind,data):
+                        if kind=='harness_transition':
+                            transitions.append(data);tasks.transition(data)
+                    thinking=WorldCoordinateModel(Thinking(),mode='thinking',log=lambda *_:None) if wrapped else Thinking()
+                    options=HarnessOptions(initial_mode=Mode.THINKING,max_turns=3,log=log,
+                        prepare_entry=tasks.prepare_entry,modes={mode:ModeOptions(prompt=mode.value,observe=observe,
+                            model=thinking if mode==Mode.THINKING else Task()) for mode in Mode})
+                    result=await run_harness(options,'Obtain cobblestone')
+                    self.assertEqual(result['mode'],'task')
+                    self.assertEqual(result['switches'],1)
+
+    async def test_native_infrastructure_failure_propagates_from_public_handoff(self):
+        class Thinking:
+            async def complete(inner,messages,tools):
+                return dict(message=parse(dict(overall_goal='Survive',subgoal='Collect wood',dimension='overworld',
+                    success_conditions=[dict(kind='item',item='oak_log',count=3)])))
+        transitions=[]
+        options=HarnessOptions(initial_mode=Mode.THINKING,max_turns=1,log=lambda kind,data:transitions.append(data)
+            if kind=='harness_transition' else None,
+            modes={mode:ModeOptions(prompt=mode.value,model=Thinking()) for mode in Mode})
+        # Dependency, compiler and bridge failures are infrastructure failures,
+        # never invalid_task_conditions feedback or an unknown assessment.
+        for error in (FileNotFoundError('native asset missing'),RuntimeError('native bridge failed')):
+            with self.subTest(error=type(error).__name__),patch('harness.item_predicates.query',side_effect=error):
+                with self.assertRaises(type(error)):
+                    await run_harness(options,'Survive')
+        self.assertEqual(transitions,[])
+
     async def test_structured_empty_contract_reaches_task_with_bounded_budget_and_unknown_return(self):
         for wrapped in (False, True):
             for budget in (None, {}, dict(max_decisions=999, max_seconds=999)):

@@ -251,6 +251,86 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result,dict(block='oak_log',gained=dict(oak_log=2),blocks_dug=1))
         self.assertEqual(game._post.await_count,2)
 
+    async def test_collection_skips_settled_search_timeout_through_http_and_counts_partials_once(self):
+        for partial in (None,{},dict(oak_log=1,stick=2),dict(oak_log=2)):
+            with self.subTest(partial=partial):
+                digs=[]
+                first=dict(code='timeout',message='Search limit reached',timeout_kind='path_search',action_status='failed')
+                if partial is not None:
+                    first.update(dug='oak_log',gained=partial,incomplete_stage='pickup')
+                async def request(method,url,json,timeout):
+                    path=url.rsplit('/',1)[-1]
+                    if path=='find_blocks':payload=dict(ok=True,result=dict(blocks=[dict(pos=[i,64,0]) for i in range(3)]))
+                    elif path=='dig':
+                        digs.append(json['pos'])
+                        payload=dict(ok=False,error=first) if len(digs)==1 else dict(ok=True,result=dict(dug='oak_log',gained=dict(oak_log=2)))
+                    elif path=='status':payload=dict(ok=True,result=dict(alive=True,ready=True,pos=[0,64,0],dimension='overworld'))
+                    else:
+                        self.assertEqual(path,'get_block');payload=dict(ok=True,result=dict(name='air'))
+                    return SimpleNamespace(status_code=200,json=lambda:payload)
+                game=GameClient(None,None,SimpleNamespace(request=request),'http://unused/api/v1')
+                result=await game._step('collect','collect_blocks',dict(block='oak_log',count=2,radius=4))
+                self.assertEqual(result['status'],'succeeded')
+                data=result['data']['result']
+                already_enough=partial==dict(oak_log=2)
+                self.assertEqual(data['gained'],partial if already_enough else
+                                 dict(oak_log=3,stick=2) if partial else dict(oak_log=2))
+                self.assertEqual(data['blocks_dug'],1 if partial is None or already_enough else 2)
+                self.assertEqual(digs,[[0,64,0]] if already_enough else [[0,64,0],[1,64,0]])
+                failure=data['candidate_failures'][0]
+                self.assertEqual(failure['code'],'timeout')
+                self.assertEqual(failure['details']['navigation']['failure_kind'],'search_timeout')
+                self.assertEqual(failure['details']['navigation']['stage'],'navigation_or_approach' if partial is None else 'pickup')
+                self.assertEqual(failure['details'].get('gained'),partial)
+
+    async def test_collection_timeout_requires_typed_settled_search_and_never_diagnostic_text(self):
+        for error_type,code,details in [
+                (HarnessError,'timeout',{}),
+                (HarnessError,'timeout',dict(navigation=dict(failure_kind='search_timeout',stage='navigation_or_approach'))),
+                (HarnessError,'timeout',dict(timeout_kind='path_search')),
+                (HarnessError,'timeout',dict(timeout_kind='path_search',action_status='timed_out')),
+                (HarnessError,'timeout',dict(timeout_kind='tool_budget',action_status='failed')),
+                (HarnessError,'timeout',dict(timeout_kind='path_search',action_status='cancelled')),
+                (HarnessError,'timeout',dict(timeout_kind='path_search',action_status='failed',interrupted_by='hurt')),
+                *[(kind,code,dict(timeout_kind='path_search',action_status='failed')) for kind,code in (
+                    (HarnessError,'interrupted'),(HarnessError,'death'),(HarnessError,'dead'),
+                    (HarnessError,'damage'),(TransportError,'timeout'))]]:
+            with self.subTest(code=code,details=details,error_type=error_type):
+                error=error_type(code,'Took to long to decide path to goal!');error.details=details
+                game=SimpleNamespace(_post=AsyncMock(side_effect=[
+                    dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])]),error]))
+                with self.assertRaises(error_type) as caught:
+                    await execute(game,'collect_blocks',dict(block='oak_log',count=1,radius=4))
+                self.assertIs(caught.exception,error)
+                self.assertEqual(game._post.await_count,2)
+
+    async def test_collection_search_timeouts_exhaust_with_pickup_diagnostics_and_actual_totals(self):
+        search=HarnessError('timeout','Search limit reached')
+        search.details=dict(timeout_kind='path_search',action_status='failed')
+        pickup=HarnessError('timeout','Pickup search limit reached')
+        pickup.details=dict(timeout_kind='path_search',action_status='failed',dug='oak_log',
+                            gained=dict(oak_log=1,stick=2),incomplete_stage='pickup')
+        game=SimpleNamespace(_post=AsyncMock(side_effect=[
+            dict(blocks=[dict(pos=[i,64,0]) for i in range(3)]),
+            dict(dug='oak_log',gained=dict(oak_log=1)),search,pickup]))
+        with self.assertRaises(HarnessError) as caught:
+            await execute(game,'collect_blocks',dict(block='oak_log',count=3,radius=4))
+        self.assertEqual(caught.exception.code,'insufficient_drops')
+        details=caught.exception.details
+        self.assertEqual(details['gained'],dict(oak_log=2,stick=2))
+        self.assertEqual(details['blocks_dug'],2)
+        self.assertEqual([f['details'] for f in details['candidate_failures']],[search.details,pickup.details])
+        self.assertEqual(game._post.await_count,4)
+
+    async def test_collection_transport_timeout_or_cancellation_does_not_start_another_candidate(self):
+        for error in (TimeoutError('HTTP outcome unknown'),ConnectionError('connection lost'),asyncio.CancelledError()):
+            with self.subTest(error=type(error).__name__):
+                game=SimpleNamespace(_post=AsyncMock(side_effect=[
+                    dict(blocks=[dict(pos=[1,64,0]),dict(pos=[2,64,0])]),error]))
+                with self.assertRaises(type(error)):
+                    await execute(game,'collect_blocks',dict(block='oak_log',count=1,radius=4))
+                self.assertEqual(game._post.await_count,2)
+
     async def test_collection_skips_failed_candidate_and_tries_the_next_once(self):
         blocked=HarnessError('path_not_found','No route')
         blocked.details=dict(navigation=dict(reachability='undetermined'))

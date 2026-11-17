@@ -479,7 +479,10 @@ export class MineflayerGame implements GamePort {
       catch (error) {
         this.check(signal)
         if (error instanceof Error && ['NoPath', 'Timeout'].includes(error.name)) {
-          throw new ActionError(error.name === 'Timeout' ? 'timeout' : 'path_not_found', error.message)
+          const searchTimeout = error.name === 'Timeout'
+          if (searchTimeout) bot.pathfinder.setGoal(null)
+          throw new ActionError(searchTimeout ? 'timeout' : 'path_not_found', error.message,
+            searchTimeout ? { timeout_kind: 'path_search' } : undefined)
         }
         if (error instanceof ActionError && ['target_too_far', 'goal_not_reached'].includes(error.code)) {
           throw new ActionError('path_not_found', error.message)
@@ -517,7 +520,9 @@ export class MineflayerGame implements GamePort {
     } catch (error) {
       const code = error instanceof Error && error.name === 'Timeout' ? 'timeout' :
         error instanceof Error && error.name === 'NoPath' ? 'path_not_found' : 'execution_error'
-      const cause = error instanceof ActionError ? error : new ActionError(code, error instanceof Error ? error.message : String(error))
+      if (code === 'timeout') bot.pathfinder.setGoal(null)
+      const cause = error instanceof ActionError ? error : new ActionError(code, error instanceof Error ? error.message : String(error),
+        code === 'timeout' ? { timeout_kind: 'path_search' } : undefined)
       throw new ActionError(cause.code, cause.message, {
         ...(cause.details && typeof cause.details === 'object' ? cause.details : {}),
         dug: block.name, dig_ms: digMs, tool: held, gained: gained(), sneaked,

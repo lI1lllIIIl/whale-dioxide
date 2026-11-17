@@ -126,6 +126,7 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   let sneaking = false
   const chats: string[] = []
   let navigations = 0
+  let clearedSearches = 0
   let nextPosition: Vec3 | undefined
   let navigationFailure: Error | undefined
   const bot = Object.assign(new EventEmitter(), {
@@ -134,7 +135,8 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
     recipesAll: () => [{ result: { id: 4, count: 4 }, requiresTable: false,
       ingredients: [{ id: 3, metadata: null, count: -1 }] }],
     health: 20, game: {}, time: {}, experience: {}, entities: {}, currentWindow: null as Window | null,
-    pathfinder: { goto: async () => { navigations++; if (nextPosition) bot.entity.position = nextPosition; if (navigationFailure) throw navigationFailure } },
+    pathfinder: { goto: async () => { navigations++; if (nextPosition) bot.entity.position = nextPosition; if (navigationFailure) throw navigationFailure },
+      setGoal: (goal: unknown) => { assert.equal(goal, null); clearedSearches++ } },
     world: { raycast: () => ({ position: anvil }) },
     _client: Object.assign(new EventEmitter(), { write: (_packet: string, value: { name: string }) => { names.push(value.name) } }),
     supportFeature: () => false,
@@ -155,6 +157,7 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   })
   const controller = new AbortController()
   let pending = false
+  let pendingPartial: Record<string, unknown> | undefined
   let digFailure: ActionError | undefined
   let stopCalls = 0
   let onStart = () => {}
@@ -171,7 +174,8 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
       if (digFailure) throw digFailure
       if (pending) {
         await new Promise<void>((_, reject) => {
-          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          signal.addEventListener('abort', () => reject(pendingPartial
+            ? new ActionError('timeout', 'Search failed while the action expired', pendingPartial) : signal.reason), { once: true })
           onStart()
         })
       }
@@ -221,6 +225,9 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   nextPosition = new Vec3(4, 64, 0)
   const failed = (await request('POST', 'move_to', { x: 20, y: 64, z: 0, range: 1 })).payload
   assert.equal(failed.error.code, 'timeout')
+  assert.equal(failed.error.timeout_kind, 'path_search')
+  assert.equal(failed.error.action_status, 'failed')
+  assert.equal(clearedSearches, 1)
   assert.equal(failed.error.message, 'Took too long to decide path to goal')
   assert.deepEqual(failed.error.start_position, [2, 64, 0])
   assert.deepEqual(failed.error.pos, [4, 64, 0])
@@ -279,7 +286,12 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.deepEqual((await request('POST', 'dig', { pos: blocks[0].pos })).payload.error, {
     code: 'goal_not_reached', message: 'Pickup path ended early', dug: 'oak_log', gained: {}, incomplete_stage: 'pickup',
   })
+  digFailure = new ActionError('timeout', 'Search limit reached', { timeout_kind: 'path_search' })
+  const searchFailure = (await request('POST', 'dig', { pos: blocks[0].pos })).payload.error
+  assert.equal(searchFailure.timeout_kind, 'path_search')
+  assert.equal(searchFailure.action_status, 'failed')
   digFailure = undefined
+  assert.equal((await request('POST', 'dig', { pos: blocks[0].pos })).payload.ok, true)
   const window = await request('POST', 'window/view', { target: { pos: anvil.toArray() } })
   assert.equal(window.payload.result.window, 'anvil')
   assert.deepEqual(window.payload.result.sections, { input: [], material: [], output: [] })
@@ -305,6 +317,13 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.equal((await dig).payload.error.interrupted_by, 'stop')
   assert.equal(stopCalls, 1)
   assert.equal(sneaking, true)
+  assert.equal((await request('GET', 'status')).payload.result.busy, null)
+  pendingPartial = { timeout_kind: 'path_search', dug: 'oak_log', gained: { oak_log: 1 }, incomplete_stage: 'pickup' }
+  const budgetFailure = (await request('POST', 'dig', { pos: blocks[0].pos, timeout: 1 })).payload.error
+  assert.equal(budgetFailure.code, 'timeout')
+  assert.equal(budgetFailure.timeout_kind, 'tool_budget')
+  assert.equal(budgetFailure.action_status, 'timed_out')
+  assert.deepEqual(budgetFailure.gained, { oak_log: 1 })
   assert.equal((await request('GET', 'status')).payload.result.busy, null)
   assert.equal((await request('POST', 'disconnect')).payload.ok, true)
   assert.equal((await request('POST', 'connect')).payload.ok, true)
@@ -406,7 +425,7 @@ function digFixture() {
     blockAt: () => broken ? { name: 'air', type: 0, position: target } : block,
     canDigBlock: () => true, getControlState: () => false,
     dig: async () => { broken = true },
-    pathfinder: { bestHarvestTool: () => null, goto: async () => {} },
+    pathfinder: { bestHarvestTool: () => null, goto: async () => {}, setGoal: (_goal: unknown) => {} },
   }
   const game = Object.assign(Object.create(MineflayerGame.prototype), {
     bot, signal: new AbortController().signal,
@@ -459,6 +478,8 @@ test('movement ending without inventory evidence reports the confirmed dig and u
 test('pickup pathfinder failures preserve their timeout/path category and confirmed dig', async () => {
   for (const [name, code] of [['Timeout', 'timeout'], ['NoPath', 'path_not_found']]) {
     const { game, bot, target } = digFixture()
+    let cleared = 0
+    bot.pathfinder.setGoal = goal => { assert.equal(goal, null); cleared++ }
     bot.pathfinder.goto = async () => { throw Object.assign(new Error('Path search failed'), { name }) }
     game.waitUntil = async () => { throw new ActionError('effect_unconfirmed', 'No pickup') }
     await assert.rejects(game.digAt(target, true, new AbortController().signal), (error: unknown) => {
@@ -466,9 +487,42 @@ test('pickup pathfinder failures preserve their timeout/path category and confir
       assert.equal(error.code, code)
       assert.equal((error.details as { dug: string }).dug, 'oak_log')
       assert.equal((error.details as { incomplete_stage: string }).incomplete_stage, 'pickup')
+      assert.equal((error.details as { timeout_kind?: string }).timeout_kind, name === 'Timeout' ? 'path_search' : undefined)
+      assert.equal(cleared, name === 'Timeout' ? 1 : 0)
       return true
     })
   }
+})
+
+test('native goto search timeout settles and clears its remaining route before another approach', async () => {
+  const target = new Vec3(7, 65, 0)
+  const { actions, bot } = approachFixture(target, new Vec3(.5, 64, .5))
+  const goto = createRequire(import.meta.url)('mineflayer-pathfinder/lib/goto.js')
+  let activeGoal: unknown, attempts = 0, cleared = 0
+  Object.assign(bot.pathfinder, {
+    setGoal: (goal: unknown) => {
+      activeGoal = goal
+      if (goal === null) { cleared++; return }
+      attempts++
+      queueMicrotask(() => bot.emit('path_update', { status: 'timeout', path: [{ x: 1, y: 64, z: 0 }] }))
+    },
+    goto: (goal: unknown) => {
+      if (attempts) assert.equal(activeGoal, null)
+      return goto(bot, goal)
+    },
+  })
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(actions.approachBlock(target, new AbortController().signal), (error: unknown) => {
+      assert.ok(error instanceof ActionError)
+      assert.equal(error.code, 'timeout')
+      assert.deepEqual(error.details, { timeout_kind: 'path_search' })
+      assert.equal(activeGoal, null)
+      for (const event of ['path_update', 'goal_reached', 'goal_updated', 'path_stop']) assert.equal(bot.listenerCount(event), 0)
+      return true
+    })
+  }
+  assert.equal(attempts, 2)
+  assert.equal(cleared, 2)
 })
 
 test('a low opening permits nearby pickup without entering the item cell or inventing a gain', async () => {

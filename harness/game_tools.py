@@ -52,7 +52,7 @@ TOOLS = [
     tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Returns absolute world block positions for inspection, digging or interaction; these are not player feet destinations. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
     tool('navigate', 'Move the player feet within distance 1 of an integer world destination via the pathfinder. Provide xyz for a 3D feet goal, or omit y for a horizontal xz goal at any height. A block position from find_blocks is not a standing position. Use dig_block, collect_blocks or interact to approach block targets. Horizontal arrival does not confirm dig/interact reach or item pickup.',
          required=['position'], position=NAV_POSITION, **ACTION_OPTIONS),
-    tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or the bounded candidate list runs out. Skips recoverable candidate failures and reports their details with confirmed gains; cancellation, death and timeouts stop the call.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
+    tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or the bounded candidate list runs out. Skips recoverable candidate failures, including settled path search timeouts, and reports their details with confirmed gains; cancellation, death and tool-budget timeouts stop the call.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
     tool('dig_block', 'Approach and dig one block at its world xyz; collect drops by default. Returns actual gains and tool warnings.',
          required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
     tool('query_recipe', 'Read crafting recipes without crafting or moving. count means new output items. Returns rounded output, required/available/missing ingredients and table requirements, with material-ready recipes first. Crafting only, not smelting; materials_sufficient does not confirm table access or inventory space. Defaults to 8 alternatives; use next_offset to read more.',
@@ -254,12 +254,14 @@ async def collect(post, args):
                 dug += 1
                 for item, amount in partial.get('gained', {}).items():
                     gained[item] = gained.get(item, 0) + amount
-            # Only candidate-local failures are recoverable. In particular, never
-            # retry a timeout, cancellation, death or an uncertain transport result.
+            # The HTTP scheduler confirms a failed search has settled and its
+            # partial route was cleared. Budget expiry/cancellation must still stop.
+            search_timeout = (error.code == 'timeout' and partial.get('timeout_kind') == 'path_search'
+                              and partial.get('action_status') == 'failed')
             recoverable = error.code in {
                 'path_not_found', 'out_of_reach', 'target_too_far', 'goal_not_reached',
                 'nothing_to_dig', 'undiggable', 'not_loaded',
-            } or (error.code == 'effect_unconfirmed' and partial.get('incomplete_stage') == 'pickup')
+            } or search_timeout or (error.code == 'effect_unconfirmed' and partial.get('incomplete_stage') == 'pickup')
             if isinstance(error, TransportError) or partial.get('interrupted_by') or not recoverable:
                 error.details = {**partial, **progress()}
                 raise

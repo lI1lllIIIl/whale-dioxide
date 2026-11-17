@@ -90,7 +90,7 @@ def validate_conditions(value, *, observation=None):
                 raise ValueError('Item condition requires kind, item, count and only supported predicates')
             if 'item' in condition:
                 if not isinstance(condition['item'],str): raise ValueError('item must be an exact ID or explicit tag')
-                condition['item'] = item_predicates.selector(condition['item'])
+                condition['item'] = item_predicates.validate(dict(items=condition['item']))['items']
             if 'predicate' in condition: condition['predicate'] = item_predicates.validate(condition['predicate'])
             _number(condition['count'], 'item count', low=1, integer=True)
             if condition.get('enchantments') is None or condition.get('enchantments') == []:
@@ -109,6 +109,9 @@ def validate_conditions(value, *, observation=None):
                     _number(enchant['min_level'], 'enchantment level', low=1, integer=True)
                 if len(set(identifiers)) != len(identifiers):
                     raise ValueError('Duplicate enchantment predicate')
+                item_predicates.validate(dict(predicates={'minecraft:enchantments':[
+                    dict(enchantments=identifier,levels=dict(min=enchant['min_level']))
+                    for identifier,enchant in zip(identifiers,enchants)]}))
             if 'durability' in condition:
                 durability = condition['durability']
                 if not isinstance(durability, dict) or not durability or not set(durability) <= {

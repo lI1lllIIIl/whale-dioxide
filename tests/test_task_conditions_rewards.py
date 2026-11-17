@@ -63,6 +63,21 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(self.check(enchanted, state([item])), 'unsatisfied')
         self.assertEqual(self.check(durable, state([item])), 'unsatisfied')
 
+    def test_legacy_enchantments_match_native_ids_and_minimum_levels(self):
+        observed=state([dict(name='diamond_pickaxe',count=1,slot=9,
+            enchantments=[dict(name='efficiency',level=2)],
+            components={'minecraft:enchantments':{'minecraft:efficiency':2}})])
+        for name in ('efficiency','minecraft:efficiency'):
+            for level,expected in ((1,'satisfied'),(2,'satisfied'),(3,'unsatisfied')):
+                with self.subTest(name=name,level=level):
+                    legacy=condition(enchantments=[dict(id=name,min_level=level)])
+                    native=condition(predicate=dict(predicates={'enchantments':[
+                        dict(enchantments=name,levels=dict(min=level))]}))
+                    original=copy.deepcopy(legacy)
+                    self.assertEqual(self.check([legacy],observed),expected)
+                    self.assertEqual(self.check([native],observed),expected)
+                    self.assertEqual(legacy,original)
+
     def test_position_and_inventory_are_conjoined_without_claiming_failure(self):
         target = dict(kind='position', position=dict(x=10, y=64, z=20), dimension='overworld', radius=1)
         self.assertEqual(self.check([target], state()), 'satisfied')
@@ -115,7 +130,28 @@ class NativePredicateTests(unittest.TestCase):
         self.assertEqual(evaluate_conditions([wanted],observed)['state'],'unsatisfied') # Equality is exact.
         wanted['predicate']['components']={};wanted['predicate']['predicates']={'custom_data':{'origin':'forest'}}
         self.assertEqual(evaluate_conditions([wanted],observed)['state'],'satisfied') # Partial compound match.
-        self.assertEqual(evaluate_conditions([dict(kind='item',item='log',count=1)],observed)['state'],'unsatisfied')
+        with self.assertRaises(ValueError):
+            evaluate_conditions([dict(kind='item',item='log',count=1)],observed)
+
+    def test_legacy_item_uses_native_selector_validation_and_equivalent_counts(self):
+        observed=state([dict(slot=9,name='oak_log',count=2),dict(slot=10,name='birch_log',count=3)])
+        observed['item_tags']={'minecraft:logs':['minecraft:oak_log','minecraft:birch_log']}
+        for selector,count in [('oak_log',2),('minecraft:oak_log',3),('#logs',5),('#minecraft:logs',6)]:
+            with self.subTest(selector=selector,count=count):
+                legacy=[dict(kind='item',item=selector,count=count)]
+                native=[dict(kind='item',predicate=dict(items=selector),count=count)]
+                left=evaluate_conditions(legacy,observed);right=evaluate_conditions(native,observed)
+                self.assertEqual(left['state'],right['state'])
+                self.assertEqual({k:v for k,v in left['conditions'][0].items() if k!='condition'},
+                                 {k:v for k,v in right['conditions'][0].items() if k!='condition'})
+        for selector in ('log','minecraft:log','minecraft:not_a_real_item','#missing_tag'):
+            with self.subTest(selector=selector),self.assertRaises(ValueError):
+                validate_conditions([dict(kind='item',item=selector,count=3)],observation=observed)
+        # A tag table that has not arrived remains unknown for both input forms.
+        del observed['item_tags']
+        for field in ('item','predicate'):
+            condition=dict(kind='item',count=1,**{field:'#logs' if field=='item' else dict(items='#logs')})
+            self.assertEqual(evaluate_conditions([condition],observed)['state'],'unknown')
 
     def test_native_component_existence_damage_enchantment_and_unknown_sources(self):
         item=dict(slot=9,name='diamond_pickaxe',count=1,components={'minecraft:damage':20,'minecraft:max_damage':1561,

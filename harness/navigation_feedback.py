@@ -6,6 +6,7 @@ from .runner import HarnessError
 
 def is_path_failure(error):
     # Do not turn arbitrary action timeouts into pathfinding diagnoses.
+    if getattr(error, 'details', {}).get('timeout_kind') == 'path_search':return True
     message = str(error).lower()
     return any(text in message for text in (
         'decide path to goal', 'no path to the goal', 'path ended outside'))
@@ -17,7 +18,7 @@ async def navigation_feedback(request, endpoint, body, error):
     horizontal = endpoint == '/move_to' and 'y' not in body and {'x', 'z'} <= body.keys()
     feedback = dict(
         source='existing_agent_api_reads', endpoint=endpoint,
-        failure_kind='search_timeout' if 'decide path to goal' in str(error).lower() else 'route_failure',
+        failure_kind='search_timeout' if partial.get('timeout_kind') == 'path_search' or 'decide path to goal' in str(error).lower() else 'route_failure',
         reachability='undetermined', stage='pickup' if pickup else 'navigation_or_approach',
         goal_condition=(dict(kind='pickup_destination_not_reported') if pickup else
                         dict(kind='within_range', range=body.get('range'), axes='xz' if horizontal else 'xyz') if endpoint == '/move_to' else

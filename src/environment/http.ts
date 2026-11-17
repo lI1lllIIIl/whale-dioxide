@@ -246,6 +246,10 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
       const error = result.error
       const code = error?.code ?? 'execution_error'
       const details = isObject(error?.details) ? error.details : {}
+      if (code === 'timeout') {
+        details.action_status = result.status
+        if (result.status === 'timed_out') details.timeout_kind = 'tool_budget'
+      }
       const interruption = code === 'death' ? 'death' : code === 'interrupted' ? details.interrupted_by : null
       if (interruption) throw new ActionError('interrupted', error?.message ?? 'Action interrupted', {
         ...details, interrupted_by: interruption, health: session.bot.health, pos: pos(session.bot.entity.position),
