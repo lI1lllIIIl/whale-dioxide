@@ -171,8 +171,12 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
         policies = {m: PolicyDouble(m, game, contract=contract) for m in Mode}
         session, policies = collector(game, limit=20, policies=policies)
         result = await session.collect()
-        self.assertEqual(policies[Mode.TASK].n, 15)
-        self.assertEqual(len(result['steps']), 15)
+        notes = [data for kind, data in game.events if kind == 'task_return_note']
+        self.assertEqual(len(notes), 1)
+        self.assertFalse(notes[0]['eligible_for_update'])
+        self.assertEqual(game.gathers, 15)
+        self.assertEqual(policies[Mode.TASK].n, game.gathers + len(notes))
+        self.assertEqual(len(ppo_targets(result, PPO)['returns']), game.gathers)
         self.assertTrue(result['terminal_for_learning'])
         self.assertEqual(result['task_state']['return_reason'], 'task_budget_expired')
         self.assertEqual(result['task_state']['max_seconds'], 120)
@@ -226,10 +230,15 @@ class FragmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(second['steps']), 1)
         self.assertTrue(second['terminal_for_learning'])
         self.assertEqual(second['task_state']['return_reason'], 'task_budget_expired')
-        self.assertEqual(policies[Mode.TASK].n, 3)
+        notes = [data for kind, data in game.events if kind == 'task_return_note']
+        self.assertEqual(len(notes), 1)
+        self.assertFalse(notes[0]['eligible_for_update'])
+        self.assertEqual(game.gathers, 3)
+        self.assertEqual(policies[Mode.TASK].n, game.gathers + len(notes))
         controls = [data for kind,data in game.events if kind == 'harness_transition' and data.get('origin') == 'controller']
         self.assertEqual(len(controls), 1)
-        self.assertEqual(len(first['steps'])+len(second['steps']), policies[Mode.TASK].n)
+        targets = [ppo_targets(episode, PPO) for episode in (first, second)]
+        self.assertEqual(sum(len(target['returns']) for target in targets), game.gathers)
 
     async def test_combat_pause_keeps_task_and_credits_intervening_reward_and_time(self):
         game = GameDouble(); policies = {m: PolicyDouble(m, game, interrupt_at=1 if m == Mode.TASK else None) for m in Mode}

@@ -155,16 +155,17 @@ class TaskReturnTests(unittest.IsolatedAsyncioTestCase):
                     report = json.loads(next(v for v in values if v.get('kind') == 'mode_entry')['payload'])
                     self.assertEqual(report.get('note'), None if ending == 'death' else note)
                     self.assertEqual(session.tasks.records[0].get('return_note'), report.get('note'))
-                    generated_notes = [d for kind, d in game.events if kind == 'task_return_note']
+                    generated_notes = [data for kind, data in game.events if kind == 'task_return_note'
+                                       and data['task_id'] == session.tasks.records[0]['task_id']]
                     if ending == 'budget':
-                        self.assertTrue(generated_notes)
+                        self.assertEqual(len(generated_notes), 1)
                         self.assertFalse(generated_notes[0]['eligible_for_update'])
                         self.assertEqual(generated_notes[0]['end_reason'], 'task_budget_expired')
                         self.assertIn('There are no tools.', game.note_request[0]['content'])
                         self.assertIn('observation', {value['kind'] for value in user_values(game.note_request)})
                         self.assertEqual(session.tasks.records[0]['decisions'], 1)
                     else:
-                        self.assertIsNone(game.note_request)
+                        self.assertEqual(generated_notes, [])
 
     async def test_status_uses_the_new_thinking_state_without_rewriting_task_evidence(self):
         for backend in ('evaluation', 'training'):
