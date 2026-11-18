@@ -182,7 +182,10 @@ def branch_collector(collector, state, observation, cursor):
         task.pop('origin_thinking_decision_id', None)
     collector.tasks.current = task
     collector.tasks.latest_observation = copy.deepcopy(observation)
-    collector.tasks.inventory_high_water = copy.deepcopy(state['inventory_high_water'])
+    high_water = dict(state['inventory_high_water'] or {})
+    for item, count in observation['inventory'].items():
+        high_water[item] = max(count, high_water.get(item, 0))
+    collector.tasks.inventory_high_water = high_water
     collector.tasks.hints.restore(state['runtime_hints'])
 
 
