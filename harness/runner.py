@@ -78,6 +78,7 @@ class HarnessOptions:
     prepare_entry: Callable[[Entry, str], Entry] = lambda entry, reason: entry
     runtime_hints: dict | None = None
     context_reserve_chars: int = 0
+    settled_action: Callable[['HarnessState'], Awaitable[None]] | None = None
 
 
 SWITCH_TOOL = {
@@ -447,6 +448,7 @@ async def _run(options, payload, runtime):
         batch = [*session.pending, *history_fresh, assistant]
         entry = target_messages = None
         interruption = None
+        action_started = False
         for call in calls:
             args = None
             try:
@@ -512,6 +514,7 @@ async def _run(options, payload, runtime):
                     else:
                         if accept: accept()
                         result = await execute()
+                    action_started = True
             except InterruptRequested as interrupted:
                 interruption = interrupted
                 if not interrupted.started:
@@ -540,6 +543,8 @@ async def _run(options, payload, runtime):
         if interruption:
             await enter_interrupt(options, runtime, mode, interruption, turn)
             machine.mode, switches = runtime.mode, runtime.switches
+            if options.settled_action and interruption.started:
+                await options.settled_action(runtime)
             continue
         if entry:
             if entry.target in sessions and entry.target != Mode.INTERRUPT:
@@ -551,6 +556,8 @@ async def _run(options, payload, runtime):
             runtime.mode, runtime.switches = machine.mode, switches
             options.log('harness_transition', {'turn': turn, **entry.envelope()})
             if manager and mode == Mode.INTERRUPT: manager.finish(entry.target)
+        if options.settled_action and action_started:
+            await options.settled_action(runtime)
     return {'reason': 'turn_budget', 'mode': machine.mode.value, 'turns': options.max_turns,
             'switches': switches, 'text': None,
             **({'global_progress': global_progress} if options.progress else {})}

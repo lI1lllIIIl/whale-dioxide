@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,7 +31,7 @@ from training.fragments import FragmentCollector, TASK_RETURN_VERSION, WorldBoun
 from training.objective import PPO_CREDIT_VERSION
 from training.task_rewards import settings as task_reward_settings, REWARD_VERSION
 from harness.task_conditions import CONDITION_VERSION
-from harness.game_progress import GameProgress, reward_settings as progress_reward_settings
+from harness.game_progress import GameProgress, is_game_advancement, reward_settings as progress_reward_settings
 from harness.runtime_hints import settings as hint_settings, contract as hint_contract
 from harness.interrupts import configured_manager, settings as interrupt_settings
 from training.thinking_segments import (THINKING_SEGMENT_VERSION, NoTrainablePrefix, configured_scorer,
@@ -38,7 +39,10 @@ from training.thinking_segments import (THINKING_SEGMENT_VERSION, NoTrainablePre
 from training.reward_scorer import settings as scorer_settings, SCORER_PROTOCOL, PROMPT_SHA256
 from training.reward_evidence import EVIDENCE_VERSION
 from training.world_workers import workers, concurrency, worker_locks, lock_for
+from training.parallel_survival import finish
 from scripts.minecraft_assets import VERSION as MINECRAFT_VERSION
+from training.world_checkpoints import (BRANCH_SECONDS, RolloutStart, branch_collector,
+    collector_state, install_startup_freeze)
 
 
 def load_config(path):
@@ -112,7 +116,7 @@ def controller(command, lock_fd=None, *, instance=10, port=None):
         cwd=ROOT, env=env, capture_output=True, text=True, check=True, timeout=150)
 
 
-def prepare_server(seed, *, level_name=None, lock_fd=None, instance=10, port=None):
+def prepare_server(seed, *, level_name=None, lock_fd=None, instance=10, port=None, checkpoint=None):
     server=ROOT/('servers/aimc-'+MINECRAFT_VERSION+('' if instance == 0 else '-'+str(instance)))
     port = 25565+instance if port is None else port
     # Check ownership before changing properties. A pre-existing tmux server
@@ -140,8 +144,23 @@ def prepare_server(seed, *, level_name=None, lock_fd=None, instance=10, port=Non
     props=[f'{line.split("=",1)[0]}={replacements.pop(line.split("=",1)[0])}'
            if '=' in line and line.split('=',1)[0] in replacements else line for line in props]
     props.extend(f'{k}={v}' for k,v in replacements.items())
+    if checkpoint:
+        permission = next((line for line in props if line.startswith('function-permission-level=')),
+                          'function-permission-level=2')
+        props = [line for line in props if not line.startswith('function-permission-level=')]
+        props.append('function-permission-level=3')
+        shutil.copytree(checkpoint.directory/'world', server/level)
+        install_startup_freeze(server/level)
     path.write_text('\n'.join(props)+'\n')
-    controller('start', lock_fd, instance=instance, port=port)
+    try:
+        controller('start', lock_fd, instance=instance, port=port)
+    finally:
+        if checkpoint:
+            # The running worker has already read the bootstrap permission.
+            # Keep the slot's original setting for subsequent worlds.
+            lines = path.read_text().splitlines()
+            restored = [permission if line.startswith('function-permission-level=') else line for line in lines]
+            path.write_text('\n'.join(restored)+'\n')
     return level
 
 
@@ -275,13 +294,19 @@ class SurvivalWorld:
         self.lock_fd = lock_fd
         self.final_progress = None
         self.closed = False
+        self.start = RolloutStart()
+        self.checkpoint_store = None
+        self.seen_advancements, self.seen_bottlenecks = set(), set()
         self.worker = workers(c)[index % concurrency(c)] if c.get('environment') else None
 
     def world_seed(self):
+        if self.start.checkpoint:
+            return self.start.checkpoint.state['world_seed']
         return self.c['world_seed_start']+self.index
 
     def prepare_world(self, seed):
-        return prepare_server(seed, lock_fd=self.lock_fd, instance=self.worker['instance'], port=self.worker['port'])
+        return prepare_server(seed, lock_fd=self.lock_fd, instance=self.worker['instance'], port=self.worker['port'],
+                              checkpoint=self.start.checkpoint)
 
     def log(self, kind, data):
         self.events.write(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), type=kind, data=data),
@@ -299,7 +324,9 @@ class SurvivalWorld:
         while time.monotonic() < until:
             with latest.open('rb') as stream:
                 stream.seek(offset); response = stream.read().decode(errors='replace')
-            if any(text in response for text in expected): return
+            for line in response.splitlines():
+                if any(text in line if isinstance(text, str) else text.search(line) for text in expected):
+                    return line
             await asyncio.sleep(.05)
         raise TransportError('server_ack_timeout', 'No fresh server acknowledgement for '+command)
 
@@ -332,11 +359,101 @@ class SurvivalWorld:
         self.game.tracker.resume(); self.collector.clock.resume()
         self.log('training_world_resumed', dict(level=self.level, optimizer_pause_seconds=paused))
 
+    async def native_time(self):
+        times = {}
+        for key in ('gametime', 'daytime'):
+            line = await self.command('time query '+key, ['The time is '])
+            times[key] = int(re.search(r'The time is (\d+)', line).group(1))
+        return times
+
+    async def advancement_ids(self):
+        try:
+            result = await self.game._post('/advancements', status='completed', include_recipes=False)
+        except HarnessError as error:
+            if error.code == 'not_ready':
+                return None
+            raise
+        if not result.get('ready', True):
+            return None
+        return {entry['id'] for entry in result['advancements'] if is_game_advancement(entry['id'])}
+
+    async def settled_action(self, runtime):
+        completed = await self.advancement_ids()
+        if completed is None:
+            return
+        advancements = completed-self.seen_advancements
+        if not advancements:
+            if not (self.checkpoint_store.predicates.keys()-self.seen_bottlenecks):
+                return
+            inventory = await self.game._request('GET', '/inventory')
+            if not self.checkpoint_store.bottlenecks(inventory, completed, self.seen_bottlenecks):
+                return
+        status = await self.game._request('GET', '/status')
+        if not status['ready'] or status['busy']:
+            return
+        await self.game.stop_action()
+        await self.command('tick freeze', ['The game is frozen'])
+        self.collector.clock.pause()
+        self.game.tracker.pause()
+        try:
+            observation = await self.game.observe()
+            completed = await self.advancement_ids()
+            if completed is None:
+                raise TransportError('checkpoint_advancements', 'Native advancements unavailable while frozen')
+            advancements = completed-self.seen_advancements
+            bottlenecks = set(self.checkpoint_store.bottlenecks(dict(items=observation['inventory_items'],
+                armor=observation['equipment'], offhand=observation['offhand_item'], item_tags=observation['item_tags'],
+                enchantment_tags=observation['enchantment_tags']),
+                completed, self.seen_bottlenecks))
+            if not advancements and not bottlenecks:
+                return
+            manager = self.collector.options.interrupts
+            if manager:
+                await manager.poll()
+                runtime.interrupt_state = manager.snapshot()
+            # Peek on a duplicate reward tracker so normal collection can
+            # still attribute this action's events through its original cursor.
+            live_tracker = self.game.tracker
+            self.game.tracker = GameProgress.restore(live_tracker.snapshot())
+            try:
+                await self.game.progress()
+                baseline = self.game.tracker.snapshot()
+            finally:
+                self.game.tracker = live_tracker
+            time_state = await self.native_time()
+            observation['time_of_day'] = time_state['daytime']
+            await self.command('save-off', ['Automatic saving is now disabled'])
+            try:
+                await self.command('save-all flush', ['Saved the game'])
+                source = self.start.provenance()
+                state = dict(collector=collector_state(self.collector), game_progress=baseline,
+                    observation=observation, native_time=time_state, world_seed=self.world_seed(),
+                    minecraft_version=MINECRAFT_VERSION, source_world=self.level,
+                    origin_world=source.get('origin_world', self.level), parent_checkpoint=source.get('checkpoint_id'),
+                    username=observation['username'], advancements=sorted(advancements), bottlenecks=sorted(bottlenecks),
+                    seen_advancements=sorted(self.seen_advancements | advancements),
+                    seen_bottlenecks=sorted(self.seen_bottlenecks | bottlenecks))
+                source_level = Path(self.worker['server_directory'])/self.level
+                capture = asyncio.create_task(asyncio.to_thread(self.checkpoint_store.capture, source_level, state))
+                checkpoint = await finish(capture)
+            finally:
+                await self.command('save-on', ['Automatic saving is now enabled'])
+            self.seen_advancements.update(advancements)
+            self.seen_bottlenecks.update(bottlenecks)
+            self.log('world_checkpoint_saved', RolloutStart('captured', checkpoint).provenance() |
+                dict(advancements=sorted(advancements), bottlenecks=sorted(bottlenecks)))
+        finally:
+            await self.command('tick unfreeze', ['The game runs normally','The game is running'])
+            self.game.tracker.resume()
+            self.collector.clock.resume()
+
     async def open(self):
         from harness.native_item_predicates import prepare
         await prepare()
         self.directory.mkdir(exist_ok=False)
         self.events = (self.directory/'events.jsonl').open('x')
+        if self.start.checkpoint and self.start.checkpoint.state['minecraft_version'] != MINECRAFT_VERSION:
+            raise ValueError('Checkpoint Minecraft version differs')
         seed = self.world_seed()
         # Join preparation on cancellation: cancelling an asyncio waiter does
         # not terminate its subprocess/thread or release its inherited lock.
@@ -352,7 +469,10 @@ class SurvivalWorld:
             raise
         self.server_owned = True
         environment = json.loads(local_path(self.c['environment']).read_text())
-        environment['server'].update(port=self.worker['port'], username=self.worker['username'])
+        checkpoint = self.start.checkpoint
+        source = checkpoint.state if checkpoint else None
+        username = source['username'] if source else self.worker['username']
+        environment['server'].update(port=self.worker['port'], username=username)
         environment_path = self.directory/'environment.json'
         environment_path.write_text(json.dumps(environment, indent=2)+'\n')
         self.log('world_worker', self.worker)
@@ -360,7 +480,7 @@ class SurvivalWorld:
                                            timeout=110, local_only=True, local_map=self.contract['local_map'])
         self.game.tracker = GameProgress(self.contract['progress_rewards'])
         initial = (await self.game.rpc('connect'))['observation']
-        if initial['inventory'] or initial['health'] != 20 or not initial['connected']:
+        if not source and (initial['inventory'] or initial['health'] != 20 or not initial['connected']):
             raise ValueError('Natural world did not start with empty inventory and full health')
         async def execute(call, args):
             result = await self.game.execute(call, args); self.log('game_tool_result', result)
@@ -384,15 +504,50 @@ class SurvivalWorld:
             return value
         options.interrupts = configured_manager(self.game, self.c.get('interrupts'), context=task_context, log=self.log)
         self.collector = self.make_collector(options)
+        if source:
+            self.collector.clock.pause()
+            await self.restore_branch(source, initial)
+        else:
+            self.seen_advancements.update(self.game.tracker.actual_advancements or [])
+        if self.checkpoint_store:
+            options.settled_action = self.settled_action
         self.log('natural_world_started', dict(level=self.level, seed=seed, worker=self.worker,
-            game_api_url=getattr(self.game, 'base_url', None), initial_observation=initial))
+            game_api_url=getattr(self.game, 'base_url', None), initial_observation=initial,
+            **({'start': self.start.provenance()} if self.checkpoint_store or source else {})))
+
+    async def restore_branch(self, source, initial):
+        persisted = ('username','dimension','position','inventory','inventory_items','equipment','held_item',
+                     'health','food','saturation','xp_level','xp_progress')
+        for key in persisted:
+            if initial[key] != source['observation'][key]:
+                raise ValueError('Checkpoint player state differs after reconnect: '+key)
+        if await self.native_time() != source['native_time']:
+            raise ValueError('Checkpoint native game time differs after restart')
+        completed = await self.advancement_ids()
+        if completed != set(source['seen_advancements']):
+            raise ValueError('Checkpoint native advancement baseline differs after reconnect')
+        await self.command('function aimc:restore_rules', ['Running function aimc:restore_rules'])
+        await self.command('datapack disable "file/aimc-restore"', [re.compile(r'Loaded \d+ advancements$')])
+        path = Path(self.worker['server_directory'])/self.level/'datapacks/aimc-restore'
+        await asyncio.to_thread(shutil.rmtree, path)
+        await self.game.rpc('progress', baseline=True)
+        tracker = self.game.tracker
+        tracker.credited.update(source['game_progress']['credited'])
+        branch_collector(self.collector, source['collector'], initial, tracker.cursor)
+        self.seen_advancements.update(source['seen_advancements'])
+        self.seen_bottlenecks.update(source['seen_bottlenecks'])
+        await self.command('tick unfreeze', ['The game runs normally','The game is running'])
+        self.collector.clock.elapsed = 0.
+        self.collector.clock.resume()
 
     def make_collector(self, options):
         mode = Mode.THINKING if self.c['role'] == 'survival-thinking' else Mode.TASK
         def stop():
             if time.monotonic() >= self.deadline-120: return 'run_budget'
-            if self.collector.clock.now() >= self.c['episode_seconds']: return 'world_time_budget'
-            if self.collector.runtime.turns >= self.c['max_turns']: return 'world_turn_budget'
+            episode_seconds = BRANCH_SECONDS if self.start.checkpoint else self.c['episode_seconds']
+            if self.collector.clock.now() >= episode_seconds: return 'world_time_budget'
+            if self.collector.runtime.turns - getattr(self.collector, 'turn_start', 0) >= self.c['max_turns']:
+                return 'world_turn_budget'
             return None
         return FragmentCollector(options, self.policies, mode, self.c['goal'], self.contract['sha256'],
             decisions=self.c['fragment_decisions'], world_id=self.level, seed=self.c['seed']+self.index*100000,
