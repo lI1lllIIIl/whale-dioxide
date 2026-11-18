@@ -110,6 +110,8 @@ def prepare_world(record, identity):
             logical_task=task, steps=[dict(step, transition={}) for step in steps],
             terminal_for_learning=True, terminated=True, truncated=False, bootstrap_value=0.,
             success=task['condition_assessment']['state'] == 'satisfied', reason=task['end_reason'])
+        if 'start' in record:
+            episode['start'] = record['start']
         episodes.append(episode)
         baseline = final_advancements if world_end else advancement_ids(task['end_progress'])
         episode['continuation'] = dict(version=CONTINUATION_VERSION, at_world_end=world_end,
@@ -180,7 +182,7 @@ def main():
     algorithm = dict(config['algorithm'], gamma=1., gae_lambda=.95)
     config.update(algorithm=algorithm, reward_source='training/program_task_rewards.py', task_training_rewards=TASK_REWARDS,
                   task_continuation=CONTINUATION_VERSION)
-    metrics = [dict(world_id=e['world_id'], task_id=e['task_id'], decisions=len(e['steps']), reason=e['reason'],
+    metrics = [dict(world_id=e['world_id'], start=e.get('start'), task_id=e['task_id'], decisions=len(e['steps']), reason=e['reason'],
         local_reward=e['reward'], local_outcome=e['program_outcome'], continuation=e['continuation']) for e in episodes]
     write(args.output/'reward-summary.json', dict(behavior=identity, algorithm=algorithm, tasks=metrics))
     write(args.output/'episodes.json', episodes)
@@ -197,7 +199,8 @@ def main():
     optimizer.load_state_dict(torch.load(directory/'optimizer.pt', map_location='cpu', weights_only=True))
     score(episodes, policy)
     write(args.output/'episodes.json', episodes)
-    write(args.output/'ppo-targets.json', [dict(task_id=e['task_id'], **ppo_targets(e, algorithm)) for e in episodes])
+    write(args.output/'ppo-targets.json', [dict(world_id=e['world_id'], task_id=e['task_id'],
+          **ppo_targets(e, algorithm)) for e in episodes])
     update = update_group(policy, optimizer, episodes, config['optimizer'],
         time.monotonic()+config['max_run_seconds'], algorithm, seed=config['seed'])
     write(args.output/'result.json', update)

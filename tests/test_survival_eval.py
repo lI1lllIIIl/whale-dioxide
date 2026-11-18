@@ -311,7 +311,8 @@ class FrozenEvaluationTests(unittest.IsolatedAsyncioTestCase):
             game=Game(); games.append(game)
             for policy in policies.values(): policy.game=game
             return game
-        def prepare(seed,*,level_name,lock_fd=None,instance=10,port=None):
+        def prepare(seed,*,level_name,lock_fd=None,instance=10,port=None,checkpoint=None):
+            self.assertIsNone(checkpoint)
             levels.append((seed,level_name)); return level_name
         contract=interface(c)
         with tempfile.TemporaryDirectory(dir=ROOT/'runs',prefix='offline-frozen-worlds-') as directory:

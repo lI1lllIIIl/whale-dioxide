@@ -81,6 +81,7 @@ async def generate_task_return_note(tasks, options, runtime, policy, messages, r
     if payload is not None and len(payload) > SWITCH_PAYLOAD_MAX_CHARS:
         payload, note = None, None
     log('task_return_note', dict(task_id=tasks.current['task_id'], end_reason=reason, note=note,
+                                 generation_seconds=sample.get('generation_seconds'), finish_reason=finish,
                                  eligible_for_update=False))
     return payload
 
