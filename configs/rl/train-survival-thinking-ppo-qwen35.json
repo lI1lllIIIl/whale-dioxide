@@ -36,5 +36,6 @@
   "task_max_decisions": 64,
   "task_max_seconds": 600,
   "max_worlds": 6,
+  "thinking_reward_source": "minecraft_advancements",
   "reward_source": "harness/game_progress.py"
 }

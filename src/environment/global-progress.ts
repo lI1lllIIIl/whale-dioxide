@@ -7,17 +7,22 @@ type AdvancementPacket = {
   progressMapping?: { key: string, value: { criterionIdentifier: string, criterionProgress: unknown }[] }[]
 }
 
-const weights: Record<string, { id: string, weight: number }> = {
-  'minecraft:story/root': { id: 'crafting_table', weight: 0.02 },
-  'minecraft:story/upgrade_tools': { id: 'stone_pickaxe', weight: 0.03 },
-  'minecraft:story/iron_tools': { id: 'iron_pickaxe', weight: 0.05 },
-  'minecraft:story/obtain_armor': { id: 'iron_armor', weight: 0.05 },
-  'minecraft:story/shiny_gear': { id: 'diamond_armor', weight: 0.03 },
-  'minecraft:nether/root': { id: 'enter_nether', weight: 0.08 },
-  'minecraft:nether/find_fortress': { id: 'find_fortress', weight: 0.10 },
-  'minecraft:nether/obtain_blaze_rod': { id: 'blaze_rod', weight: 0.10 },
-  'minecraft:story/follow_ender_eye': { id: 'find_stronghold', weight: 0.14 },
-  'minecraft:end/kill_dragon': { id: 'kill_dragon', weight: 0.30 },
+const aliases: Record<string, string> = {
+  'minecraft:story/root': 'crafting_table',
+  'minecraft:story/mine_stone': 'cobblestone',
+  'minecraft:story/upgrade_tools': 'stone_pickaxe',
+  'minecraft:story/iron_tools': 'iron_pickaxe',
+  'minecraft:story/obtain_armor': 'iron_armor',
+  'minecraft:story/shiny_gear': 'diamond_armor',
+  'minecraft:nether/root': 'enter_nether',
+  'minecraft:nether/find_fortress': 'find_fortress',
+  'minecraft:nether/obtain_blaze_rod': 'blaze_rod',
+  'minecraft:story/follow_ender_eye': 'find_stronghold',
+  'minecraft:end/kill_dragon': 'kill_dragon',
+}
+
+function advancementMilestone(id: string) {
+  if (id.startsWith('minecraft:') && !id.startsWith('minecraft:recipes/')) return aliases[id] ?? id
 }
 
 // Values estimate lost long-horizon work, not Minecraft market prices.
@@ -76,17 +81,18 @@ export class GlobalProgressTracker {
       this.initialized = true
       for (const id of nowCompleted) {
         this.completed.add(id)
-        if (weights[id]) this.credited.add(weights[id].id)
+        const milestone = advancementMilestone(id)
+        if (milestone) this.credited.add(milestone)
       }
       return
     }
     for (const id of nowCompleted) {
       if (this.completed.has(id)) continue
       this.completed.add(id)
-      const milestone = weights[id]
-      if (milestone && !this.credited.has(milestone.id)) {
-        this.credited.add(milestone.id)
-        this.add(milestone.weight, { kind: 'milestone', source: 'advancement', advancement: id, ...milestone })
+      const milestone = advancementMilestone(id)
+      if (milestone && !this.credited.has(milestone)) {
+        this.credited.add(milestone)
+        this.add(1, { kind: 'milestone', source: 'advancement', advancement: id, id: milestone, weight: 1 })
       }
     }
   }

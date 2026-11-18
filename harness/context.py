@@ -19,6 +19,17 @@ def clean(value):
     return compact_data(value)
 
 
+def collection_warning_facts(warnings):
+    if len(json.dumps(warnings)) <= 2048:
+        return {'warnings': warnings}
+    # In compact memory keep a location for each distinct warning even when
+    # many blocks border the same lava pool. The tool result has every cell.
+    first = {}
+    for warning in warnings:
+        first.setdefault(warning['message'], warning)
+    return {'warnings': list(first.values()), 'other_warning_locations': len(warnings) - len(first)}
+
+
 def compact_turn(turn, fresh_observation=True):
     result = copy.deepcopy(turn)
     for message in result:
@@ -146,7 +157,8 @@ class ContextMemory:
             self.invalidate('possible_container_mutation', position)
         if not succeeded:
             error = clean(result.get('error') or {})
-            navigation = (error.get('details') or {}).get('navigation') if isinstance(error.get('details'), dict) else None
+            details = error.get('details') or {}
+            navigation = details.get('navigation') if isinstance(details, dict) else None
             # Keep bounded navigation evidence, without retaining arbitrary recipe/detail lists.
             error = {k: str(error[k])[:512] for k in ('code', 'message') if k in error}
             signature = json.dumps([tool, args, error] + ([dimension] if dimension else []), sort_keys=True)
@@ -156,6 +168,8 @@ class ContextMemory:
                            'sampling', 'unavailable') if k in navigation}
                 if len(json.dumps(summary)) <= 2048:
                     error['details'] = {'navigation': summary}
+            if tool == 'collect_blocks' and isinstance(details, dict) and details.get('warnings'):
+                error.setdefault('details', {}).update(collection_warning_facts(details['warnings']))
             old = next((x for x in self.failures if x['_signature'] == signature), None)
             count = (old['count'] if old else 0) + 1
             if old: self.failures.remove(old)
@@ -167,6 +181,8 @@ class ContextMemory:
             if isinstance(value, dict):
                 detail = clean({k: v for k, v in value.items() if k != 'slots'})
                 effect['result'] = detail if len(json.dumps(detail)) <= 2048 else {'omitted_for_budget': True}
+                if tool == 'collect_blocks' and detail.get('warnings') and 'omitted_for_budget' in effect['result']:
+                    effect['result'].update(collection_warning_facts(detail['warnings']))
             self.effects.append(effect)
             self.effects = self.effects[-8:]
 

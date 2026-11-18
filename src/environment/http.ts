@@ -8,9 +8,10 @@ import { Scheduler } from '../runtime/scheduler.ts'
 import { MineflayerGame } from './mineflayer.ts'
 import { AgentActions, entityRef } from './http-actions.ts'
 import { AgentEvents, effects, entities, getBlock, getEntities, inventory, vehicle } from './http-observe.ts'
-import { air, badArgs, isObject, number, pos, position, type Body } from './http-values.ts'
+import { air, badArgs, isObject, name, number, pos, position, type Body } from './http-values.ts'
 import { runWindow } from './http-window.ts'
 import { queryRecipe } from './http-recipes.ts'
+import { CollectionWarnings, prioritizeCollection } from './collection-dig.ts'
 
 class RequestError extends ActionError {
   constructor(status: number, code: string, message: string) {
@@ -72,11 +73,13 @@ function findBlocks({ bot }: MineflayerGame, body: Body) {
       })
     },
   })
-  const entries = positions.flatMap(point => {
+  const warnings = new CollectionWarnings()
+  const ordered = types !== undefined && body.for_collection === true ? prioritizeCollection(bot, positions, point => point, warnings) : positions
+  const entries = ordered.flatMap(point => {
     const block = bot.blockAt(point)
     return block ? [{ name: block.name, pos: pos(point), dist: Math.round(point.distanceTo(origin) * 10) / 10, properties: block.getProperties() }] : []
   })
-  if (types !== undefined) return { total: entries.length, blocks: entries }
+  if (types !== undefined) return { total: entries.length, blocks: entries, ...warnings.fields() }
   const summary = new Map<string, { count: number; nearest: number[]; dist: number }>()
   for (const entry of entries) {
     const known = summary.get(entry.name)
@@ -211,7 +214,8 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
           const { collect = true } = body
           if (typeof collect !== 'boolean') throw badArgs('collect must be a boolean')
           const { x, y, z } = position(body)
-          return session.digAt({ x, y, z }, collect, signal, (target, active) => operations.approachBlock(target, active))
+          return session.digAt({ x, y, z }, collect, signal, (target, active) => operations.approachBlock(target, active),
+            body.collection_target === undefined ? undefined : name(body.collection_target, 'collection_target'))
         }
         case '/place': return operations.place(body, signal)
         case '/interact': return operations.interact(body, signal)

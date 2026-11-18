@@ -34,7 +34,7 @@ from harness.game_progress import GameProgress, reward_settings as progress_rewa
 from harness.runtime_hints import settings as hint_settings, contract as hint_contract
 from harness.interrupts import configured_manager, settings as interrupt_settings
 from training.thinking_segments import (THINKING_SEGMENT_VERSION, NoTrainablePrefix, configured_scorer,
-    require_scorer, score_behavior_samples, retained_episode, scoring_request, apply_scores)
+    ADVANCEMENT_MODE, require_scorer, score_behavior_samples, retained_episode, score_retained_episode)
 from training.reward_scorer import settings as scorer_settings, SCORER_PROTOCOL, PROMPT_SHA256
 from training.reward_evidence import EVIDENCE_VERSION
 from training.world_workers import workers, concurrency, worker_locks, lock_for
@@ -191,6 +191,10 @@ def interface(c):
             bootstrap='retained completed-Task prefix is the reward unit; terminal zero',
             update_scheduling=THINKING_SEGMENT_VERSION+': unchanged behavior, select prefix, score, update',
             collection_limits=dict(episode_seconds=c['episode_seconds'], max_turns=c['max_turns']))
+    if c['role'] == 'survival-thinking' and c.get('thinking_reward_source') == ADVANCEMENT_MODE:
+        contract['reward'] = 'Each newly completed native non-recipe advancement gives its Thinking interval +1, minus program costs'
+        contract['external_reward_accounting'] = dict(status='not_used', source=ADVANCEMENT_MODE,
+            config=task_reward_settings(c.get('task_reward_accounting')))
     if c['role'] == 'survival-thinking':
         contract['protocol_sources_sha256'].update({name:digest(ROOT/name) for name in
             ('training/thinking_segments.py', 'training/reward_evidence.py', 'training/reward_scorer.py')})
@@ -441,7 +445,8 @@ class SurvivalWorld:
 
 async def train_thinking_segments(c, policies, optimizer, out, manifest, contract, deadline, *, scorer, lock_fd=None):
     """Save fragments without updates; score and update one retained prefix."""
-    require_scorer(scorer)
+    if c.get('thinking_reward_source') != ADVANCEMENT_MODE:
+        require_scorer(scorer)
     policy = policies[Mode.THINKING]
     def save(): (out/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     def write(path, value): path.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False)+'\n')
@@ -501,25 +506,9 @@ async def train_thinking_segments(c, policies, optimizer, out, manifest, contrac
             episode = retained_episode(world.collector, collection_reason=entry['collection_reason'])
             directory = out/f'group-{group:04d}'; directory.mkdir()
             write(directory/'episode.json', episode)
-            request = scoring_request(episode, c, scorer)
-            write(directory/'reward-input.json', request)
-            # The external scorer gets an isolated copy; it cannot mutate the
-            # accepted evidence, selected episode, or pool limits in place.
-            import copy
-            entry['phase'] = 'external_scoring'
-            try:
-                scores = await scorer.score(copy.deepcopy(request))
-            except BaseException as error:
-                write(directory/'reward-error.json', dict(error=str(error),
-                    error_kind=getattr(error, 'code', 'external_scorer_error')))
-                raise
-            finally:
-                if getattr(scorer, 'last_audit', None) is not None:
-                    write(directory/'reward-scorer-audit.json', scorer.last_audit)
-            write(directory/'reward-output.json', scores)
-            apply_scores(episode, request, scores)
+            entry['phase'] = 'advancement_scoring' if c.get('thinking_reward_source') == ADVANCEMENT_MODE else 'external_scoring'
+            await score_retained_episode(episode, c, scorer, directory, write)
             write(directory/'episode.json', episode)
-            write(directory/'reward-accounting.json', episode['reward_accounting'])
             entry['phase'] = 'ppo_update'
             update = update_group(policy, optimizer, [episode], c['optimizer'], deadline, c['algorithm'], seed=c['seed']+group)
             applied = update['optimizer_steps']

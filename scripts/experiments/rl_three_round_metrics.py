@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from harness.game_progress import MILESTONES
+from harness.game_progress import ADVANCEMENT_ALIASES
 
 
 def ratio(numerator, denominator):
@@ -42,7 +42,8 @@ def export(audit):
             milestones={}
             # Wall timestamps are retained as wall timestamps. Missing exact active-clock
             # first-hit times remain null instead of being inferred from generation latency.
-            for name in [*[name for name,_ in MILESTONES.values()],'ender_pearl']:
+            names = dict.fromkeys([*ADVANCEMENT_ALIASES.values(), 'ender_pearl', *(completed or [])])
+            for name in names:
                 first=next((entry['time'] for entry in world.get('progress_events',[])
                     if any(event.get('kind')=='milestone' and event.get('id')==name for event in entry['data'].get('events',[]))),None)
                 milestones[name]=dict(reached=name in completed if isinstance(completed,list) else None,
@@ -90,7 +91,8 @@ def export(audit):
             task_budget_deadline_rate=ratio(sum(row['task_budget_deadline_rate']['numerator'] for row in rows),sum(len(row['tasks']) for row in rows)),
             generation_limit_misclassification_rate=ratio(sum(e['corrected_label']!='invalid_model_output' for row in rows for e in row['raw_errors']),sum(len(row['raw_errors']) for row in rows)),
             scoring_input_tokens=sum(row['scoring_input_tokens'] for row in rows) if all(row['scoring_input_tokens'] is not None for row in rows) else None,
-            milestones={name:ratio(sum(row['milestones'][name]['reached'] is True for row in rows),len(rows)) for name in rows[0]['milestones']},
+            milestones={name:ratio(sum(row['milestones'].get(name, {}).get('reached') is True for row in rows),len(rows))
+                        for name in dict.fromkeys(name for row in rows for name in row['milestones'])},
             states=dict(collection=round_.get('collect_status'),update=round_.get('update',{}).get('status'),
                 scoring='scored' if all(row['states']['scoring']=='scored' for row in rows) else 'incomplete',evaluation=None))
         summary['roles']={}

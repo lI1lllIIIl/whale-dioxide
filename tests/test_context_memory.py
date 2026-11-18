@@ -20,6 +20,16 @@ def container(count=1, tool='inspect_container', key=KEY):
                  {'slot':1,'item':None}]}}}
 
 class MemoryTests(unittest.TestCase):
+    def test_large_collection_warning_list_retains_each_hazard_in_compact_memory(self):
+        warnings = [dict(message='Adjacent lava', position=dict(x=x,y=65,z=0)) for x in range(32)]
+        warnings.append(dict(message='Unsupported gravel can fall', position=POSITION))
+        memory = ContextMemory()
+        memory.record(dict(tool='collect_blocks', status='failed',
+                           error=dict(code='insufficient_drops', details=dict(warnings=warnings))))
+        summary = next(memory.views())['past_failures'][0]['error']['details']
+        self.assertEqual(summary['warnings'], [warnings[0], warnings[-1]])
+        self.assertEqual(summary['other_warning_locations'],31)
+
     def test_container_fact_survives_history_eviction_and_is_replaced_after_transfer(self):
         memory=ContextMemory(); memory.record(container())
         for i in range(20): memory.record({'tool':'inspect_inventory','status':'succeeded'}, {})

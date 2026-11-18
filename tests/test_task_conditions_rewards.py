@@ -3,7 +3,7 @@ import copy
 import json
 import unittest
 
-from harness.game_progress import GameProgress, MILESTONES
+from harness.game_progress import GameProgress
 from harness.model_coordinates import DecisionCoordinates
 from harness.task_conditions import evaluate_conditions, validate_conditions, normalize_task_payload
 from training.fragments import GameClock, TaskLifecycle
@@ -264,6 +264,22 @@ def score_fixture():
 
 
 class RewardTests(unittest.TestCase):
+    def test_advancements_are_unit_rewards_across_tabs_and_only_complete_once(self):
+        tracker = GameProgress()
+        old = dict(id='minecraft:adventure/root')
+        tracker.update({}, {}, [], [old], baseline=True)
+        sample = [old, dict(id='minecraft:husbandry/breed_an_animal'), dict(id='minecraft:end/kill_dragon'),
+                  dict(id='minecraft:recipes/root'), dict(id='minecraft:nether/root', status='in_progress')]
+        progress = tracker.update({}, {}, [], sample)
+        self.assertEqual(progress['reward'], 2.)
+        self.assertEqual([(e['advancement'], e['weight']) for e in progress['events']],
+            [('minecraft:husbandry/breed_an_animal', 1.), ('minecraft:end/kill_dragon', 1.)])
+        self.assertIn('kill_dragon', progress['completed'])
+        saved = tracker.snapshot()
+        # A legacy snapshot recorded this ID as completed, but didn't pay for it.
+        del saved['credited']['minecraft:husbandry/breed_an_animal']
+        self.assertEqual(GameProgress.restore(saved).update({}, {}, [], sample)['reward'], 0.)
+
     def test_scale_and_process_pool_and_pearl_reward(self):
         tracker = GameProgress()
         progress = tracker.update(dict(alive=True,dimension='overworld'),dict(ender_pearl=1),[],

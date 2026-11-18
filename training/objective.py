@@ -72,6 +72,47 @@ def completion_logprobs(model, prompt_ids, completion_ids):
     return completion_statistics(model, prompt_ids, completion_ids)[0]
 
 
+def completion_statistics_batch(model, prompts, completions, value_head=None):
+    """Score independent saved decisions together, with left padding excluded."""
+    import torch
+    if len(prompts) != len(completions) or not prompts or any(not p or not c for p, c in zip(prompts, completions)):
+        raise ValueError('Expected aligned nonempty prompts and completions')
+    device = next(model.parameters()).device
+    lengths = [len(p)+len(c) for p, c in zip(prompts, completions)]
+    width = max(lengths)
+    tokens = torch.tensor([[0]*(width-length)+p+c for p, c, length in zip(prompts, completions, lengths)], device=device)
+    mask = torch.tensor([[0]*(width-length)+[1]*length for length in lengths], device=device)
+    positions = (mask.cumsum(-1)-1).clamp_min(0)
+    keep = max(map(len, completions))+1
+    # All sequences end at the same position. Each row's final prompt position
+    # is therefore keep - completion_length - 1 in the retained hidden states.
+    starts = [keep-len(c)-1 for c in completions]
+    captured = []
+    handle = None
+    if value_head is not None:
+        def capture(module, inputs):
+            hidden = inputs[0][:, -keep:]
+            rows = torch.arange(len(prompts), device=device)
+            captured.append(value_head(hidden[rows, starts].float()).squeeze(-1))
+        handle = model.get_output_embeddings().register_forward_pre_hook(capture)
+    try:
+        logits = model(input_ids=tokens, attention_mask=mask, position_ids=positions,
+                       use_cache=False, logits_to_keep=keep).logits
+    finally:
+        if handle is not None: handle.remove()
+    if logits.shape[:2] != (len(prompts), keep):
+        raise ValueError('Model does not implement logits_to_keep as required')
+    if value_head is not None and (len(captured) != 1 or captured[0].shape != (len(prompts),)):
+        raise ValueError('Output embedding hook did not supply one pre-decision value per row')
+    result = []
+    for row, (completion, start) in enumerate(zip(completions, starts)):
+        selected = logits[row, start:start+len(completion)].float()
+        targets = torch.tensor(completion, device=device)
+        logprobs = selected.gather(-1, targets[:, None]).squeeze(-1) - selected.logsumexp(-1)
+        result.append((logprobs, captured[0][row] if value_head is not None else None))
+    return result
+
+
 def generalized_advantages(rewards, values, gamma, lam, bootstrap=0.0):
     """GAE over complete tool decisions; callers supply a valid boundary value."""
     if not rewards or len(rewards) != len(values) or any(not math.isfinite(v) for v in [*rewards, *values, bootstrap]):

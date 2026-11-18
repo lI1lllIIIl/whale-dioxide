@@ -21,7 +21,7 @@ from training.parallel_survival import collect_round, close, write
 from training.survival import (SurvivalWorld, interface, validate_config,
     initialize_stage, stage_checkpoint)
 from training.thinking_segments import (configured_scorer, retained_episode,
-    scoring_request, apply_scores, NoTrainablePrefix)
+    ADVANCEMENT_MODE, score_retained_episode, NoTrainablePrefix)
 from training.vllm_policy import VLLMPolicies, inference_settings, inference_policy
 from training.world_workers import worker_locks, lock_for, concurrency
 
@@ -166,18 +166,7 @@ async def score_episodes(c, collection, out, scorer):
         episode = json.loads(local_path(entry['episode']).read_text())
         directory = out/f"world-{entry['world_index']:04d}"; directory.mkdir()
         write(directory/'episode.json', episode)
-        request = scoring_request(episode, c, scorer)
-        write(directory/'reward-input.json', request)
-        try: scores = await scorer.score(copy.deepcopy(request))
-        except BaseException as error:
-            write(directory/'reward-error.json', dict(error=str(error),error_kind=getattr(error,'code','external_scorer_error')))
-            raise
-        finally:
-            if getattr(scorer,'last_audit',None) is not None:
-                write(directory/'reward-scorer-audit.json', scorer.last_audit)
-        write(directory/'reward-output.json', scores)
-        apply_scores(episode,request,scores)
-        write(directory/'reward-accounting.json',episode['reward_accounting'])
+        await score_retained_episode(episode, c, scorer, directory, write)
         write(directory/'episode.json',episode)
         episodes.append(episode)
     if not episodes: raise NoTrainablePrefix('No retained trajectories to update')
@@ -197,7 +186,8 @@ def update(c, collection, out):
     # External scoring finishes before any GPU model or optimizer is created.
     scorer = configured_scorer(c)
     source=json.loads((collection/'manifest.json').read_text())
-    manifest = dict(status='external_scoring', groups=[], optimizer_steps=0, config=c,
+    phase = 'advancement_scoring' if c.get('thinking_reward_source') == ADVANCEMENT_MODE else 'external_scoring'
+    manifest = dict(status=phase, groups=[], optimizer_steps=0, config=c,
         collection=str(collection.relative_to(ROOT)), collection_status=source['status'],
         excluded_worlds=[copy.deepcopy(w) for w in source['worlds'] if w['status']!='collected'],
         started_at_utc=datetime.now(timezone.utc).isoformat())

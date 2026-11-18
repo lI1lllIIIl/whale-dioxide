@@ -150,7 +150,7 @@ class Qwen35CriticCPU(unittest.TestCase):
         import torch
         from transformers import Qwen3_5Config,Qwen3_5TextConfig,Qwen3_5VisionConfig,Qwen3_5ForConditionalGeneration
         from peft import LoraConfig,get_peft_model
-        from training.objective import completion_statistics
+        from training.objective import completion_statistics, completion_statistics_batch
         from training.algorithms import trainable_parameters,update_group
         from tests.test_interrupt_grpo import InterruptGRPOContracts
         text=Qwen3_5TextConfig(vocab_size=32,hidden_size=32,intermediate_size=64,num_hidden_layers=2,
@@ -170,6 +170,25 @@ class Qwen35CriticCPU(unittest.TestCase):
             _,before=completion_statistics(model,[0,1],[2,3],head)
             _,changed_completion=completion_statistics(model,[0,1],[4,1],head)
         self.assertTrue(torch.allclose(before,changed_completion,atol=1e-6))
+        # Exercise real hybrid attention with unequal prompt/completion lengths,
+        # including a zero token in a real prompt (padding is mask-based).
+        prompts=[[0,1],[1,4,0,2],[3]]
+        completions=[[2,3],[4],[1,2,4]]
+        scalar=[completion_statistics(model,p,c,head) for p,c in zip(prompts,completions)]
+        batched=completion_statistics_batch(model,prompts,completions,head)
+        for (old_probs,old_value),(new_probs,new_value) in zip(scalar,batched):
+            torch.testing.assert_close(old_probs,new_probs,atol=1e-5,rtol=1e-5)
+            torch.testing.assert_close(old_value,new_value,atol=1e-5,rtol=1e-5)
+        scalar_loss=sum(probs.mean()+value.square() for probs,value in scalar)
+        scalar_loss.backward()
+        parameters=list(model.parameters())+list(head.parameters())
+        expected=[p.grad.clone() if p.grad is not None else None for p in parameters]
+        model.zero_grad(set_to_none=True);head.zero_grad(set_to_none=True)
+        sum(probs.mean()+value.square() for probs,value in batched).backward()
+        for parameter,gradient in zip(parameters,expected):
+            if gradient is not None:torch.testing.assert_close(parameter.grad,gradient,atol=1e-5,rtol=1e-4)
+        self.assertEqual(len(model.get_output_embeddings()._forward_pre_hooks),0)
+        model.zero_grad(set_to_none=True);head.zero_grad(set_to_none=True)
         episodes=InterruptGRPOContracts().group()
         for i,e in enumerate(episodes):
             ids=[2,3] if i==0 else [4,1]
@@ -185,6 +204,8 @@ class Qwen35CriticCPU(unittest.TestCase):
         optimizer=torch.optim.AdamW(trainable_parameters(policy),lr=.001)
         settings=dict(epochs_per_group=1,clip_range=.2,kl_beta=0.,max_grad_norm=1.)
         algorithm=read_config(ROOT/'configs/interrupt/ppo-08b.json')['algorithm']
+        algorithm.pop('minibatch_episodes')
+        algorithm.update(minibatch_decisions=16,microbatch_decisions=2)
         update=update_group(policy,optimizer,episodes,settings,algorithm=algorithm)
         self.assertEqual(update['optimizer_steps'],1)
         self.assertFalse(torch.equal(critic,head.weight))

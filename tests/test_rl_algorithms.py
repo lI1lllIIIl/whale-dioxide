@@ -13,7 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from training.config import read_config
+from training.config import read_config, read_algorithm
 from training.objective import generalized_advantages
 from training.algorithms import ppo_targets, update_group, trainable_parameters
 from training.environment import InfrastructureError
@@ -27,10 +27,23 @@ def algorithm(name='ppo'):
     return result
 
 
+def decision_algorithm(minibatch=16, microbatch=2):
+    result = algorithm()
+    result.pop('minibatch_episodes')
+    result.update(minibatch_decisions=minibatch, microbatch_decisions=microbatch)
+    return result
+
+
 SETTINGS = {'learning_rate': .01, 'clip_range': .2, 'kl_beta': 0., 'epochs_per_group': 2, 'max_grad_norm': 1.}
 
 
 class OfflineAlgorithmTests(unittest.TestCase):
+    def test_decision_minibatch_config_is_independent_of_trajectory_count(self):
+        selected = decision_algorithm()
+        self.assertEqual(read_algorithm(selected, 1), selected)
+        alternating = json.loads((ROOT/'configs/rl/survival-alternating-9b.json').read_text())
+        self.assertEqual(read_algorithm(alternating['training']['algorithm'], 1)['minibatch_decisions'], 16)
+
     def test_legacy_and_new_algorithm_configs(self):
         legacy = read_config(ROOT/'configs/rl/train-qwen35.json')
         self.assertEqual(legacy['algorithm'], {'name': 'grpo', 'minibatch_episodes': 4})
@@ -104,7 +117,7 @@ class CpuAlgorithmTests(unittest.TestCase):
             def get_output_embeddings(self):
                 return self.lm_head
 
-            def forward(self, input_ids, attention_mask, use_cache, logits_to_keep):
+            def forward(self, input_ids, attention_mask, use_cache, logits_to_keep, position_ids=None):
                 hidden = self.embedding(input_ids) + self.lora_test[input_ids]
                 return SimpleNamespace(logits=self.lm_head(hidden[:, -logits_to_keep:]))
 
@@ -127,6 +140,80 @@ class CpuAlgorithmTests(unittest.TestCase):
 
     def optimizer(self):
         return self.torch.optim.AdamW(trainable_parameters(self.policy), lr=.01)
+
+    def varied_episodes(self):
+        from training.objective import completion_statistics
+        episodes = copy.deepcopy(self.episodes)
+        for index, episode in enumerate(episodes):
+            episode['steps'] = []
+            for decision in range(3-index):
+                prompt = [0, 1]+[4]*decision
+                ids = [2+index, 3]*(decision+1)
+                reward = episode['reward'] if decision == 2-index else 0.
+                with self.torch.no_grad():
+                    probs, value = completion_statistics(self.model, prompt, ids, self.policy.value_head)
+                episode['steps'].append({'sample': {'policy_version': 0, 'prompt_ids': prompt,
+                    'completion_ids': ids, 'completion_mask': [1]*len(ids), 'old_logprobs': probs.tolist(),
+                    'old_value': float(value), 'reference_logprobs': probs.tolist()}, 'transition': {'reward': reward}})
+        return episodes
+
+    def test_decision_batches_shuffle_after_gae_and_cover_each_decision_per_epoch(self):
+        episodes = self.varied_episodes()
+        before = copy.deepcopy(episodes)
+        selected = decision_algorithm(2, 2)
+        selected['normalize_advantages'] = False
+        result = update_group(self.policy, self.optimizer(), episodes, SETTINGS, algorithm=selected, seed=7)
+        self.assertEqual(result['optimizer_steps'], 6)
+        self.assertEqual(self.policy.version, 6)
+        self.assertEqual(episodes, before)
+        self.assertEqual(result['advantages'], [1., 0.])
+        rng = random.Random(7)
+        for epoch in range(2):
+            expected = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
+            rng.shuffle(expected)
+            batches = [update for update in result['updates'] if update['epoch'] == epoch]
+            self.assertEqual([len(update['decisions']) for update in batches], [2, 2, 1])
+            actual = [(item['episode'], item['decision']) for update in batches for item in update['decisions']]
+            self.assertEqual(actual, expected)
+
+    def test_microbatch_size_preserves_chunked_updates_and_adam_state(self):
+        episodes = self.varied_episodes()
+        outcomes = []
+        calls = []
+        for size in (1, 2, 3):
+            policy = copy.deepcopy(self.policy)
+            optimizer = self.torch.optim.AdamW(trainable_parameters(policy), lr=.01)
+            shapes = []
+            hook = policy.model.register_forward_pre_hook(lambda module, args, kwargs: shapes.append(tuple(kwargs['input_ids'].shape)), with_kwargs=True)
+            result = update_group(policy, optimizer, episodes,
+                {**SETTINGS, 'completion_chunk_tokens': 2, 'kl_beta': .1}, algorithm=decision_algorithm(3, size), seed=19)
+            hook.remove()
+            outcomes.append((policy, optimizer.state_dict(), result))
+            calls.append(len(shapes))
+            self.assertLessEqual(max(shape[0] for shape in shapes), size)
+            if size > 1: self.assertGreater(max(shape[0] for shape in shapes), 1)
+        self.assertLess(calls[1], calls[0])
+        expected, expected_state, expected_result = outcomes[0]
+        for policy, state, result in outcomes[1:]:
+            for left, right in zip(trainable_parameters(expected), trainable_parameters(policy)):
+                self.torch.testing.assert_close(left, right, atol=1e-6, rtol=1e-5)
+            for index, values in expected_state['state'].items():
+                for key, value in values.items():
+                    self.torch.testing.assert_close(value, state['state'][index][key], atol=1e-6, rtol=1e-5)
+            for left, right in zip(expected_result['updates'], result['updates']):
+                self.assertEqual(left['decisions'], right['decisions'])
+                for key in ('actor_loss', 'value_loss', 'approx_kl', 'reference_kl', 'gradient_norm'):
+                    self.assertAlmostEqual(left[key], right[key], places=5)
+
+    def test_decision_batches_weight_decisions_equally_across_different_task_lengths(self):
+        episodes = self.varied_episodes()
+        selected = decision_algorithm(16, 2)
+        selected.update(gamma=0., normalize_advantages=False)
+        result = update_group(self.policy, self.optimizer(), episodes,
+            {**SETTINGS, 'epochs_per_group': 1}, algorithm=selected)
+        self.assertEqual(result['optimizer_steps'], 1)
+        self.assertAlmostEqual(result['updates'][0]['actor_loss'], -.2, places=6)
+        self.assertAlmostEqual(result['updates'][0]['value_loss'], .1, places=6)
 
     def test_completion_chunk_size_preserves_the_actor_and_critic_update(self):
         from training.objective import completion_statistics

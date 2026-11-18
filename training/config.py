@@ -82,11 +82,16 @@ def read_algorithm(value, group_size, split='train'):
         return {'name': 'grpo', 'minibatch_episodes': group_size}
     if not isinstance(value, dict) or value.get('name') not in ['grpo', 'ppo']:
         raise ValueError('Expected grpo or ppo algorithm')
-    keys = 'name minibatch_episodes'
+    decision_batches = value['name'] == 'ppo' and 'minibatch_decisions' in value
+    keys = 'name' + (' minibatch_decisions microbatch_decisions' if decision_batches else ' minibatch_episodes')
     if value['name'] == 'ppo':
         keys += ' gamma gae_lambda value_coefficient value_clip_range normalize_advantages'
     object_keys(value, keys, 'algorithm')
-    bounded(value['minibatch_episodes'], 1, group_size, 'minibatch_episodes', True)
+    if decision_batches:
+        for key in ('minibatch_decisions', 'microbatch_decisions'):
+            bounded(value[key], 1, math.inf, key, True)
+    else:
+        bounded(value['minibatch_episodes'], 1, group_size, 'minibatch_episodes', True)
     if value['name'] == 'ppo':
         for key in ['gamma', 'gae_lambda']:
             bounded(value[key], 0, 1, key)

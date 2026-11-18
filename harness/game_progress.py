@@ -4,22 +4,31 @@ import math
 import time
 from .game_tools import point
 
-MILESTONES = {
-    'story/root': ('crafting_table', 1.), 'story/mine_stone': ('cobblestone', 1.),
-    'story/upgrade_tools': ('stone_pickaxe', 1.5),
-    'story/iron_tools': ('iron_pickaxe', 2.5), 'story/obtain_armor': ('iron_armor', 2.5),
-    'story/shiny_gear': ('diamond_armor', 1.5), 'nether/root': ('enter_nether', 4.),
-    'nether/find_fortress': ('find_fortress', 5.), 'nether/obtain_blaze_rod': ('blaze_rod', 5.),
-    'story/follow_ender_eye': ('find_stronghold', 7.), 'end/kill_dragon': ('kill_dragon', 15.),
+ADVANCEMENT_MODE = 'minecraft_advancements'
+ADVANCEMENT_REWARD = 1.
+# Stable public milestone names used by saved worlds and the dragon goal.
+ADVANCEMENT_ALIASES = {
+    'minecraft:story/root': 'crafting_table', 'minecraft:story/mine_stone': 'cobblestone',
+    'minecraft:story/upgrade_tools': 'stone_pickaxe', 'minecraft:story/iron_tools': 'iron_pickaxe',
+    'minecraft:story/obtain_armor': 'iron_armor', 'minecraft:story/shiny_gear': 'diamond_armor',
+    'minecraft:nether/root': 'enter_nether', 'minecraft:nether/find_fortress': 'find_fortress',
+    'minecraft:nether/obtain_blaze_rod': 'blaze_rod', 'minecraft:story/follow_ender_eye': 'find_stronghold',
+    'minecraft:end/kill_dragon': 'kill_dragon',
 }
 PEARL_REWARD = 5.
 
 
+def is_game_advancement(identifier):
+    return identifier.startswith('minecraft:') and not identifier.startswith('minecraft:recipes/')
+
+
 def reward_settings(value=None):
     value = {} if value is None else value
-    if not isinstance(value, dict) or not set(value) <= {'milestone_rewards', 'pearl_reward'}:
+    if not isinstance(value, dict) or not set(value) <= {'milestone_rewards', 'pearl_reward', 'advancement_reward'}:
         raise ValueError('Invalid progress reward settings')
-    defaults = {name: reward for name, reward in MILESTONES.values()}
+    if 'advancement_reward' in value and value['advancement_reward'] != ADVANCEMENT_REWARD:
+        raise ValueError('Every non-recipe Minecraft advancement awards one point')
+    defaults = dict.fromkeys(ADVANCEMENT_ALIASES.values(), ADVANCEMENT_REWARD)
     rewards = value.get('milestone_rewards', defaults)
     if not isinstance(rewards, dict) or set(rewards) != set(defaults):
         raise ValueError('Configure exactly the supported milestone reward IDs')
@@ -27,7 +36,10 @@ def reward_settings(value=None):
     if any(type(reward) not in (int, float) or not math.isfinite(reward) or reward <= 0
            for reward in [*rewards.values(), pearl]):
         raise ValueError('Progress rewards must be finite and positive')
-    return dict(milestone_rewards=copy.deepcopy(rewards), pearl_reward=pearl)
+    # Older resolved configs contain individual weights. Rescoring uses today's unit reward.
+    return dict(advancement_reward=ADVANCEMENT_REWARD, milestone_rewards=defaults, pearl_reward=pearl)
+
+
 STRATEGIC_VALUE = {
     'blaze_rod': .04, 'blaze_powder': .02, 'ender_pearl': .015, 'ender_eye': .04,
     'diamond': .01, 'diamond_pickaxe': .05, 'iron_pickaxe': .02, 'diamond_helmet': .03,
@@ -74,6 +86,10 @@ class GameProgress:
         value.setdefault('advancements_ready', False)
         if not isinstance(value, dict) or set(value) != set(tracker.__dict__):
             raise ValueError('Incompatible game progress snapshot')
+        value['reward_config'] = reward_settings(value['reward_config'])
+        for identifier in value['actual_advancements'] or []:
+            if is_game_advancement(identifier):
+                value['credited'].setdefault(ADVANCEMENT_ALIASES.get(identifier, identifier), None)
         tracker.__dict__.update(copy.deepcopy(value))
         return tracker
 
@@ -130,15 +146,14 @@ class GameProgress:
 
         for advancement in advancements:
             identifier = advancement['id']
-            if not identifier.startswith('minecraft:') or identifier[10:] not in MILESTONES:
+            if advancement.get('status', 'completed') != 'completed' or not is_game_advancement(identifier):
                 continue
-            item, reward = MILESTONES[identifier[10:]]
-            reward = self.reward_config['milestone_rewards'][item]
+            item = ADVANCEMENT_ALIASES.get(identifier, identifier)
             completed = advancement.get('completed_at')
             if isinstance(completed, (int, float)) and completed < self.started:
                 self.credited.setdefault(item, None)
             else:
-                credit(item, reward, 'advancement', advancement=identifier)
+                credit(item, ADVANCEMENT_REWARD, 'advancement', advancement=identifier)
         if inventory.get('ender_pearl', 0):
             credit('ender_pearl', self.reward_config['pearl_reward'], 'inventory')
         if status.get('alive'):

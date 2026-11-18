@@ -74,6 +74,26 @@ async def collect_fixture(session):
 
 
 class ThinkingSegmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_advancement_scoring_pays_exact_interval_before_gae(self):
+        from training.thinking_segments import ADVANCEMENT_MODE, score_retained_episode
+        config = dict(config_fixture(), thinking_reward_source=ADVANCEMENT_MODE)
+        self.assertIsNone(configured_scorer(config))
+        old, dragon, adventure = 'minecraft:story/root', 'minecraft:end/kill_dragon', 'minecraft:adventure/root'
+        def boundary(ids):
+            return dict(advancements_ready=True, completed_advancements=ids, completed_milestones=['ender_pearl'])
+        steps = [dict(decision_id=str(i), accepted=True, invalid_reasons=[], boundary_progress=boundary(ids),
+                      sample=dict(old_value=0.), transition={}) for i, ids in enumerate([
+            [old], [old, dragon, adventure, 'minecraft:recipes/root'], [old]])]
+        episode = dict(role='survival-thinking', episode_id='world', steps=steps, logical_tasks=[],
+            raw_progress_events=[], final_boundary_progress=boundary([old, dragon, adventure]), terminal_for_learning=True)
+        await score_retained_episode(episode, config, None, Path('/tmp'), lambda *_: None)
+        self.assertEqual([s['transition']['reward'] for s in steps], [2., 0., 0.])
+        self.assertEqual(episode['reward_accounting']['role_rewards'][0]['earned_advancements'], [adventure, dragon])
+        self.assertEqual(ppo_targets(episode, PPO)['advantages'], [2., 0., 0.])
+        episode['final_boundary_progress'] = dict(advancements_ready=False, completed_advancements=None)
+        with self.assertRaisesRegex(ValueError, 'boundary 3'):
+            await score_retained_episode(episode, config, None, Path('/tmp'), lambda *_: None)
+
     async def test_generation_time_limit_is_not_an_invalid_decision(self):
         game = GameDouble(); session, policies = session_fixture(game, invalid=True)
         sample = policies[Mode.THINKING].sample

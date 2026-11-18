@@ -3,8 +3,10 @@ import math
 import random
 import time
 from .config import read_algorithm
+from harness.game_progress import ADVANCEMENT_MODE
 from .environment import InfrastructureError
-from .objective import group_advantages, generalized_advantages, token_loss, clipped_value_loss, completion_statistics, PPO_CREDIT_VERSION
+from .objective import (group_advantages, generalized_advantages, token_loss, clipped_value_loss,
+    completion_statistics, completion_statistics_batch, PPO_CREDIT_VERSION)
 from .rollout import validate_group
 
 
@@ -17,10 +19,11 @@ def trainable_parameters(policy):
 
 
 def ppo_targets(episode, settings):
-    if episode.get('role') == 'survival-thinking' and (
-            episode.get('reward_mode') != 'external_thinking_decisions' or
-            episode.get('external_reward_status') != 'scored'):
-        raise ValueError('Thinking PPO requires complete external scores for the retained segment')
+    if episode.get('role') == 'survival-thinking':
+        program_scored = episode.get('reward_mode') == ADVANCEMENT_MODE and episode.get('reward_status') == 'scored'
+        external_scored = episode.get('reward_mode') == 'external_thinking_decisions' and episode.get('external_reward_status') == 'scored'
+        if not (program_scored or external_scored):
+            raise ValueError('Thinking PPO requires complete external scores or scored Minecraft advancements for the retained segment')
     rewards, values = [], []
     for step in episode['steps']:
         sample = step['sample']
@@ -87,6 +90,11 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
     if head is not None: head.train()
     updates = []
     rng = random.Random(seed)
+    decision_batches = 'minibatch_decisions' in algorithm
+    decisions = [(index, decision) for index, episode in enumerate(episodes)
+                 for decision in range(len(episode['steps']))]
+    batch_size = algorithm['minibatch_decisions'] if decision_batches else algorithm['minibatch_episodes']
+    microbatch_size = algorithm['microbatch_decisions'] if decision_batches else 1
     applied = 0
     step_in_progress = False
     def check_budget():
@@ -94,64 +102,82 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
             raise InfrastructureError('Run budget exhausted during optimizer update')
     try:
         for epoch in range(epochs):
-            order = list(range(len(episodes)))
+            order = list(decisions) if decision_batches else list(range(len(episodes)))
             # Full-batch legacy GRPO keeps the historical accumulation order.
-            if algorithm['minibatch_episodes'] < len(episodes): rng.shuffle(order)
-            for offset in range(0, len(order), algorithm['minibatch_episodes']):
+            if decision_batches or batch_size < len(order): rng.shuffle(order)
+            for offset in range(0, len(order), batch_size):
                 check_budget()
-                indices = order[offset:offset+algorithm['minibatch_episodes']]
+                batch = order[offset:offset+batch_size]
+                if decision_batches:
+                    selected = [(index, decision, 1/len(batch)) for index, decision in batch]
+                    indices = list(dict.fromkeys(index for index, _ in batch))
+                else:
+                    indices = batch
+                    selected = []
+                    for index in indices:
+                        episode = episodes[index]
+                        count = sum(len(step['sample']['completion_ids']) for step in episode['steps'])
+                        weight = 1/(len(indices)*(len(episode['steps']) if targets is not None else count))
+                        selected.extend((index, decision, weight) for decision in range(len(episode['steps'])))
                 optimizer.zero_grad(set_to_none=True)
                 actor_total = critic_total = approx_kl = ref_kl = clip_fraction = 0.0
-                for index in indices:
+                chunks = []
+                for index, decision_index, weight in selected:
                     episode = episodes[index]
-                    count = sum(len(step['sample']['completion_ids']) for step in episode['steps'])
-                    for decision_index, step in enumerate(episode['steps']):
+                    sample = episode['steps'][decision_index]['sample']
+                    n = len(sample['completion_ids'])
+                    # Each chunk recomputes its complete causal prefix; only the
+                    # first chunk supplies the decision's critic loss.
+                    for start in range(0, n, chunk_tokens):
+                        end = min(n, start+chunk_tokens)
+                        chunks.append((index, decision_index, weight, start, end,
+                            sample['prompt_ids']+sample['completion_ids'][:start], sample['completion_ids'][start:end]))
+                for chunk_offset in range(0, len(chunks), microbatch_size):
+                    check_budget()
+                    microbatch = chunks[chunk_offset:chunk_offset+microbatch_size]
+                    value_head = head if targets is not None and any(item[3] == 0 for item in microbatch) else None
+                    if len(microbatch) == 1:
+                        item = microbatch[0]
+                        statistics = [completion_statistics(policy.model, item[5], item[6], value_head)]
+                    else:
+                        statistics = completion_statistics_batch(policy.model,
+                            [item[5] for item in microbatch], [item[6] for item in microbatch], value_head)
+                    losses = []
+                    for (index, decision_index, weight, start, end, _, _), (new, values) in zip(microbatch, statistics):
                         check_budget()
-                        sample = step['sample']; n = len(sample['completion_ids'])
+                        sample = episodes[index]['steps'][decision_index]['sample']
+                        n = len(sample['completion_ids'])
                         advantage = advantages[index] if targets is None else targets[index]['advantages'][decision_index]
-                        # Score long reasoning completions in bounded logit chunks.
-                        # Each chunk still recomputes its complete causal prefix,
-                        # so this changes peak memory rather than the objective.
-                        for start in range(0, n, chunk_tokens):
-                            end = min(n, start+chunk_tokens)
-                            chunk = sample['completion_ids'][start:end]
-                            prompt = sample['prompt_ids'] + sample['completion_ids'][:start]
-                            new, values = completion_statistics(policy.model, prompt, chunk,
-                                head if targets is not None and start == 0 else None)
-                            old = torch.tensor(sample['old_logprobs'][start:end], device=new.device)
-                            ref = sample.get('reference_logprobs')
-                            reference = None if ref is None else torch.tensor(ref[start:end], device=new.device)
-                            actor = token_loss(new, old, advantage, settings['clip_range'], reference, settings['kl_beta'])
-                            if targets is None:
-                                weight = 1/(len(indices)*count)
-                                actor_loss = actor.sum()*weight
-                                critic_loss = new.new_zeros(())
-                            else:
-                                weight = 1/(len(indices)*len(episode['steps']))
-                                actor_loss = actor.sum()*(weight/n)
-                                critic_loss = new.new_zeros(())
-                                if start == 0:
-                                    if values is None or values.ndim != 0:
-                                        raise ValueError('PPO critic must predict one value before the tool decision')
-                                    target = targets[index]
-                                    critic_loss = clipped_value_loss(values.reshape(1),
-                                        torch.tensor([target['old_values'][decision_index]], device=values.device),
-                                        torch.tensor([target['returns'][decision_index]], device=values.device),
-                                        algorithm['value_clip_range']).mean()*weight
-                            loss = actor_loss + (algorithm['value_coefficient']*critic_loss if targets is not None else 0)
-                            if not torch.isfinite(loss): raise ValueError('Nonfinite RL loss')
-                            loss.backward()
-                            actor_total += float(actor_loss.detach())
-                            critic_total += float(critic_loss.detach())
-                            # PPO decisions, rather than verbose completions, have equal weight.
-                            metric_weight = weight if targets is None else weight/n
-                            with torch.no_grad():
-                                logratio = new.detach()-old
-                                approx_kl += float((logratio.exp()-1-logratio).sum())*metric_weight
-                                clip_fraction += float(((logratio.exp()-1).abs() > settings['clip_range']).float().sum())*metric_weight
-                                if reference is not None:
-                                    delta = reference-new.detach()
-                                    ref_kl += float((delta.exp()-1-delta).sum())*metric_weight
+                        old = torch.tensor(sample['old_logprobs'][start:end], device=new.device)
+                        ref = sample.get('reference_logprobs')
+                        reference = None if ref is None else torch.tensor(ref[start:end], device=new.device)
+                        actor = token_loss(new, old, advantage, settings['clip_range'], reference, settings['kl_beta'])
+                        actor_loss = actor.sum()*(weight/n if targets is not None else weight)
+                        critic_loss = new.new_zeros(())
+                        if targets is not None and start == 0:
+                            if values is None or values.ndim != 0:
+                                raise ValueError('PPO critic must predict one value before the tool decision')
+                            target = targets[index]
+                            critic_loss = clipped_value_loss(values.reshape(1),
+                                torch.tensor([target['old_values'][decision_index]], device=values.device),
+                                torch.tensor([target['returns'][decision_index]], device=values.device),
+                                algorithm['value_clip_range']).mean()*weight
+                        losses.append(actor_loss + (algorithm['value_coefficient']*critic_loss if targets is not None else 0))
+                        actor_total += float(actor_loss.detach())
+                        critic_total += float(critic_loss.detach())
+                        # PPO decisions, rather than verbose completions, have equal weight.
+                        metric_weight = weight if targets is None else weight/n
+                        with torch.no_grad():
+                            logratio = new.detach()-old
+                            approx_kl += float((logratio.exp()-1-logratio).sum())*metric_weight
+                            clip_fraction += float(((logratio.exp()-1).abs() > settings['clip_range']).float().sum())*metric_weight
+                            if reference is not None:
+                                delta = reference-new.detach()
+                                ref_kl += float((delta.exp()-1-delta).sum())*metric_weight
+                    loss = sum(losses)
+                    if not torch.isfinite(loss): raise ValueError('Nonfinite RL loss')
+                    loss.backward()
+                    del loss, losses, statistics, new, values, actor, actor_loss, critic_loss
                 check_budget()
                 if not all(math.isfinite(v) for v in [actor_total, critic_total, approx_kl, ref_kl, clip_fraction]):
                     raise ValueError('Nonfinite optimizer statistics')
@@ -164,6 +190,8 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
                 updates.append({'epoch': epoch, 'episodes': indices, 'actor_loss': actor_total,
                     'value_loss': critic_total, 'approx_kl': approx_kl, 'reference_kl': ref_kl if settings['kl_beta'] else None,
                     'clip_fraction': clip_fraction, 'gradient_norm': float(norm)})
+                if decision_batches:
+                    updates[-1]['decisions'] = [{'episode': index, 'decision': decision} for index, decision in batch]
         result = {'algorithm': algorithm['name'], 'credit_assignment': PPO_CREDIT_VERSION if targets is not None else 'episode-grpo-v1',
                   'optimizer_steps': applied, 'advantages': advantages, 'updates': updates}
         if targets is not None:

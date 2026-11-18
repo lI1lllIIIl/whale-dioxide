@@ -148,19 +148,6 @@
     "invalid_decision_penalty": 0.1
   },
   "progress_rewards": {
-    "milestone_rewards": {
-      "crafting_table": 1.0,
-      "cobblestone": 1.0,
-      "stone_pickaxe": 1.5,
-      "iron_pickaxe": 2.5,
-      "iron_armor": 2.5,
-      "diamond_armor": 1.5,
-      "enter_nether": 4.0,
-      "find_fortress": 5.0,
-      "blaze_rod": 5.0,
-      "find_stronghold": 7.0,
-      "kill_dragon": 15.0
-    },
     "pearl_reward": 5.0
   },
   "runtime_hints": {

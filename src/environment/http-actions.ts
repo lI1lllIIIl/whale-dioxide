@@ -75,9 +75,7 @@ export class AgentActions {
     this.check(signal)
     const block = this.bot.blockAt(point)
     if (!block) throw new ActionError('not_loaded', 'The target chunk is not loaded')
-    const entity = this.bot.entity
-    const eyeHeight = 'eyeHeight' in entity && typeof entity.eyeHeight === 'number' ? entity.eyeHeight : 1.62
-    const goal = new GoalVisibleBlock(point.floored(), this.bot.world, { reach: 4, entityHeight: eyeHeight })
+    const goal = GoalVisibleBlock.forBot(this.bot, point)
     if (!goal.visibleFrom(this.bot.entity.position)) await this.go(goal, signal)
     this.check(signal)
     if (!goal.visibleFrom(this.bot.entity.position)) throw new ActionError('out_of_reach', 'No target face is visible within reach')

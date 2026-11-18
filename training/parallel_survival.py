@@ -4,15 +4,14 @@ The game collectors overlap. HF inference remains serialized by HFPolicy's
 process-wide execution lock; this module does not create model replicas.
 """
 import asyncio
-import copy
 import json
 import subprocess
 import time
 
 from harness.runner import HarnessError, Mode, TransportError
 from training.fragments import WorldBoundary
-from training.thinking_segments import (NoTrainablePrefix, require_scorer,
-    score_behavior_samples, retained_episode, scoring_request, apply_scores)
+from training.thinking_segments import (ADVANCEMENT_MODE, NoTrainablePrefix, require_scorer,
+    score_behavior_samples, retained_episode, score_retained_episode)
 from training.world_workers import concurrency, lock_for
 
 
@@ -60,7 +59,7 @@ async def train(c, policies, optimizer, out, manifest, contract, deadline, *, lo
     from training.survival import SurvivalWorld, update_group, save_checkpoint
     thinking = c['role'] == 'survival-thinking'
     mode = Mode.THINKING if thinking else Mode.TASK
-    if thinking: require_scorer(scorer)
+    if thinking and c.get('thinking_reward_source') != ADVANCEMENT_MODE: require_scorer(scorer)
     policy = policies[mode]
     slots, next_world, group = {}, 0, 0
     def save(): write(out/'manifest.json', manifest)
@@ -153,17 +152,7 @@ async def train(c, policies, optimizer, out, manifest, contract, deadline, *, lo
                         write(world.directory/'behavior-samples.json', world.collector.thinking_steps)
                         episode = retained_episode(world.collector, collection_reason=world.entry['collection_reason'])
                         evidence = world.directory/f'update-{group:04d}'; evidence.mkdir()
-                        request = scoring_request(episode,c,scorer)
-                        write(evidence/'reward-input.json', request)
-                        try: scores = await scorer.score(copy.deepcopy(request))
-                        except BaseException as error:
-                            write(evidence/'reward-error.json', dict(error=repr(error))); raise
-                        finally:
-                            if getattr(scorer,'last_audit',None) is not None:
-                                write(evidence/'reward-scorer-audit.json', scorer.last_audit)
-                        write(evidence/'reward-output.json', scores)
-                        apply_scores(episode,request,scores)
-                        write(evidence/'reward-accounting.json', episode['reward_accounting'])
+                        await score_retained_episode(episode, c, scorer, evidence, write)
                     else: episode = result
                     if episode is not None:
                         if episode['policy_version'] != version or policy.version != version:

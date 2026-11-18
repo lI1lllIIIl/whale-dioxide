@@ -387,7 +387,7 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_collection_exhausts_one_bounded_candidate_list_with_original_failure_details(self):
         codes=['path_not_found','out_of_reach','target_too_far','goal_not_reached',
-               'nothing_to_dig','undiggable','not_loaded']
+               'nothing_to_dig','undiggable','not_loaded','unsafe_dig']
         errors=[]
         for code in codes:
             error=HarnessError(code,code+' detail')
@@ -403,7 +403,7 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details['blocks_dug'],0)
         self.assertEqual([failure['code'] for failure in details['candidate_failures']],codes)
         self.assertEqual([failure['details']['candidate_marker'] for failure in details['candidate_failures']],codes)
-        game._post.assert_any_await('/find_blocks',types=['oak_log'],radius=4,limit=32)
+        game._post.assert_any_await('/find_blocks',types=['oak_log'],radius=4,limit=32,for_collection=True)
         self.assertEqual(game._post.await_count,1+len(codes))
 
     async def test_collection_does_not_swallow_task_cancellation(self):

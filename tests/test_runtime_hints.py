@@ -5,7 +5,7 @@ import json
 import subprocess
 import unittest
 
-from harness.game_progress import GameProgress, MILESTONES
+from harness.game_progress import GameProgress
 from harness.game import GameClient
 from harness.runner import HarnessError
 from harness.runner import HarnessOptions, Mode, ModeOptions

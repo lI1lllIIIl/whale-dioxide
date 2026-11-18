@@ -11,6 +11,7 @@ import { AgentActions } from '../src/environment/http-actions.ts'
 import { AgentEvents, getEntities, itemPayload } from '../src/environment/http-observe.ts'
 import { createAgentHttpServer } from '../src/environment/http.ts'
 import { MineflayerGame } from '../src/environment/mineflayer.ts'
+import { collectionPlan, CollectionWarnings, digForCollection, prioritizeCollection } from '../src/environment/collection-dig.ts'
 import { modelObservation } from '../src/agent/context.ts'
 import { ActionError } from '../src/runtime/errors.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
@@ -148,7 +149,8 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
     blockAt: (point: Vec3) => {
       if (point.floored().equals(anvil)) return { ...log, name: 'anvil', position: anvil }
       if (point.equals(target) || point.equals(buried)) return { ...log, position: point }
-      return point.equals(target.offset(0, 1, 0)) ? { transparent: true } : null
+      if (point.equals(target.offset(0, 0, 1))) return { name: 'lava', transparent: true }
+      return point.equals(target.offset(0, 1, 0)) ? { name: 'air', transparent: true } : null
     },
     openBlock: async () => { bot.currentWindow = anvilWindow; return anvilWindow },
     closeWindow: async () => { bot.currentWindow = null },
@@ -159,6 +161,7 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   let pending = false
   let pendingPartial: Record<string, unknown> | undefined
   let digFailure: ActionError | undefined
+  let digTarget: string | undefined
   let stopCalls = 0
   let onStart = () => {}
   const advancements = new AgentAdvancements()
@@ -168,7 +171,9 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
     check: (signal: AbortSignal) => signal.throwIfAborted(),
     stop: () => { stopCalls++; sneaking = false },
     disconnect: () => controller.abort(),
-    digAt: async (position: { x: number; y: number; z: number }, collect: boolean, signal: AbortSignal) => {
+    digAt: async (position: { x: number; y: number; z: number }, collect: boolean, signal: AbortSignal,
+      _approach: unknown, collectionTarget?: string) => {
+      digTarget = collectionTarget
       assert.deepEqual(position, { x: 2, y: 64, z: 1 })
       assert.equal(collect, true)
       if (digFailure) throw digFailure
@@ -248,6 +253,10 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   bot.entity.position = new Vec3(0, 64, 0)
   assert.equal((await request('GET', 'status')).payload.result.ready, true)
   const { blocks } = (await request('POST', 'find_blocks', { types: ['oak_log'] })).payload.result
+  const ranked = (await request('POST', 'find_blocks', { types: ['oak_log'], for_collection: true })).payload.result
+  assert.deepEqual(ranked.blocks, blocks)
+  assert.deepEqual(ranked.warnings.filter((w: {message:string}) => /lava/i.test(w.message)).map((w: {position:unknown}) => w.position),
+    [{x:2,y:64,z:2}])
   assert.deepEqual(blocks.map((block: { pos: number[] }) => block.pos), [[2, 64, 1]])
   assert.deepEqual((await request('POST', 'find_blocks', { types: ['stone'] })).payload.result.blocks, [])
   for (const type of ['木', '石', 'Oak Log', 'wood', 'toString']) {
@@ -279,6 +288,9 @@ test('Agent API routes visible block coordinates into dig and handles concurrent
   assert.equal(second.events[1].damage, 2)
   assert.equal((await request('POST', 'dig', { pos: [2, 64] })).payload.error.code, 'bad_args')
   assert.equal((await request('POST', 'dig', { pos: blocks[0].pos })).payload.result.gained.oak_log, 1)
+  assert.equal(digTarget, undefined)
+  assert.equal((await request('POST', 'dig', { pos: blocks[0].pos, collection_target: 'oak_log' })).payload.result.gained.oak_log, 1)
+  assert.equal(digTarget, 'oak_log')
   assert.equal((await request('GET', 'inventory')).payload.result.items[0].name, 'oak_log')
   digFailure = new ActionError('goal_not_reached', 'Pickup path ended early', {
     dug: 'oak_log', gained: {}, incomplete_stage: 'pickup',
@@ -354,6 +366,149 @@ test('block approach accepts the visible overhead rollout log without moving', a
   const { actions, bot } = approachFixture(target)
   bot.pathfinder.goto = async () => { assert.fail('A visible log in reach needs no approach') }
   assert.equal((await actions.approachBlock(target, new AbortController().signal)).name, 'oak_log')
+})
+
+// Use 1.21.11 state IDs, collision shapes and the real face raycaster.
+function collectionFixture(feet = new Vec3(.5, 64, .5)) {
+  const require = createRequire(import.meta.url)
+  const registry = require('minecraft-data')('1.21.11')
+  const Block = require('prismarine-block')('1.21.11')
+  const world = new (require('prismarine-world')('1.21.11'))(null).sync
+  const cells = new Map<string, string | null>()
+  const set = (point: Vec3, name: string | null) => cells.set(point.toString(), name)
+  world.getBlock = (point: Vec3) => {
+    const pos = point.floored(), name = cells.get(pos.toString())
+    if (name === null) return null
+    const block = Block.fromStateId(registry.blocksByName[name ?? 'air'].defaultState, 0)
+    block.position = pos
+    return block
+  }
+  const digs: string[] = []
+  const inventory: Record<string, number> = {}
+  const bot = Object.assign(new EventEmitter(), {
+    registry, world, entity: { position: feet, width: .6, eyeHeight: 1.62 }, blockAt: world.getBlock,
+    heldItem: { type: registry.itemsByName.iron_pickaxe.id }, pathfinder: { bestHarvestTool: () => null,
+      goto: async () => { throw new ActionError('path_not_found', 'No route') } },
+    getControlState: () => false, canDigBlock: () => true, lookAt: async () => {},
+    dig: async (block: any) => {
+      digs.push(block.name)
+      set(block.position, 'air')
+      const drop = registry.items[block.drops[0]]?.name
+      if (drop) inventory[drop] = (inventory[drop] ?? 0) + 1
+    },
+  })
+  const game = Object.assign(Object.create(MineflayerGame.prototype), { bot, log: () => {}, inventory: () => ({...inventory}),
+    signal: new AbortController().signal }) as MineflayerGame
+  const actions = new AgentActions(game)
+  const collect = (pos: Vec3, name: string, signal = new AbortController().signal) => game.digAt(pos, true, signal,
+    (target, active) => actions.approachBlock(target, active), name)
+  return { bot, game, set, digs, collect }
+}
+
+test('collection exposes rollout jungle log and mines ore through stone with verified target drops', async () => {
+  const tree = collectionFixture(new Vec3(2.5,85,4.5))
+  const log = new Vec3(3,85,5)
+  tree.set(log, 'jungle_log')
+  for (const [x,z] of [[3,4],[2,5],[3,5]]) tree.set(new Vec3(x,86,z), 'jungle_leaves')
+  for (const [x,z] of [[3,4],[2,5]]) tree.set(new Vec3(x,85,z), 'jungle_leaves')
+  tree.set(new Vec3(2,84,4), 'jungle_leaves')
+  assert.equal((await tree.collect(log,'jungle_log')).gained.jungle_log,1)
+  assert.deepEqual(tree.digs,['jungle_leaves','jungle_leaves','jungle_log'])
+
+  const mine = collectionFixture(), ore = new Vec3(3,65,0), direct = new Vec3(0,65,2)
+  mine.set(ore, 'iron_ore')
+  mine.set(direct, 'iron_ore')
+  mine.set(new Vec3(1,65,0), 'stone')
+  mine.set(new Vec3(2,65,0), 'deepslate')
+  assert.deepEqual(prioritizeCollection(mine.game.bot,[ore,direct],p=>p,new CollectionWarnings()),[direct,ore])
+  const result = await mine.collect(ore,'iron_ore')
+  assert.deepEqual(mine.digs,['stone','deepslate','iron_ore'])
+  assert.deepEqual(result.gained, {raw_iron:1})
+})
+
+test('automatic excavation preserves the floor, avoids lava and falling blocks, and requires a safe complete plan', async () => {
+  const canopy = collectionFixture(new Vec3(-30.5,127,8.5))
+  const log = new Vec3(-31,124,8)
+  canopy.set(log, 'spruce_log')
+  canopy.set(log.offset(0,1,0), 'spruce_leaves')
+  canopy.set(log.offset(0,2,0), 'spruce_leaves')
+  await assert.rejects(canopy.collect(log,'spruce_log'), {code:'path_not_found'})
+  assert.deepEqual(canopy.digs,[])
+
+  const edge = collectionFixture(new Vec3(.92,64,.5)), floor = new Vec3(1,63,0)
+  edge.set(floor,'stone')
+  await assert.rejects(edge.collect(floor,'stone'), {code:'unsafe_dig'})
+  assert.deepEqual(edge.digs,[])
+  const ledge = collectionFixture()
+  ledge.set(floor,'stone')
+  await assert.rejects(ledge.collect(floor,'stone'), {code:'unsafe_dig', message:'Mining would open a drop beside the player'})
+  assert.deepEqual(ledge.digs,[])
+  const ore = new Vec3(3,65,0), first = new Vec3(1,65,0), last = new Vec3(2,65,0)
+  for (const unsafe of [first, last, ore]) for (const [offset,name] of [
+    [new Vec3(0,0,1),'lava'], [new Vec3(0,1,0),'sand'], [new Vec3(0,1,0),'white_concrete_powder'],
+    [new Vec3(0,1,0),'anvil'], [new Vec3(0,0,-1),null], [new Vec3(0,0,1),'gravel'],
+  ] as const) {
+    const mine = collectionFixture()
+    mine.set(ore,'iron_ore'); mine.set(first,'stone'); mine.set(last,'stone')
+    mine.set(unsafe.plus(offset),name)
+    assert.equal(collectionPlan(mine.game.bot,ore),null)
+    await assert.rejects(mine.collect(ore,'iron_ore'))
+    assert.deepEqual(mine.digs,[])
+  }
+  const chest = collectionFixture()
+  chest.set(ore,'iron_ore'); chest.set(first,'chest')
+  assert.equal(collectionPlan(chest.game.bot,ore),null)
+  const tunnel = collectionFixture(), deepOre = new Vec3(4,65,0)
+  tunnel.set(deepOre,'iron_ore')
+  for (const x of [1,2,3]) tunnel.set(new Vec3(x,65,0),'stone')
+  await assert.rejects(tunnel.collect(deepOre,'iron_ore'),{code:'path_not_found'})
+  assert.deepEqual(tunnel.digs,[])
+})
+
+test('mining stops when a hazard arrives during the dig, and cancellation preserves its reason', async () => {
+  for (const interrupt of [false,true]) {
+    const {game, bot, set} = collectionFixture(), point = new Vec3(2,65,0)
+    set(point,'stone')
+    const signal = new AbortController()
+    let announce!: () => void
+    const started = new Promise<void>(resolve => { announce = resolve })
+    bot.dig = block => new Promise((_resolve, reject) => {
+      Object.assign(bot, {targetDigBlock:block, stopDigging: () => reject(new Error('Digging aborted'))})
+      announce()
+    })
+    const warnings = new CollectionWarnings()
+    const pending = digForCollection(game.bot, bot.blockAt(point), signal.signal, warnings)
+    await started
+    const reason = new ActionError('interrupted','Hurt')
+    if (interrupt) signal.abort(reason)
+    else { set(point.offset(0,0,1),'lava'); bot.emit('blockUpdate') }
+    await assert.rejects(pending, interrupt ? (error: unknown) => error === reason : {code:'unsafe_dig'})
+    if (!interrupt) assert.deepEqual(warnings.fields().warnings?.map(w => w.position),[{x:2,y:65,z:1}])
+    assert.equal(bot.blockAt(point).name,'stone')
+    assert.equal(bot.listenerCount('physicsTick'),0)
+    assert.equal(bot.listenerCount('blockUpdate'),0)
+  }
+})
+
+test('collection reports the lava cell next to an obstruction even when it selects a safe ore', async () => {
+  const mine = collectionFixture(), covered = new Vec3(3,65,0), safe = new Vec3(0,65,-2)
+  const lava = new Vec3(1,65,1)
+  mine.set(covered,'iron_ore'); mine.set(safe,'iron_ore')
+  mine.set(new Vec3(1,65,0),'stone'); mine.set(lava,'lava')
+  mine.game.findBlocks = () => [covered,safe].map(position => ({name:'iron_ore',position,dimension:'overworld'}))
+  const result = await mine.game.collect('iron_ore',1,8,new AbortController().signal)
+  assert.equal(result.collected,1)
+  assert.deepEqual(mine.digs,['iron_ore'])
+  const warnings = result.warnings ?? []
+  assert.equal(warnings.length,1)
+  assert.match(warnings[0].message,/lava/i)
+  assert.deepEqual(warnings[0].position,{x:1,y:65,z:1})
+  await assert.rejects(mine.collect(covered,'iron_ore'),{
+    code:'path_not_found',details:{warnings},
+  })
+  mine.set(lava,'air')
+  const next = await mine.collect(covered,'iron_ore')
+  assert.equal(Object.hasOwn(next,'warnings'),false)
 })
 
 test('interaction approach accepts a collisionless lever and still rejects an intervening wall', async () => {

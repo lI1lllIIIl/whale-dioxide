@@ -6,8 +6,9 @@ Task was affected. Excluded collection tails never enter the scorer or PPO.
 import copy
 
 from harness.runner import Mode
-from training.task_rewards import account_scores, reward_input, scorer_identity
-from training.reward_evidence import episode_states
+from harness.game_progress import ADVANCEMENT_MODE, ADVANCEMENT_REWARD, is_game_advancement
+from training.task_rewards import account_scores, decision_accounting, decision_costs, net_reward, reward_input, scorer_identity, settings
+from training.reward_evidence import episode_states, recorded_progress
 
 
 THINKING_SEGMENT_VERSION = 'thinking-task-prefix-v1'
@@ -29,7 +30,7 @@ def require_scorer(scorer):
 
 def configured_scorer(config):
     """Preflight before policy loading/world creation; no remote request here."""
-    if config['role'] == 'survival-thinking':
+    if config['role'] == 'survival-thinking' and config.get('thinking_reward_source') != ADVANCEMENT_MODE:
         from training.reward_scorer import FrozenRewardScorer
         return FrozenRewardScorer(config.get('thinking_reward_model'))
     return None
@@ -87,6 +88,56 @@ def scoring_request(episode, config, scorer):
     return reward_input(episode['episode_id'], episode['logical_tasks'], episode['raw_progress_events'],
         config['episode_seconds'], progress_rewards=config['progress_rewards'], states=episode_states(episode),
         config=config['task_reward_accounting'], scorer=identity, thinking_decisions=episode['steps'], goal=episode['task_id'])
+
+
+def apply_advancement_rewards(episode, config):
+    """Pay each first observed game advancement to its retained Thinking interval."""
+    states = [recorded_progress(step) for step in episode['steps']] + [episode['final_boundary_progress']]
+    completed = []
+    for index, state in enumerate(states):
+        if not state or state.get('advancements_ready') is not True or not isinstance(state.get('completed_advancements'), list):
+            raise ValueError(f'Missing native advancement history at Thinking boundary {index}')
+        completed.append({item for item in state['completed_advancements'] if is_game_advancement(item)})
+    cost_config = settings(config.get('task_reward_accounting'))
+    decisions, tasks, deaths = decision_accounting(episode['logical_tasks'], episode['raw_progress_events'],
+        config['episode_seconds'], episode['steps'], cost_config)
+    request = dict(task_costs=tasks, deaths=deaths, config=cost_config)
+    seen = completed[0].copy()
+    rows = []
+    for index, (step, after) in enumerate(zip(episode['steps'], completed[1:])):
+        earned = sorted(after - seen)
+        seen.update(earned)
+        costs = decision_costs(request, decisions[index])
+        progress = len(earned) * ADVANCEMENT_REWARD
+        reward = net_reward(progress, costs)
+        step['transition'].update(reward=reward, components=dict(advancements=progress,
+            budget_cost=sum(item['total_cost'] for item in costs['budget_costs']),
+            invalid_decision_penalty=costs['invalid_decision_penalty'], death_penalty=costs['death_penalty']))
+        rows.append(dict(interval_index=index, decision_id=step['decision_id'], earned_advancements=earned,
+            outcome_score=progress, thinking_reward=reward, **costs))
+    episode.update(reward_mode=ADVANCEMENT_MODE, reward_status='scored', external_reward_status='not_used',
+        reward=sum(row['thinking_reward'] for row in rows),
+        reward_accounting=dict(source=ADVANCEMENT_MODE, advancement_reward=ADVANCEMENT_REWARD, config=cost_config, role_rewards=rows))
+    return episode
+
+
+async def score_retained_episode(episode, config, scorer, directory, write):
+    if config.get('thinking_reward_source') == ADVANCEMENT_MODE:
+        apply_advancement_rewards(episode, config)
+    else:
+        request = scoring_request(episode, config, scorer)
+        write(directory/'reward-input.json', request)
+        try:
+            scores = await scorer.score(copy.deepcopy(request))
+        except BaseException as error:
+            write(directory/'reward-error.json', dict(error=str(error), error_kind=getattr(error, 'code', 'external_scorer_error')))
+            raise
+        finally:
+            if getattr(scorer, 'last_audit', None) is not None:
+                write(directory/'reward-scorer-audit.json', scorer.last_audit)
+        write(directory/'reward-output.json', scores)
+        apply_scores(episode, request, scores)
+    write(directory/'reward-accounting.json', episode['reward_accounting'])
 
 
 def apply_scores(episode, request, scores):

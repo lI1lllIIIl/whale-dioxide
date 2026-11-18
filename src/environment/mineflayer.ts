@@ -12,6 +12,8 @@ import type { Config } from '../config.ts'
 import { itemKey, itemView, slotViews, moveSlots, swapSlots, transferTargets, storeCraftCursor, type SlotPort } from './inventory.ts'
 import { findDryShore } from './recovery.ts'
 import { intersectsPlayerCell } from './placement.ts'
+import { clearCollectionObstructions, CollectionWarnings, digForCollection, prioritizeCollection } from './collection-dig.ts'
+import { GoalVisibleBlock } from './block-goal.ts'
 import { GlobalProgressTracker } from './global-progress.ts'
 import { AgentAdvancements } from './http-advancements.ts'
 
@@ -422,9 +424,14 @@ export class MineflayerGame implements GamePort {
   }
 
   async collect(name: string, count: number, radius: number, signal: AbortSignal) {
+    const warnings = new CollectionWarnings()
+    return warnings.report(() => this.collectCandidates(name, count, radius, signal, warnings))
+  }
+
+  private async collectCandidates(name: string, count: number, radius: number, signal: AbortSignal, warnings: CollectionWarnings) {
     this.check(signal)
     const bot = this.bot
-    const candidates = this.findBlocks(name, radius, 16)
+    const candidates = prioritizeCollection(bot, this.findBlocks(name, radius, 16), candidate => vec(candidate.position), warnings)
     if (!candidates.length) throw new ActionError('not_found', 'No matching block is known in the search area')
     const first = bot.blockAt(vec(candidates[0].position))!
     if (!first.drops || first.drops.some(drop => typeof drop !== 'number')) throw new ActionError('unsupported_drops', 'Collection currently supports ordinary numeric block-drop definitions only')
@@ -438,17 +445,26 @@ export class MineflayerGame implements GamePort {
     for (const candidate of candidates) {
       this.check(signal)
       if (gained() >= count) break
-      await this.navigate(candidate.position, 2, signal)
-      this.check(signal)
-      const block = bot.blockAt(vec(candidate.position))
-      if (!block || block.name !== name) continue
-      const tool = bot.pathfinder.bestHarvestTool(block)
-      if (tool && bot.heldItem?.type !== tool.type) { await bot.equip(tool, 'hand'); this.check(signal) }
-      if (!block.canHarvest(bot.heldItem?.type ?? null)) throw new ActionError('missing_tool', 'Inventory has no usable harvesting tool')
-      if (!bot.canDigBlock(block)) throw new ActionError('out_of_reach', 'Block cannot be mined from this position')
-      const before = gained()
-      this.log('dig_started', { block: name, position: candidate.position })
-      await bot.dig(block)
+      const target = vec(candidate.position)
+      let block
+      let before: number
+      try {
+        await clearCollectionObstructions(this, target, name, signal, warnings)
+        if (!GoalVisibleBlock.forBot(bot, target).visibleFrom(bot.entity.position)) await this.navigate(candidate.position, 2, signal)
+        this.check(signal)
+        block = bot.blockAt(target)
+        if (!block || block.name !== name) continue
+        const tool = bot.pathfinder.bestHarvestTool(block)
+        if (tool && bot.heldItem?.type !== tool.type) { await bot.equip(tool, 'hand'); this.check(signal) }
+        if (!block.canHarvest(bot.heldItem?.type ?? null)) throw new ActionError('missing_tool', 'Inventory has no usable harvesting tool')
+        if (!bot.canDigBlock(block)) throw new ActionError('out_of_reach', 'Block cannot be mined from this position')
+        before = gained()
+        this.log('dig_started', { block: name, position: candidate.position })
+        await digForCollection(bot, block, signal, warnings)
+      } catch (error) {
+        if (error instanceof ActionError && ['unsafe_dig', 'nothing_to_dig'].includes(error.code)) continue
+        throw error
+      }
       this.check(signal)
       if (bot.blockAt(block.position)?.type === block.type) throw new ActionError('effect_unconfirmed', 'Target block was not changed')
       // A broken block can throw its item beyond the block's pickup radius.
@@ -459,7 +475,17 @@ export class MineflayerGame implements GamePort {
     return { collected: gained(), drops }
   }
 
-  async digAt(position: Position, collect: boolean, signal: AbortSignal, approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>) {
+  async digAt(position: Position, collect: boolean, signal: AbortSignal,
+    approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>, collectionTarget?: string) {
+    if (collectionTarget) {
+      const warnings = new CollectionWarnings()
+      return warnings.report(() => this.digTarget(position, collect, signal, approach, { name: collectionTarget, warnings }))
+    }
+    return this.digTarget(position, collect, signal, approach)
+  }
+
+  private async digTarget(position: Position, collect: boolean, signal: AbortSignal,
+    approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>, collection?: { name: string; warnings: CollectionWarnings }) {
     this.check(signal)
     const bot = this.bot
     const target = vec(position).floored()
@@ -468,9 +494,11 @@ export class MineflayerGame implements GamePort {
       if (!block) throw new ActionError('not_loaded', 'The target chunk is not loaded')
       if (['air', 'cave_air', 'void_air'].includes(block.name)) throw new ActionError('nothing_to_dig', 'Target is air')
       if (!block.diggable) throw new ActionError('undiggable', 'Target cannot be dug')
+      if (collection && block.name !== collection.name) throw new ActionError('nothing_to_dig', 'Collection target changed')
       return block
     }
     let block = readTarget()
+    if (collection) await clearCollectionObstructions(this, target, collection.name, signal, collection.warnings)
     if (approach || !bot.canDigBlock(block)) {
       try {
         if (approach) await approach(target, signal)
@@ -505,7 +533,8 @@ export class MineflayerGame implements GamePort {
     }).filter((name): name is string => Boolean(name))
     const initial = this.inventory()
     const started = Date.now()
-    await bot.dig(block)
+    if (collection) await digForCollection(bot, block, signal, collection.warnings)
+    else await bot.dig(block)
     const digMs = Date.now() - started
     const changed = bot.blockAt(target)
     if (!changed) throw new ActionError('not_loaded', 'The target chunk unloaded before the dig could be verified')

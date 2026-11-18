@@ -25,6 +25,7 @@
       "max_run_seconds": 1800
     },
     "thinking": {
+      "thinking_reward_source": "minecraft_advancements",
       "max_groups": 2,
       "max_worlds": 2,
       "max_run_seconds": 1800
@@ -69,7 +70,8 @@
     },
     "algorithm": {
       "name": "ppo",
-      "minibatch_episodes": 1,
+      "minibatch_decisions": 16,
+      "microbatch_decisions": 2,
       "gamma": 1.0,
       "gae_lambda": 0.95,
       "value_coefficient": 0.5,

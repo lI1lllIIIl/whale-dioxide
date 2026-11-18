@@ -7,7 +7,7 @@ import copy
 import math
 import re
 
-from harness.game_progress import reward_settings as progress_reward_settings
+from harness.game_progress import ADVANCEMENT_ALIASES, ADVANCEMENT_REWARD, is_game_advancement, reward_settings as progress_reward_settings
 
 
 REWARD_VERSION = 'thinking-boundary-rewards-v3'
@@ -108,14 +108,13 @@ def budget_cost(task, world_budget_seconds, config=None):
 
 def earned_milestone_pools(states, rewards):
     """Only newly attained, boundary-confirmed milestones open a positive pool."""
-    from harness.game_progress import MILESTONES
-    advancement_ids={name:'minecraft:'+identifier for identifier,(name,_) in MILESTONES.items()}
+    advancement_ids = {name: identifier for identifier, name in ADVANCEMENT_ALIASES.items()}
     initial=states[0] if states and isinstance(states[0],dict) else {}
     baseline=initial.get('completed_milestones')
     initial_adv=initial.get('completed_advancements') if initial.get('advancements_ready') is True else None
     available={}
     for name,amount in rewards.items():
-        advancement=advancement_ids.get(name)
+        advancement = name if is_game_advancement(name) else advancement_ids.get(name)
         # Absence must itself be known. Missing historical facts are never zero.
         if not isinstance(baseline,list) or advancement and not isinstance(initial_adv,list):continue
         if name in baseline or advancement and advancement in initial_adv:continue
@@ -127,13 +126,7 @@ def earned_milestone_pools(states, rewards):
                 available[name]=amount;break
     return available
 
-def reward_input(episode_id, tasks, raw_progress_events, world_budget_seconds,
-                 *, progress_rewards, states, thinking_decisions, config=None, scorer=None, goal=None):
-    """Program accounting plus the state-only model view. No contribution protocol."""
-    _id(episode_id, 'episode ID')
-    config = settings(config)
-    _number(world_budget_seconds, 'world budget', positive=True)
-    progress_rewards = progress_reward_settings(progress_rewards)
+def decision_accounting(tasks, raw_progress_events, world_budget_seconds, thinking_decisions, config):
     if not isinstance(thinking_decisions, list) or not thinking_decisions:
         raise ValueError('Thinking scoring requires every retained accepted decision')
     owners = set()
@@ -147,8 +140,6 @@ def reward_input(episode_id, tasks, raw_progress_events, world_budget_seconds,
         owners.add(identifier)
         decisions.append({key: copy.deepcopy(decision.get(key)) for key in
             ('decision_id', 'accepted', 'invalid_reasons', 'issued_task_id', 'assignment_id')})
-    if not isinstance(states, list) or len(states) != len(decisions)+1:
-        raise ValueError('N decisions require N+1 boundary states')
     costs, task_ids, assignments = [], set(), set()
     for task in tasks:
         if task['task_id'] in task_ids or task['assignment_id'] in assignments:
@@ -178,13 +169,46 @@ def reward_input(episode_id, tasks, raw_progress_events, world_budget_seconds,
         if owner not in owners:
             raise ValueError('Death owner has no retained Thinking decision')
         deaths.append(dict(death=identifier, decision_id=owner, penalty=.05))
+    return decisions, costs, deaths
+
+
+def reward_input(episode_id, tasks, raw_progress_events, world_budget_seconds,
+                 *, progress_rewards, states, thinking_decisions, config=None, scorer=None, goal=None):
+    """Program accounting plus the state-only model view. No contribution protocol."""
+    _id(episode_id, 'episode ID')
+    config = settings(config)
+    _number(world_budget_seconds, 'world budget', positive=True)
+    progress_rewards = progress_reward_settings(progress_rewards)
+    decisions, costs, deaths = decision_accounting(tasks, raw_progress_events, world_budget_seconds, thinking_decisions, config)
+    if not isinstance(states, list) or len(states) != len(decisions)+1:
+        raise ValueError('N decisions require N+1 boundary states')
     milestones = {**progress_rewards['milestone_rewards'], 'ender_pearl': progress_rewards['pearl_reward']}
+    for state in states:
+        for identifier in state.get('completed_advancements') or []:
+            if is_game_advancement(identifier):
+                milestones[ADVANCEMENT_ALIASES.get(identifier, identifier)] = ADVANCEMENT_REWARD
     return dict(schema_version=REWARD_VERSION, episode_id=episode_id, goal=copy.deepcopy(goal),
         states=copy.deepcopy(states), intervals=[dict(index=i, before=i, after=i+1) for i in range(len(decisions))],
         thinking_decisions=decisions, task_costs=costs, deaths=deaths,
         milestone_rewards=milestones, available_milestones=earned_milestone_pools(states,milestones),
-        process_pool=config['process_pool_fraction']*min(progress_rewards['milestone_rewards'].values()),
+        process_pool=config['process_pool_fraction']*ADVANCEMENT_REWARD,
         config=config, scorer=scorer_identity(scorer) if scorer is not None else None)
+
+
+def decision_costs(request, decision):
+    owner = decision['decision_id']
+    assigned = [task for task in request['task_costs'] if task['decision_id'] == owner]
+    deaths = [event for event in request['deaths'] if event['decision_id'] == owner]
+    return dict(task_ids=[task['task_id'] for task in assigned],
+                assignment_ids=[task['assignment_id'] for task in assigned],
+                budget_costs=[task['cost'] for task in assigned if task['direct']],
+                invalid_decision_penalty=request['config']['invalid_decision_penalty'] if decision['invalid_reasons'] else 0.,
+                death_penalty=sum(event['penalty'] for event in deaths), deaths=copy.deepcopy(deaths))
+
+
+def net_reward(outcome, costs):
+    return (outcome - sum(item['total_cost'] for item in costs['budget_costs'])
+            - costs['invalid_decision_penalty'] - costs['death_penalty'])
 
 
 def account_scores(request, scores):
@@ -225,18 +249,12 @@ def account_scores(request, scores):
             milestone_score += amount
         process = _number(allocation['process'], 'process allocation')
         process_total += process
-        decision = decisions[index]; owner = decision['decision_id']
-        assigned = [task for task in request['task_costs'] if task['decision_id'] == owner]
-        costs = [task['cost'] for task in assigned if task['direct']]
-        invalid = request['config']['invalid_decision_penalty'] if decision['invalid_reasons'] else 0.
-        deaths = [event for event in request['deaths'] if event['decision_id'] == owner]
-        death_penalty = sum(event['penalty'] for event in deaths)
+        decision = decisions[index]
+        costs = decision_costs(request, decision)
         value = milestone_score+process
-        results.append(dict(decision_id=owner, interval_index=index,
-            task_ids=[task['task_id'] for task in assigned], assignment_ids=[task['assignment_id'] for task in assigned],
-            outcome_score=value, thinking_reward=value-sum(cost['total_cost'] for cost in costs)-invalid-death_penalty,
-            model_allocation=dict(milestones=milestone_score, process=process), budget_costs=costs,
-            invalid_decision_penalty=invalid, death_penalty=death_penalty, deaths=copy.deepcopy(deaths)))
+        results.append(dict(decision_id=decision['decision_id'], interval_index=index, **costs,
+            outcome_score=value, thinking_reward=net_reward(value, costs),
+            model_allocation=dict(milestones=milestone_score, process=process)))
     if process_total > request['process_pool']: raise ValueError('Episode process allocations exceed the shared pool')
     return dict(schema_version=REWARD_VERSION, episode_id=request['episode_id'], scoring_status='scored',
         model=copy.deepcopy(scores['model']), config=copy.deepcopy(request['config']),

@@ -298,6 +298,49 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_collection_warnings_reach_next_task_request_on_success_failure_and_history_eviction(self):
+        from unittest.mock import AsyncMock
+        from harness.cli import feedback
+        from harness.game_tools import TOOLS
+        warning = dict(message='Lava can flow into the dig site.', position=dict(x=3,y=65,z=1))
+        args = dict(block='iron_ore',count=1,radius=8)
+        for outcome in ('success', 'exhausted', 'interrupted'):
+            for evict in (False, True):
+                with self.subTest(outcome=outcome, evict=evict):
+                    game = GameClient(None,None,None,'http://localhost')
+                    unsafe = HarnessError('unsafe_dig','Adjacent lava')
+                    unsafe.details = dict(warnings=[warning], diagnostic='x' * (12000 if evict else 0))
+                    last = dict(dug='iron_ore',gained={'raw_iron':1},warnings=[warning])
+                    if outcome == 'exhausted': last = unsafe
+                    if outcome == 'interrupted':
+                        last = HarnessError('interrupted','Stopped by hurt')
+                        last.details = dict(interrupted_by='hurt')
+                    game._post = AsyncMock(side_effect=[
+                        dict(blocks=[dict(pos=[2,65,1]),dict(pos=[0,65,1])],warnings=[warning]), unsafe, last])
+                    async def execute(call_, arguments):
+                        return feedback(await game._step(call_['id'],'collect_blocks',arguments), True)
+                    async def model(messages, _):
+                        if len(task_model.requests) == 1: return reply(call('mine','collect_blocks',args))
+                        tools = [json.loads(m['content']) for m in messages if m['role']=='tool']
+                        if evict:
+                            self.assertFalse(tools)
+                            observation = json.loads(messages[-1]['content'])
+                            memory = observation['memory']
+                            content = (memory['confirmed_operations'][0]['result'] if outcome=='success'
+                                       else memory['past_failures'][0]['error']['details'])
+                        else:
+                            content = tools[0]['data']['result'] if outcome=='success' else tools[0]['error']['details']
+                        self.assertEqual(content['warnings'],[warning])
+                        return reply()
+                    task_model = ModelDouble(model)
+                    config = options(task=task_model)
+                    task = config.modes[Mode.TASK]
+                    task.tools = [next(t for t in TOOLS if t['name']=='collect_blocks')]
+                    task.execute, task.observe = execute, AsyncMock(return_value={})
+                    config.max_context_chars = 8000
+                    await run_harness(config)
+                    self.assertEqual(len(task_model.requests),2)
+
     async def test_game_operations_use_only_standard_http(self):
         from unittest.mock import AsyncMock, Mock
         status = {'ready': True, 'alive': True, 'health': 20, 'pos': [1, 64, 2], 'dimension': 'overworld'}
@@ -369,7 +412,7 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
         await game.close()
         requests = [(entry.args[1].split('/api/v1', 1)[1], entry.kwargs['json'])
                     for entry in client.request.await_args_list]
-        self.assertIn(('/dig', {'pos': [2, 64, 2], 'collect': True}), requests)
+        self.assertIn(('/dig', {'pos': [2, 64, 2], 'collect': True, 'collection_target': 'oak_log'}), requests)
         self.assertIn(('/attack', {'entity_id': 7}), requests)
         self.assertIn(('/shoot', {'entity_id': 8, 'weapon': 'bow'}), requests)
         self.assertIn(('/shoot', {'pos': [1.5, 65, 3.5], 'weapon': 'crossbow'}), requests)

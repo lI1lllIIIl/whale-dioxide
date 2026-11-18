@@ -13,6 +13,12 @@
 
 v1 配置继续按历史 GRPO 设置解析：组内归一化、整组一次更新。v2 显式填写 `algorithm`，允许每个新分组 1–8 个优化 epoch，`minibatch_episodes` 控制每次 optimizer.step 使用多少条完整轨迹。每个 minibatch 内轨迹等权。GRPO 在轨迹内平均生成 token；PPO 在轨迹内平均工具决策，再对各决策的生成 token 取均值。
 
+PPO 也支持按决策分 minibatch：用 `minibatch_decisions` 和 `microbatch_decisions` 替换 `minibatch_episodes`。9B alternating 配置采用 16 和 2：先在每条完整轨迹内计算 GAE，再在每个 epoch 将全部决策打乱，每 16 条决策更新一次；每次模型前向／反向最多并行 2 条，累积到整个 minibatch 后统一裁剪梯度、执行 optimizer.step。最后不足 16 条的批次按实际决策数归一化，不丢弃。219 条决策对应每个 epoch 14 次更新。
+
+在这一模式中，不同 Task 的决策等权；每条 completion 内仍对 token 求均值。长 completion 的分块共享该决策的权重，critic 只在首块计算一次。旧概率、旧价值和 GAE 目标在所有 epoch 间固定；更新统计记录每批的原始 episode／decision 索引。`microbatch_decisions` 只控制一次前向的行数（长 completion 按输出块占一行），不改变 minibatch 划分或梯度权重。批处理使用左 padding、独立 attention mask／position IDs，padding 不参与 actor 或 critic 损失。旧 `minibatch_episodes` 配置继续保留原轨迹权重与更新顺序。
+
+16／2 是配置起点；随机小模型的数值及梯度测试不能证明真实 9B 长上下文在 microbatch=2 时的显存和吞吐。切换 minibatch 配置需要记录为新实验，不能直接恢复配置不同的旧 checkpoint。
+
 两个新示例均选择 `inventory-sort`、`replace-worn-tool`，2 组 × 每组 4 条轨迹，2 个 epoch，每个 minibatch 2 条轨迹，运行上限 7200 秒。它们是联调配置，不是已批准的正式实验预算。不要把旧的 1 组导航烟测配置当作这两个任务的训练入口。
 
 ## 统一概率与损失边界
@@ -30,6 +36,8 @@ v1 配置继续按历史 GRPO 设置解析：组内归一化、整组一次更�
 这保留现有奖励语义：全部任务失败时，惩罚差异仍可产生非零优势。算法层不把该情况伪装成任务进步，也不偷偷改变奖励。正式实验应结合任务完成、合理交接、失败原因和零方差组比例审查训练信号。
 
 ## PPO 的工具决策与价值对齐
+
+生存 Thinking 使用 `thinking_reward_source=minecraft_advancements` 时，每个世界在相邻两次 Thinking 边界间首次完成的每项原版游戏进度计 +1。最后一次决策使用保留轨迹的终止边界。初始已有进度、重复完成和 `minecraft:recipes/*` 配方解锁均计 0。程序从进度分中扣除原有预算、无效决策和死亡成本，GAE 使用所得的逐决策净奖励。
 
 一次完整模型回复及其执行反馈构成一个决策步，包括被拒绝的调用或主动结束：
 

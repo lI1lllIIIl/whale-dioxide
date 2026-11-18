@@ -52,7 +52,7 @@ TOOLS = [
     tool('find_blocks', 'Find exposed blocks using an exact registry name, e.g. oak_log. Returns absolute world block positions for inspection, digging or interaction; these are not player feet destinations. Map symbols and display names are not block names.', block=ITEM, radius=integer(1, 64), limit=integer(1, 40)),
     tool('navigate', 'Move the player feet within distance 1 of an integer world destination via the pathfinder. Provide xyz for a 3D feet goal, or omit y for a horizontal xz goal at any height. A block position from find_blocks is not a standing position. Use dig_block, collect_blocks or interact to approach block targets. Horizontal arrival does not confirm dig/interact reach or item pickup.',
          required=['position'], position=NAV_POSITION, **ACTION_OPTIONS),
-    tool('collect_blocks', 'Find and dig exposed blocks using an exact registry name, e.g. oak_log, until count matching drops are gained or the bounded candidate list runs out. Skips recoverable candidate failures, including settled path search timeouts, and reports their details with confirmed gains; cancellation, death and tool-budget timeouts stop the call.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
+    tool('collect_blocks', 'Collect count matching drops from an exact registry block name. Prefers reachable exposed targets and can clear up to two safe terrain blocks per target from the current stand. Reports observed hazards and their world positions in warnings, including on success. Skips unsafe or unreachable candidates. Cancellation, death and tool-budget timeouts stop the call.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
     tool('dig_block', 'Approach and dig one block at its world xyz; collect drops by default. Returns actual gains and tool warnings.',
          required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
     tool('query_recipe', 'Read crafting recipes without crafting or moving. count means new output items. Returns rounded output, required/available/missing ingredients and table requirements, with material-ready recipes first. Crafting only, not smelting; materials_sufficient does not confirm table access or inventory space. Defaults to 8 alternatives; use next_offset to read more.',
@@ -231,25 +231,35 @@ async def collect(post, args):
     block = args['block']
     drops = DROP_ITEMS.get(block, (block,))
     gained, dug, failures = {}, 0, []
+    warnings = []
+
+    def remember_warnings(result):
+        for warning in result.get('warnings', []):
+            if warning not in warnings:
+                warnings.append(warning)
 
     def progress():
         return {'gained': dict(gained), 'blocks_dug': dug,
+                **({'warnings': list(warnings)} if warnings else {}),
                 **({'candidate_failures': list(failures)} if failures else {})}
 
     try:
-        found = await post('/find_blocks', types=[block], radius=args['radius'], limit=32)
+        found = await post('/find_blocks', types=[block], radius=args['radius'], limit=32, for_collection=True)
     except HarnessError as error:
         error.details = {**getattr(error, 'details', {}), **progress()}
         raise
+    remember_warnings(found)
     if not found['blocks']:
         error = HarnessError('no_candidates', 'No exposed candidates found for this registry block name in the search radius')
         error.details = progress()
         raise error
     for candidate in found['blocks']:
         try:
-            result = await post('/dig', pos=candidate['pos'], collect=True)
+            result = await post('/dig', pos=candidate['pos'], collect=True, collection_target=block)
         except HarnessError as error:
             partial = getattr(error, 'details', {})
+            remember_warnings(partial)
+            partial = {key: value for key, value in partial.items() if key != 'warnings'}
             if partial.get('dug') == block:
                 dug += 1
                 for item, amount in partial.get('gained', {}).items():
@@ -260,7 +270,7 @@ async def collect(post, args):
                               and partial.get('action_status') == 'failed')
             recoverable = error.code in {
                 'path_not_found', 'out_of_reach', 'target_too_far', 'goal_not_reached',
-                'nothing_to_dig', 'undiggable', 'not_loaded',
+                'nothing_to_dig', 'undiggable', 'not_loaded', 'unsafe_dig',
             } or search_timeout or (error.code == 'effect_unconfirmed' and partial.get('incomplete_stage') == 'pickup')
             if isinstance(error, TransportError) or partial.get('interrupted_by') or not recoverable:
                 error.details = {**partial, **progress()}
@@ -269,6 +279,7 @@ async def collect(post, args):
                              'message': str(error), 'details': partial})
         else:
             dug += 1
+            remember_warnings(result)
             for item, count in result['gained'].items():
                 gained[item] = gained.get(item, 0) + count
         if sum(gained.get(item, 0) for item in drops) >= args['count']:
