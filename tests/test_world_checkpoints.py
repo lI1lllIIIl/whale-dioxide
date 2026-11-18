@@ -99,7 +99,7 @@ class BranchTests(unittest.IsolatedAsyncioTestCase):
         tasks.current = dict(status='active', started_game_seconds=120, decisions=8, max_decisions=10,
             max_seconds=60, assigned_by_decision_id='source-thinking', environment_results=['old result'],
             environment_evidence=['old evidence'])
-        tasks.inventory_high_water = {'wooden_pickaxe': 1}
+        tasks.inventory_high_water = {'oak_log': 4}
         state = collector_state(SimpleNamespace(runtime=runtime, tasks=tasks, clock=clock))
         new_clock = GameClock(clock=lambda: 0)
         branch = SimpleNamespace(options=SimpleNamespace(max_turns=101), tasks=TaskLifecycle(new_clock),
@@ -115,7 +115,7 @@ class BranchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(branch.tasks.current['environment_results'], [])
         self.assertEqual(branch.tasks.current['environment_evidence'], [])
         self.assertNotIn('assigned_by_decision_id', branch.tasks.current)
-        self.assertEqual(branch.tasks.inventory_high_water, {'wooden_pickaxe': 1})
+        self.assertEqual(branch.tasks.inventory_high_water, {'oak_log': 4, 'wooden_pickaxe': 1})
         self.assertEqual((branch.thinking_steps, branch.reward, branch.sample_index, branch.tasks.records),
                          ([], 0, 0, []))
 
