@@ -76,8 +76,12 @@ class HarnessOptions:
     interrupts: Any = None
     coordinate_binding: bool = False
     prepare_entry: Callable[[Entry, str], Entry] = lambda entry, reason: entry
+    before_task_return: Callable[[], Awaitable[None]] | None = None
     runtime_hints: dict | None = None
     context_reserve_chars: int = 0
+
+
+SWITCH_PAYLOAD_MAX_CHARS = 8192
 
 
 SWITCH_TOOL = {
@@ -85,7 +89,7 @@ SWITCH_TOOL = {
     'description': 'Switch mode using the target contract in your instructions. Managed Task returns receive a controller-generated report; mode histories are private.',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['mode', 'payload'], 'properties': {
         'mode': {'type': 'string', 'enum': [mode.value for mode in Mode]},
-        'payload': {'type': ['string', 'null'], 'maxLength': 8192},
+        'payload': {'type': ['string', 'null'], 'maxLength': SWITCH_PAYLOAD_MAX_CHARS},
     }},
 }
 
@@ -101,6 +105,16 @@ def switch_tool(source):
         tool['parameters']['oneOf'] = [
             dict(properties=dict(mode=dict(enum=['task']), payload=copy.deepcopy(TASK_HANDOFF_SCHEMA))),
             dict(properties=dict(mode=dict(enum=['interrupt']), payload=dict(type=['object', 'null']))),
+        ]
+    if source == Mode.TASK:
+        tool['strict'] = False
+        tool['parameters']['properties']['payload'] = dict(type=['object', 'string', 'null'])
+        tool['parameters']['oneOf'] = [
+            dict(properties=dict(mode=dict(enum=['thinking']), payload=dict(
+                type=['object', 'null'], additionalProperties=False, properties=dict(
+                    note=dict(type=['string', 'null'], description='Brief factual information for the next plan.'))))),
+            dict(properties=dict(mode=dict(enum=['interrupt']), payload=copy.deepcopy(
+                SWITCH_TOOL['parameters']['properties']['payload']))),
         ]
     return tool
 
@@ -471,7 +485,7 @@ async def _run(options, payload, runtime):
                         payload = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
                     if set(args) != {'mode', 'payload'} or not isinstance(args['mode'], str) or not (
                             payload is None or isinstance(payload, str)
-                            and (len(payload) if payload_chars is None else payload_chars) <= 8192):
+                            and (len(payload) if payload_chars is None else payload_chars) <= SWITCH_PAYLOAD_MAX_CHARS):
                         raise HarnessError('invalid_arguments', 'Expected mode and an object, string or null payload (at most 8192 characters)')
                     target = machine.check(args['mode'])
                     # Managed Interrupt returns use the controller's saved
@@ -496,6 +510,11 @@ async def _run(options, payload, runtime):
                         await manager.poll()
                         fresh = await config.observe() if config.observe else {}
                         target, payload = manager.exit(target, payload, fresh)
+                    if mode == Mode.TASK and target == Mode.THINKING and options.before_task_return:
+                        await options.before_task_return()
+                        if manager and manager.check(mode):
+                            await manager._stop()
+                            raise InterruptRequested('dispatch')
                     candidate = options.prepare_entry(Entry(mode, target, payload), 'model_handoff')
                     try: rendered = entry_messages(options.modes[target], candidate)
                     except Exception:

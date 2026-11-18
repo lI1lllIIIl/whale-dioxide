@@ -5,6 +5,7 @@ from harness.game_progress import ADVANCEMENT_REWARD
 from harness.task_conditions import assess_conditions
 
 REWARD_VERSION = 'program-task-outcome-max-milestones-v1'
+CONTINUATION_VERSION = 'task-post-handoff-advancements-v1'
 
 
 def score_world(episodes, events, deaths, settings, progress_rewards):
@@ -15,6 +16,8 @@ def score_world(episodes, events, deaths, settings, progress_rewards):
     for line, event in enumerate(events, 1):
         if event['type'] == 'harness_tool_result':
             last_tool = (event['data']['mode'], event['data']['turn'], line)
+        elif event['type'] == 'harness_transition':
+            last_tool = None
         elif event['type'] == 'global_reward':
             for progress in event['data']['events']:
                 if progress['kind'] != 'milestone' or progress['id'] in seen:

@@ -10,7 +10,7 @@ import uuid
 
 from harness.runner import ControllerTransition, HarnessError, HarnessState, Mode, run_harness
 from training.config import ROOT, local_path
-from training.fragments import GameClock, TaskLifecycle
+from training.fragments import GameClock, TaskLifecycle, forced_task_return, generate_task_return_note
 from training.generation import output_error, normalize_finish
 from training.interface import model_tools
 from training.policy import HFPolicy
@@ -87,6 +87,10 @@ class FrozenRollout:
         self.progress = None
         self.sample_index = 0
         self.task_decision = None
+        self.task_ppo_steps = [] if c.get('record_task_ppo') else None
+        self.task_ppo_candidate = None
+        if self.task_ppo_steps is not None:
+            options.before_task_return = self.poll_task_return_progress
         self.generations = {m.value:0 for m in Mode}
         self.transitions = []
         self.tool_results = 0
@@ -105,7 +109,11 @@ class FrozenRollout:
                 if owner.task_decision is not None:
                     owner.task_decision['decisions'] += 1
                     owner.task_decision = None
-            def discard(self): owner.task_decision = None
+                if owner.task_ppo_candidate is not None:
+                    owner.task_ppo_steps.append(owner.task_ppo_candidate)
+                    owner.task_ppo_candidate = None
+            def discard(self):
+                owner.task_decision = owner.task_ppo_candidate = None
         for mode, profile in options.modes.items(): profile.model = Model(mode)
 
     def log(self, kind, data):
@@ -116,12 +124,31 @@ class FrozenRollout:
             self.tasks.record(data['result'])
             self.tool_results += 1
             self.tool_failures += data['result'].get('status') == 'failed'
+        step = self.task_ppo_candidate or (self.task_ppo_steps[-1] if self.task_ppo_steps else None)
+        if step and data.get('mode') == 'task':
+            if step['harness_turn'] == data.get('turn'):
+                if kind == 'harness_tool_result':
+                    result = data['result']
+                    step['environment_results'].append(copy.deepcopy(result))
+                    code = result.get('error', {}).get('code')
+                    if code:
+                        step['invalid_reasons'].append(code)
+                elif kind in ('harness_model_output_error','harness_generation_limit'):
+                    step['invalid_reasons'].append(data['error']['code'])
         self.base_log(kind,data)
 
     async def read_progress(self):
         self.progress = await self.base_progress()
+        self.tasks.latest_progress = self.progress
         self.tasks.progress_events(self.progress.get('events', []))
         return self.progress
+
+    async def poll_task_return_progress(self):
+        progress = await self.read_progress()
+        if progress.get('reward') or progress.get('events'):
+            self.base_log('global_reward', copy.deepcopy(progress))
+        if self.tasks.pending_death:
+            await self.tasks.observe(await self.options.modes[Mode.TASK].observe())
 
     def check_time_budget(self, *, include_episode=True):
         if time.monotonic() >= getattr(self, 'run_deadline', float('inf')):
@@ -130,7 +157,7 @@ class FrozenRollout:
             raise EvaluationBoundary('world_time_budget')
 
     async def complete(self, mode, messages, tools):
-        self.task_decision = None
+        self.task_decision = self.task_ppo_candidate = None
         await self.tasks.observe(self.runtime.pending_request['observation'])
         if self.progress and 'kill_dragon' in self.progress.get('completed',[]):
             raise EvaluationBoundary('kill_dragon')
@@ -138,14 +165,15 @@ class FrozenRollout:
         if self.runtime.turns >= self.c['max_turns']:
             raise EvaluationBoundary('world_turn_budget')
         task = self.tasks.current
-        if mode == Mode.TASK and task and task.get('end_kind') == 'death':
-            raise ControllerTransition(Mode.THINKING, None, 'task_death')
-        if mode == Mode.TASK and task and task['condition_assessment'].get('reason')=='invalid_task_conditions':
-            raise ControllerTransition(Mode.THINKING,None,'invalid_task_conditions')
-        if mode == Mode.TASK and self.tasks.expired():
-            raise ControllerTransition(Mode.THINKING,None,'task_budget_expired')
-        if mode == Mode.TASK and self.tasks.hints.invalidated:
-            raise ControllerTransition(Mode.THINKING,None,self.tasks.hints.invalidated)
+        reason = forced_task_return(self.tasks) if mode == Mode.TASK else None
+        if reason:
+            payload = None
+            if reason != 'task_death':
+                payload = await generate_task_return_note(self.tasks, self.options, self.runtime,
+                    self.policies[mode], messages, reason, self.c['seed']+self.sample_index,
+                    min(110, max(.001, self.run_deadline-time.monotonic())), self.base_log)
+            self.check_time_budget()
+            raise ControllerTransition(Mode.THINKING, payload, reason)
         messages = await self.tasks.context(messages, mode, session=self.runtime.sessions.get(mode))
         self.runtime.pending_request['messages'] = copy.deepcopy(messages)
         decision, model_messages = None, messages
@@ -168,10 +196,14 @@ class FrozenRollout:
         self.base_log('generation',dict(coordinate_version=COORDINATE_VERSION,coordinate_space='world',mode=mode.value,sample=sample,eligible_for_update=False,
             task_id=task['task_id'] if task else None))
         self.check_time_budget(include_episode=False)
+        if self.task_decision is not None and self.task_ppo_steps is not None and sample['completion_ids']:
+            self.task_ppo_candidate = dict(decision_id=uuid.uuid4().hex, harness_turn=self.runtime.turns,
+                logical_task_id=task['task_id'], sample=sample, environment_results=[], invalid_reasons=[],
+                observation_before=copy.deepcopy(self.runtime.pending_request['observation']))
         error = output_error(sample)
         if error:
             if error.code in ('generation_revoked', 'world_time_budget', 'generation_failure'):
-                self.task_decision = None
+                self.task_decision = self.task_ppo_candidate = None
                 if error.code != 'world_time_budget': raise error
                 raise EvaluationBoundary(error.code)
             if sample.get('native_message'):
@@ -190,7 +222,16 @@ class FrozenRollout:
             raise
         return dict(message=message)
 
+    def task_ppo_record(self, reason, behavior, contract, world_id):
+        from training.reward_evidence import boundary_progress
+        from training.task_ppo import ROLLOUT_VERSION
+        return dict(version=ROLLOUT_VERSION, reason=reason, world_id=world_id,
+            behavior=behavior, interface_sha256=contract['sha256'], steps=self.task_ppo_steps,
+            capture_start_turn=self.task_ppo_start_turn, tasks=self.tasks.records, final_progress=boundary_progress(self.progress),
+            progress_rewards=contract['progress_rewards'], raw_progress_events=self.tasks.raw_progress_events)
+
     async def evaluate(self):
+        self.task_ppo_start_turn = self.runtime.turns
         self.run_deadline = time.monotonic()+self.options.run_timeout_seconds
         end_reason = 'infrastructure_failure'
         try:
@@ -264,10 +305,27 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
             manifest['episodes'].append(episode); save()
             try:
                 await world.open()
+                if c.get('record_task_ppo'):
+                    death_log = Path(world.worker['server_directory'])/'logs/latest.log'
+                    death_offset = death_log.stat().st_size
                 episode['ending'] = await world.collector.evaluate()
                 episode.update(final_observation=await world.game.observe(),metrics=world.collector.metrics(),
                                level_name=world.level)
                 episode['status'] = ('incomplete' if episode['ending']['reason']=='evaluation_time_budget' else 'completed')
+                if c.get('record_task_ppo') and episode['status'] == 'completed':
+                    from training.task_ppo import COMPLETE_WORLD_REASONS, death_ledger
+                    if episode['ending']['reason'] not in COMPLETE_WORLD_REASONS:
+                        raise ValueError('Task PPO requires a complete recorded world boundary')
+                    record = world.collector.task_ppo_record(episode['ending']['reason'],
+                        manifest['task_ppo_behavior'], contract, world.level)
+                    with death_log.open() as stream:
+                        stream.seek(death_offset)
+                        record['deaths'] = death_ledger(record['raw_progress_events'], stream, world.worker['username'])
+                    with (world.directory/'events.jsonl').open() as events:
+                        record['progress_events'] = [
+                            event for line in events
+                            if (event := json.loads(line))['type'] in
+                            ('global_reward','harness_tool_result','harness_transition')]
             except BaseException as error:
                 episode.update(status='failed',error=repr(error))
                 if world.collector:
@@ -282,6 +340,8 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
                     episode['global_progress'] = world.final_progress
                     episode['success'] = 'kill_dragon' in (world.final_progress or {}).get('completed',[])
                     if world.directory.exists():
+                        if c.get('record_task_ppo') and episode['status'] == 'completed':
+                            (world.directory/'task-ppo-rollout.json').write_text(json.dumps(record, ensure_ascii=False)+'\n')
                         (world.directory/'result.json').write_text(json.dumps(episode,indent=2,ensure_ascii=False)+'\n')
                     save(); queue.task_done()
     results = await collect_round([worker(slot) for slot in range(min(concurrency(c),len(c['world_seeds'])))])
@@ -301,6 +361,13 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
 def run(c, out):
     out = Path(out).resolve()
     if out==ROOT/'runs' or not out.is_relative_to(ROOT/'runs'): raise ValueError('Use a fresh runs/ output')
+    behavior = None
+    if c.get('record_task_ppo'):
+        from training.task_ppo import checkpoint_identity
+        settings = inference_settings(c.get('inference'))
+        if not c.get('task_adapter') or (settings['backend'] == 'api' and 'task' in settings['api_models']):
+            raise ValueError('Task PPO recording requires a local Task actor and critic checkpoint')
+        behavior, _ = checkpoint_identity(local_path(c['task_adapter']).parent)
     out.mkdir(exist_ok=False)
     (out/'resolved-config.json').write_text(json.dumps(c,indent=2)+'\n')
     from scripts.workspace import archive_sources, source_files
@@ -309,6 +376,8 @@ def run(c, out):
     manifest = dict(status='preparing',kind='frozen-survival-evaluation',eligible_for_update=False,
         started_at_utc=datetime.now(timezone.utc).isoformat(),config=c,interface=contract,
         source_sha256=hashes,episodes=[])
+    if behavior is not None:
+        manifest['task_ppo_behavior'] = behavior
     def save(): (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     save(); started=time.monotonic(); deadline=started+c['max_run_seconds']
     try:
@@ -346,6 +415,11 @@ def run(c, out):
                         if any(p.requires_grad for policy in policies.values() for p in policy.model.parameters()):
                             raise ValueError('Evaluation policies must have no gradients')
                         policies.update(api_policies)
+                    if behavior is not None:
+                        from training.task_ppo import verify_policy
+                        verify_policy(policies[Mode.TASK], behavior)
+                        if settings['backend'] == 'vllm':
+                            policies[Mode.TASK].record_logprobs = True
                     manifest.update(status='running',policies={m.value:p.metadata for m,p in policies.items()},
                                     policy_versions={m.value:p.version for m,p in policies.items()}); save()
                     await evaluate_worlds(c,policies,out,manifest,contract,deadline,lock_fd=lock_fd)
@@ -371,6 +445,7 @@ def main():
     p.add_argument('--set',dest='overrides',action='append',default=[])
     p.add_argument('--output')
     p.add_argument('--thinking-experiment', action='store_true')
+    p.add_argument('--record-task-ppo', action='store_true')
     args=p.parse_args()
     if args.thinking_experiment:
         if args.overrides: raise ValueError('Thinking experiment uses its saved configuration')
@@ -379,6 +454,8 @@ def main():
     else:
         shared=load_config(args.config,args.overrides,for_evaluation=True)
         c=evaluation_config(shared,{r:e['checkpoint'] for r,e in shared['roles'].items()})
+    if args.record_task_ppo:
+        c['record_task_ppo'] = True
     if args.command=='validate':
         print(json.dumps(dict(valid=True,config=c,interface=interface(c)),indent=2)); return
     if not args.output: raise ValueError('--output is required')

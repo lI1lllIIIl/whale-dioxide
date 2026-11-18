@@ -10,8 +10,8 @@ import math
 import time
 import uuid
 
-from harness.runner import ControllerTransition, Entry, HarnessError, HarnessState, Mode, TransportError, run_harness, validate_message
-from training.policy import model_operation
+from harness.runner import ControllerTransition, Entry, HarnessError, HarnessState, Mode, TransportError, SWITCH_PAYLOAD_MAX_CHARS, run_harness, validate_message
+from training.policy import ContextBudgetError, model_operation
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
 from harness.model_coordinates import model_request, resolve_model_message
 from harness.task_conditions import assess_conditions, payload_conditions
@@ -22,7 +22,67 @@ from .generation import output_error, normalize_finish
 from .reward_evidence import boundary_progress
 
 
-TASK_RETURN_VERSION = 'current-state-task-return-v1'
+TASK_RETURN_VERSION = 'current-state-task-return-v2'
+
+
+def task_return_note(payload):
+    try:
+        value = json.loads(payload)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(value, dict) and isinstance(value.get('note'), str):
+        return value['note'].strip() or None
+    return None
+
+
+def forced_task_return(tasks):
+    task = tasks.current
+    if not task:
+        return None
+    if task.get('end_kind') == 'death':
+        return 'task_death'
+    if task['condition_assessment'].get('reason') == 'invalid_task_conditions':
+        return 'invalid_task_conditions'
+    if tasks.expired():
+        return 'task_budget_expired'
+    return tasks.hints.invalidated
+
+
+async def generate_task_return_note(tasks, options, runtime, policy, messages, reason, seed, max_time, log):
+    observation = tasks.latest_observation or {}
+    if (observation.get('alive') is False or observation.get('health', 1) <= 0
+            or (tasks.latest_progress or {}).get('recovery')):
+        return None
+    messages = await tasks.context(messages, Mode.TASK)
+    messages[0] = dict(role='system', content=(
+        'Your Task has ended. From your Task history, report only brief factual information useful for '
+        'the next plan and missing from the final observation. Avoid copying results or claiming success. '
+        'There are no tools. Reply with a JSON object containing only a note, or null.'))
+    messages.append(dict(role='user', content=json.dumps(dict(kind='task_ended', end_reason=reason))))
+    if options.coordinate_binding:
+        _, messages = model_request(messages, log=log, mode=Mode.TASK.value,
+            turn=runtime.turns, identifiers=runtime.identifiers)
+    try:
+        prompt = policy.encode(messages, [])
+    except ContextBudgetError:
+        # The optional note request may exceed the remaining model context.
+        return None
+    if callable(getattr(policy, 'sample_async', None)):
+        sample = await policy.sample_async(prompt, [], seed, reference=False, max_time=max_time,
+                                           defer_scoring=True)
+    else:
+        sample = policy.sample(prompt, [], seed, reference=False, max_time=max_time)
+    finish = normalize_finish(sample)
+    message = sample['message']
+    note = None
+    if finish in ('completed', 'unknown') and not sample.get('parse_error') and not message.get('tool_calls'):
+        note = task_return_note(message.get('content'))
+    payload = json.dumps(dict(note=note), ensure_ascii=False) if note else None
+    if payload is not None and len(payload) > SWITCH_PAYLOAD_MAX_CHARS:
+        payload, note = None, None
+    log('task_return_note', dict(task_id=tasks.current['task_id'], end_reason=reason, note=note,
+                                 eligible_for_update=False))
+    return payload
 
 
 class FragmentBoundary(Exception):
@@ -60,7 +120,7 @@ class TaskLifecycle:
         self.inventory_high_water = None
         self.pending_death = False
         self.thinking_acceptance = []
-        self.latest_observation = None
+        self.latest_observation = self.latest_progress = None
         self.on_finish, self.unassigned_evidence = on_finish, unassigned_evidence
         self.hints = RuntimeHints(runtime_hints, log=log)
 
@@ -72,7 +132,8 @@ class TaskLifecycle:
                     return_reason=reason, normal_return=normal_return,
                     ended_game_seconds=self.clock.now(),
                     elapsed_game_seconds=max(0., self.clock.now()-task['started_game_seconds']),
-                    reward_status='pending_external_score')
+                    reward_status='pending_external_score',
+                    end_progress=boundary_progress(self.latest_progress))
         self.records.append(copy.deepcopy(task))
         self.hints.returned(reason, task)
         if self.on_finish: self.on_finish(task)
@@ -153,6 +214,8 @@ class TaskLifecycle:
             event = copy.deepcopy(event)
             if event.get('kind')=='death' and event.get('component')=='base':
                 event['thinking_decision_id'] = self.death_owner(event)
+                if self.current and 'end_kind' not in self.current:
+                    event['logical_task_id'] = self.current['task_id']
             self.raw_progress_events.append(event)
         for event in events:
             if event.get('kind') == 'milestone':
@@ -192,6 +255,10 @@ class TaskLifecycle:
             reason = event.get('reason', 'model_handoff')
             exhausted = reason == 'task_budget_expired'
             self.current['return_payload'] = event['payload']
+            if source == 'task':
+                note = task_return_note(event['payload'])
+                if note:
+                    self.current['return_note'] = note
             if exhausted:
                 self.current['budget_limiter'] = ('decisions' if self.current['decisions'] >=
                     self.current['max_decisions'] else 'time')
@@ -213,6 +280,9 @@ class TaskLifecycle:
         report = dict(kind='task_return', overall_goal=self.goal, task_id=task['task_id'],
             end_reason=task.get('end_reason', reason),
             condition_state=task['condition_assessment']['state'])
+        note = None if task.get('end_kind') == 'death' else task_return_note(entry.payload)
+        if note:
+            report['note'] = note
         if task['condition_assessment'].get('reason')=='invalid_task_conditions':
             report['validation_error']=dict(code='invalid_task_conditions',message=task['condition_assessment']['error'])
         return Entry(entry.source, entry.target, json.dumps(report, ensure_ascii=False, separators=(',', ':')))
@@ -436,6 +506,7 @@ class FragmentCollector:
     async def read_progress(self):
         self.progress = await self.base_progress() if self.base_progress else dict(reward=0.)
         self.reward += self.progress['reward']
+        self.tasks.latest_progress = self.progress
         self.tasks.progress_events(self.progress.get('events', []))
         return self.progress
 
@@ -534,15 +605,19 @@ class FragmentCollector:
         if stop or success:
             self.world_done, self.stop_reason = True, 'kill_dragon' if success else stop
             self.tasks.finish('world_completed' if success else 'world_truncated', self.stop_reason)
-        if not self.world_done and mode == Mode.TASK and task and task.get('end_kind') == 'death':
-            raise ControllerTransition(Mode.THINKING, None, 'task_death')
-        if (not self.world_done and mode == Mode.TASK and task
-                and task['condition_assessment'].get('reason')=='invalid_task_conditions'):
-            raise ControllerTransition(Mode.THINKING,None,'invalid_task_conditions')
-        if not self.world_done and mode == Mode.TASK and self.tasks.expired():
-            raise ControllerTransition(Mode.THINKING, None, 'task_budget_expired')
-        if not self.world_done and mode == Mode.TASK and self.tasks.hints.invalidated:
-            raise ControllerTransition(Mode.THINKING, None, self.tasks.hints.invalidated)
+        reason = forced_task_return(self.tasks) if not self.world_done and mode == Mode.TASK else None
+        if reason:
+            payload = None
+            if reason != 'task_death':
+                payload = await generate_task_return_note(self.tasks, self.options, self.runtime,
+                    self.policies[mode], messages, reason, self.seed+self.sample_index,
+                    self.generation_budget(), self.base_log)
+            stop = self.stop()
+            if stop:
+                self.world_done, self.stop_reason = True, stop
+                self.tasks.finish('world_truncated', self.stop_reason)
+                raise WorldBoundary(self.stop_reason)
+            raise ControllerTransition(Mode.THINKING, payload, reason)
         if self.fragment['steps']:
             if success or task_ended:
                 await self._boundary(messages, tools, terminal=True,
@@ -694,6 +769,7 @@ class FragmentCollector:
         self.tasks.inventory_high_water = copy.deepcopy(value.get('inventory_high_water'))
         if 'runtime_hints' in value: self.tasks.hints.restore(value['runtime_hints'])
         self.reward, self.progress = value['reward'], copy.deepcopy(value['progress'])
+        self.tasks.latest_progress = self.progress
         self.index, self.sample_index = value['index'], value['sample_index']
         self.world_episode_id = value.get('world_episode_id', self.world_episode_id)
         self.thinking_steps = copy.deepcopy(value.get('thinking_steps', []))

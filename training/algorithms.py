@@ -8,6 +8,7 @@ from .environment import InfrastructureError
 from .objective import (group_advantages, generalized_advantages, token_loss, clipped_value_loss,
     completion_statistics, completion_statistics_batch, PPO_CREDIT_VERSION)
 from .rollout import validate_group
+from .program_task_rewards import CONTINUATION_VERSION
 
 
 def trainable_parameters(policy):
@@ -45,6 +46,12 @@ def ppo_targets(episode, settings):
         if episode.get('bootstrap_value', 0.0) != 0.0:
             raise ValueError('Terminal episode cannot bootstrap')
         bootstrap = 0.0
+        if 'continuation' in episode:
+            continuation = episode['continuation']
+            if episode.get('role') != 'survival-task' or continuation['version'] != CONTINUATION_VERSION:
+                raise ValueError('Invalid Task continuation target')
+            # Realized return from the boundary after the last genuine Task action.
+            bootstrap = continuation['reward']
     else:
         bootstrap = episode.get('bootstrap_value')
         if not isinstance(bootstrap, (int, float)) or not math.isfinite(bootstrap):

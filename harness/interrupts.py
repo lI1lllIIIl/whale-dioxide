@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import json
 import time
 
-from .runner import HarnessError, Mode, TransportError
+from .runner import ControllerTransition, HarnessError, Mode, TransportError
 from .context import clean
 from .local_map import without_local_map
 
@@ -144,7 +144,7 @@ class InterruptManager:
                 operation.add_done_callback(lambda task: None if task.cancelled() else task.exception())
             raise self.failure
         try: return operation.result()
-        except asyncio.CancelledError: return None
+        except (asyncio.CancelledError, ControllerTransition): return None
 
     async def guard(self, factory, *, mode, phase, on_start=None):
         """Race one owned operation with events, and drain before handing off."""

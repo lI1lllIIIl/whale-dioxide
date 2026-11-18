@@ -19,6 +19,7 @@ class ReturnGame(GameDouble):
         self.death, self.clear_on_return = death, clear_on_return
         self.null_return = null_return
         self.returned = self.death_sent = False
+        self.note = self.note_request = None
 
     def observation(self):
         value = super().observation()
@@ -42,14 +43,19 @@ class ReturnGame(GameDouble):
 
 
 class ReturnPolicy:
-    def sample(self, *args, **kwargs):
-        sample = super().sample(*args, **kwargs)
+    def sample(self, ids, tools, seed, **kwargs):
+        if self.mode == Mode.TASK and not tools and self.game.note:
+            self.game.note_request = copy.deepcopy(self.last_messages)
+            return dict(message=dict(role='assistant', content=json.dumps(dict(note=self.game.note))),
+                        parse_error=None, finish_reason='stop')
+        sample = super().sample(ids, tools, seed, **kwargs)
         call = sample['message']['tool_calls'][0]
         arguments = json.loads(call['function']['arguments'])
         if self.mode == Mode.TASK and arguments.get('mode') == 'thinking':
             # Old model-authored reports must remain auditable, but must not
             # override program assessment or enter the planning prompt.
-            arguments['payload'] = None if self.game.null_return else json.dumps(dict(outcome='success', recent_results=[DIAGNOSTIC]))
+            arguments['payload'] = (dict(note=self.game.note) if self.game.note else None if self.game.null_return
+                                    else json.dumps(dict(outcome='success', recent_results=[DIAGNOSTIC])))
             call['function']['arguments'] = json.dumps(arguments)
             self.game.returned = True
         return sample
@@ -72,8 +78,9 @@ class TaskReturnTests(unittest.IsolatedAsyncioTestCase):
         # Real worlds prepare the codec before their clock/deadline starts.
         await prepare()
 
-    async def run_session(self, backend, ending, conditions, *, clear_on_return=False, null_return=False):
+    async def run_session(self, backend, ending, conditions, *, clear_on_return=False, null_return=False, note=None):
         game = ReturnGame(death=ending == 'death', clear_on_return=clear_on_return, null_return=null_return)
+        game.note = note
         policy_type = FrozenReturnPolicy if backend == 'evaluation' else TrainingReturnPolicy
         policies = {mode: policy_type(mode, game, finish_after=2 if ending == 'voluntary' else None)
                     for mode in Mode}
@@ -137,6 +144,27 @@ class TaskReturnTests(unittest.IsolatedAsyncioTestCase):
                 calls = [call for kind, data in game.events if kind == 'harness_model_response' and data['mode'] == 'task'
                          for call in data['reply']['message']['tool_calls'] if call['function']['name'] == 'switch_mode']
                 self.assertIsNone(json.loads(calls[0]['function']['arguments'])['payload'])
+
+    async def test_brief_note_voluntary_and_forced_read_only_round(self):
+        note = 'The route ended at a dead end.'
+        for backend in ('evaluation', 'training'):
+            for ending in ('voluntary', 'budget', 'death'):
+                with self.subTest(backend=backend, ending=ending):
+                    game, session, policies = await self.run_session(backend, ending, None, note=note)
+                    values = user_values(policies[Mode.THINKING].requests[1])
+                    report = json.loads(next(v for v in values if v.get('kind') == 'mode_entry')['payload'])
+                    self.assertEqual(report.get('note'), None if ending == 'death' else note)
+                    self.assertEqual(session.tasks.records[0].get('return_note'), report.get('note'))
+                    generated_notes = [d for kind, d in game.events if kind == 'task_return_note']
+                    if ending == 'budget':
+                        self.assertTrue(generated_notes)
+                        self.assertFalse(generated_notes[0]['eligible_for_update'])
+                        self.assertEqual(generated_notes[0]['end_reason'], 'task_budget_expired')
+                        self.assertIn('There are no tools.', game.note_request[0]['content'])
+                        self.assertIn('observation', {value['kind'] for value in user_values(game.note_request)})
+                        self.assertEqual(session.tasks.records[0]['decisions'], 1)
+                    else:
+                        self.assertIsNone(game.note_request)
 
     async def test_status_uses_the_new_thinking_state_without_rewriting_task_evidence(self):
         for backend in ('evaluation', 'training'):

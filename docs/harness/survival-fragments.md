@@ -127,7 +127,13 @@ Thinking→Task 使用结构化 payload 对象和完整嵌套 schema，见 [世�
 
 `logical_task.condition_assessment.state` 仅为 `satisfied`、`unsatisfied` 或 `unknown`，描述当前状态。缺失附魔/耐久数据不能当成成功；新 API 明确输出未附魔 `enchantments:[]`、不可损耗 `durability:null`，旧数据中缺字段仍为未知。无条件探索保持 `unknown`，找村庄等模型自报不成为验证结果。主动返回、时间/决策预算耗尽、死亡、世界结束和基础设施故障各自留痕，不从 `unsatisfied` 推导失败，也不按模型自报 exploration 分类免罚。普通 harness CLI 仅校验创建条件及世界位置格式，未接入该生命周期自动判定。
 
-训练与冻结评估使用 `current-state-task-return-v1` 交接。Task 主动返回 Thinking 时使用 `switch_mode(mode="thinking", payload=null)`；控制器将主动返回、预算耗尽和死亡统一生成 `kind=task_return` 报告，只包含 `overall_goal`、`task_id`、`end_reason`、`condition_state`。结束原因分别为 `model_handoff`、`task_budget_expired`、`death`，与达成标记独立。Task 模型原始返回仍存入生成日志，但不作为 Thinking 的交接内容。当前状态只由 Thinking 的新观察提供一次；达成标记按该观察重新计算，Thinking 观察不再重复附上完整 `logical_task` 合同和进度。历史交接只保留小报告，不附最近工具结果、寻路诊断或状态副本。完整执行结果继续保留在 Task 私有历史、运行日志和 `environment_results` 中，用于审计及训练归因；Thinking 上的新判定不改写已冻结的结束 Task 证据。Interrupt 的交接和恢复合同保持既有语义。
+训练与冻结评估使用 `current-state-task-return-v2`。Task 主动返回 Thinking 时，`switch_mode` 的 payload 可以是 null，也可以包含一条简短的 `note`，只传递当前观察中没有的事实。预算耗尽或停滞等控制器结束也允许 Task 从私有历史和最终观察生成一次无工具备注。这次生成不计为 Task 决策。死亡和 Interrupt 恢复优先。世界结束与 Task 暂挂不生成备注。Thinking 接收 `kind=task_return` 报告和新观察。报告中的 `end_reason` 由控制器提供，`condition_state` 按新观察重新计算。工具结果与原始执行记录保留在 Task 私有历史及日志中。
+
+## 从冻结采样训练 Task PPO
+
+使用 `python -m training.survival_eval evaluate --config CONFIG --record-task-ppo --output runs/ROLLOUT` 采集训练数据。Task 使用带 actor 和 critic 的同一个 PPO checkpoint。完整结束的世界各写一份 `task-ppo-rollout.json`，其中包含采样开始边界、已接纳的 Task 决策、原始提示与完成 token、Task 结束和世界结束时的原生成就集合。vLLM 采集另外记录行为 log probability。恢复已有世界时，PPO 只保留从该次采样边界开始接纳的决策。
+
+`python -m training.task_ppo prepare --checkpoint CHECKPOINT --output runs/PREPARED runs/ROLLOUT/world-*/task-ppo-rollout.json` 在 CPU 上生成每个 Task 的本地奖励和延续奖励。将 `prepare` 改为 `train` 并使用新的输出目录，按原 checkpoint 计算 critic 值，再执行 PPO。这个实验使用 γ=1 和 λ=.95。每个 Task 的本地奖励口径保留，结束后到世界终点期间取得的唯一原版非配方成就进入该 Task 的终点目标一次。正常到达世界时间上限时，最后一个 Task 已接纳的决策按照观察到的本地奖励进入 PPO，终点后的延续奖励为零。缺少行为快照、采样起点或原生成就边界的旧产物需要重新采集。
 
 Thinking、Task 和 Interrupt 的观察、历史、工具参数/返回及结构化目标统一为世界坐标，移动不改变目标。位置必须使用结构化字段与所属维度；距离、位移、朝向不是位置。导航复用现有 range=1 寻路行为，靠近不等于满足挖掘/交互或拾取条件。接口为 survival-role-fragments-world-v7（自动中断为 survival-role-fragments-interrupt-world-v7），权重加载不按该指纹拦截；旧轨迹按其记录的原始接口解释。
 
