@@ -49,6 +49,7 @@
   },
   "training": {
     "world_concurrency": 1,
+    "world_checkpoints": {"directory": "runs/training-world-checkpoints", "sampler": "mixed"},
     "local_map": { "radius": 4, "y_offsets": [-1, 0, 1] },
     "split": "train",
     "group_size": 1,

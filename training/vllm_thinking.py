@@ -24,6 +24,8 @@ from training.thinking_segments import (configured_scorer, retained_episode,
     ADVANCEMENT_MODE, score_retained_episode, NoTrainablePrefix)
 from training.vllm_policy import VLLMPolicies, inference_settings, inference_policy
 from training.world_workers import worker_locks, lock_for, concurrency
+from training.world_checkpoints import (BRANCH_SECONDS, CheckpointStore,
+    rollout_start_batches, settings as checkpoint_settings)
 
 
 def load_config(path):
@@ -44,6 +46,8 @@ def load_config(path):
                          ('update_timeout_seconds', 3600)):
         c.setdefault(key, default)
         if type(c[key]) is not int or c[key] < 1: raise ValueError('Invalid '+key)
+    if c.get('world_checkpoints') is not None:
+        c['world_checkpoints'] = checkpoint_settings(c['world_checkpoints'])
     if c.get('initial_checkpoint'):
         stage_checkpoint(c['initial_checkpoint'], c, interface(c))
     return c
@@ -69,10 +73,18 @@ class CollectionWorld(SurvivalWorld):
 
 
 async def collect_worlds(c, policies, out, manifest, contract, deadline, locks):
-    async def one(index):
+    checkpoint_config = c.get('world_checkpoints')
+    store = CheckpointStore(checkpoint_config) if checkpoint_config else None
+
+    async def one(index, start):
         world = CollectionWorld(c, policies, out/f'world-{index:04d}', index,
             deadline, contract, lock_fd=lock_for(locks, index % concurrency(c)))
+        if store:
+            world.start, world.checkpoint_store = start, store
         entry = dict(world_index=index, world_seed=world.world_seed(), status='collecting')
+        if store:
+            entry.update(start=start.provenance(), world_budget_seconds=(
+                BRANCH_SECONDS if start.checkpoint else c['episode_seconds']))
         manifest['worlds'].append(entry)
         write(out/'manifest.json', manifest)
         try:
@@ -93,6 +105,8 @@ async def collect_worlds(c, policies, out, manifest, contract, deadline, locks):
             # Select before close/finalize events, preserving the existing
             # completed-Task prefix contract and excluding an unfinished tail.
             episode = retained_episode(world.collector, collection_reason=entry['collection_reason'])
+            if store:
+                episode.update(start=entry['start'], world_budget_seconds=entry['world_budget_seconds'])
             write(world.directory/'episode.json', episode)
             entry.update(status='collected', decisions=len(episode['steps']),
                 reward=None, retained_seconds=episode['game_seconds'],
@@ -118,12 +132,15 @@ async def collect_worlds(c, policies, out, manifest, contract, deadline, locks):
             write(out/'manifest.json', manifest)
         return entry
 
-    # Each batch owns exactly one server per slot. All workers drain before
-    # another batch can reuse the same ports, and no policy changes here.
-    for start in range(0, c['max_worlds'], concurrency(c)):
-        results = await collect_round([one(i) for i in range(start, min(start+concurrency(c),c['max_worlds']))])
-        for result in results:
-            if isinstance(result, BaseException): raise result
+    # Freeze the archive view for the whole sampling batch, even if available
+    # server capacity requires multiple dispatches to play those starts.
+    capacity = concurrency(c)
+    for offset, starts in rollout_start_batches(c, c['max_worlds'], capacity, store=store):
+        for dispatch in range(0, len(starts), capacity):
+            results = await collect_round([one(offset+i, starts[i])
+                for i in range(dispatch, min(dispatch+capacity, len(starts)))])
+            for result in results:
+                if isinstance(result, BaseException): raise result
 
 
 async def collect(c, out):
@@ -166,7 +183,8 @@ async def score_episodes(c, collection, out, scorer):
         episode = json.loads(local_path(entry['episode']).read_text())
         directory = out/f"world-{entry['world_index']:04d}"; directory.mkdir()
         write(directory/'episode.json', episode)
-        await score_retained_episode(episode, c, scorer, directory, write)
+        scoring = dict(c, episode_seconds=episode['world_budget_seconds']) if 'world_budget_seconds' in episode else c
+        await score_retained_episode(episode, scoring, scorer, directory, write)
         write(directory/'episode.json',episode)
         episodes.append(episode)
     if not episodes: raise NoTrainablePrefix('No retained trajectories to update')

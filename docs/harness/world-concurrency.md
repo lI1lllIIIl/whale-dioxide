@@ -25,3 +25,22 @@ python -m training.survival_eval validate \
 HF 通路共享已有 policy 对象，不为每个世界加载模型。由于 Transformers 生成使用全局 Torch RNG，且 PEFT reference scoring 会暂时切换 adapter，所有 HF 生成、likelihood 和 critic 运算由进程锁串行执行；游戏和 HTTP 交互仍可并行。同步更新屏障保证优化器不会与采样交叠。HF 的训练角色与冻结 peer 仍各有原来的模型实例，不能把这条通路解释为 vLLM 的 9B+4B 连续批处理；也没有以 mock 测试证明 GPU 并行训练吞吐或显存可用。
 
 `tests.test_world_concurrency` 验证资源隔离、总世界数、真正交叠的采样调度、共享策略版本屏障、HF 线程回收和 vLLM 单请求取消。它使用明确的离线 doubles，不代表真实游戏、模型吞吐或训练收敛验收。真实双服连通证据由本次运行目录单独记录。
+
+## 跨世界恢复采样
+
+分阶段 Thinking 采集和 `python -m training.survival_eval evaluate --record-task-ppo` 复用同一抽样接口。前者读取训练配置顶层的 `world_checkpoints`，后者在交替训练配置中读取 `training.world_checkpoints`。普通冻结评估默认从空背包开始。目录相对于工作区，在首次成功保存时创建。
+
+```json
+"world_checkpoints": {
+  "directory": "runs/training-world-checkpoints",
+  "sampler": "mixed"
+}
+```
+
+每批先固定八个起点，再分配 worker。默认先安排四个 fresh 起点，然后安排两个按进度抽取的起点和两个按瓶颈抽取的起点。进度类别按非配方原版进度 ID 等概率抽取，再按原始世界等概率抽取。每个抽取类别内，优先覆盖两个不同的原始世界。缺额补 fresh。本批新写入的存档从下一批起可用。
+
+已完成的一次游戏工具操作可以触发一次世界拷贝。同轮首次获得的多个原版进度共用存档。默认物品触发器在玩家背包首次拥有木镐，且尚未取得 `minecraft:story/mine_stone` 时触发。可用 `world_checkpoints.item_predicates` 覆盖，按触发器 ID 写入 `inventory_item` 原版物品谓词和可选的 `before_advancement` 原版进度 ID。
+
+分支启动使用独立服务器世界目录和新的 Agent API 事件流，沿用原玩家身份以读取其原版数据。游戏内时钟、三种模式的历史和记忆、当前 Task 已用时间和决策次数随存档恢复。新启动的训练 rollout 获得自己的 900 秒世界额度和完整整局决策额度。新策略的采样和奖励从分支处开始，存档前的原版进度仅作为基线。每个采样记录包含起点类型、直接来源和原始世界。
+
+评估默认使用 fresh 世界。要为留出世界生成独立存档，请给 fresh 评估配置 `held_out_world_checkpoint_output`，字段格式与 `world_checkpoints` 相同。之后可用 `held_out_world_checkpoints` 指定其存档目录列表，结果的评估类型标为 `frozen-held-out-checkpoint-evaluation`。训练池只读取训练分区。

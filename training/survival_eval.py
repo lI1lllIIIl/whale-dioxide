@@ -21,6 +21,8 @@ from harness.runtime_hints import settings as hint_settings, CONTEXT_CHARS
 from harness.model_coordinates import model_request, resolve_model_message, unresolved_model_message
 from training.vllm_policy import inference_policy, inference_settings
 from training.world_workers import workers, concurrency, worker_locks, lock_for
+from training.world_checkpoints import (BRANCH_SECONDS, Checkpoint, CheckpointStore, RolloutStart,
+    rollout_start_batches, settings as checkpoint_settings)
 from training.parallel_survival import collect_round, close as close_world
 
 
@@ -36,9 +38,26 @@ def validate_evaluation(c):
         if type(c[key]) is not int or c[key] < 1:
             raise ValueError('evaluation.'+key+' must be a positive integer')
     if type(c['seed']) is not int: raise ValueError('evaluation.seed must be an integer')
-    if not isinstance(c['world_seeds'],list) or not c['world_seeds'] or any(
-            type(seed) is not int for seed in c['world_seeds']):
-        raise ValueError('evaluation.world_seeds must be a nonempty list of integers')
+    held_out = c.get('held_out_world_checkpoints')
+    capture = c.get('held_out_world_checkpoint_output')
+    if held_out:
+        if capture:
+            raise ValueError('Capture held-out checkpoints from fresh evaluation worlds')
+        for path in held_out:
+            held_out_checkpoint(path)
+    else:
+        if capture:
+            c['held_out_world_checkpoint_output'] = checkpoint_settings(capture)
+        if not isinstance(c['world_seeds'],list) or not c['world_seeds'] or any(
+                type(seed) is not int for seed in c['world_seeds']):
+            raise ValueError('evaluation.world_seeds must be a nonempty list of integers')
+
+
+def held_out_checkpoint(path):
+    checkpoint = Checkpoint.read(path)
+    if checkpoint.state['partition'] != 'held_out':
+        raise ValueError('Held-out evaluation requires held-out checkpoint inputs')
+    return checkpoint
 
 
 def evaluation_config(c, checkpoints):
@@ -162,7 +181,7 @@ class FrozenRollout:
         if self.progress and 'kill_dragon' in self.progress.get('completed',[]):
             raise EvaluationBoundary('kill_dragon')
         self.check_time_budget()
-        if self.runtime.turns >= self.c['max_turns']:
+        if self.runtime.turns - getattr(self, 'turn_start', 0) >= self.c['max_turns']:
             raise EvaluationBoundary('world_turn_budget')
         task = self.tasks.current
         reason = forced_task_return(self.tasks) if mode == Mode.TASK else None
@@ -272,13 +291,14 @@ class FrozenRollout:
 
 
 class EvaluationWorld(SurvivalWorld):
-    def world_seed(self): return self.c['world_seeds'][self.index]
+    def world_seed(self):
+        return self.start.checkpoint.state['world_seed'] if self.start.checkpoint else self.c['world_seeds'][self.index]
 
     def prepare_world(self, seed):
         # Repeated evaluation seeds need fresh level directories each round.
         # Existing evaluation worlds remain available for inspection.
         return prepare_server(seed,level_name='evaluation-'+uuid.uuid4().hex,lock_fd=self.lock_fd,
-                              instance=self.worker['instance'],port=self.worker['port'])
+                              instance=self.worker['instance'],port=self.worker['port'],checkpoint=self.start.checkpoint)
 
     def make_collector(self, options):
         options.max_turns = self.c['max_turns']+1
@@ -286,22 +306,44 @@ class EvaluationWorld(SurvivalWorld):
         # The play window stops admission at a decision boundary. Keep the
         # independent evaluation deadline for draining an already-started turn.
         options.run_timeout_seconds = max(.001,self.deadline-time.monotonic())
-        return FrozenRollout(options,self.policies,dict(self.c,seed=self.c['seed']+self.index*100000))
+        episode_seconds = BRANCH_SECONDS if self.start.kind in ('advancement', 'bottleneck') else self.c['episode_seconds']
+        return FrozenRollout(options,self.policies,dict(self.c,seed=self.c['seed']+self.index*100000,
+                                                       episode_seconds=episode_seconds))
 
 
 async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, lock_fd=None):
     def save(): (out/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False)+'\n')
     queue = asyncio.Queue()
-    for item in enumerate(c['world_seeds']): queue.put_nowait(item)
+    held_out = c.get('held_out_world_checkpoints') or []
+    capture = c.get('held_out_world_checkpoint_output')
+    checkpoint_store = None
+    if c.get('record_task_ppo'):
+        if held_out or capture:
+            raise ValueError('Task PPO collection and held-out evaluation require separate rollouts')
+        if c.get('world_checkpoints'):
+            checkpoint_store = CheckpointStore(checkpoint_settings(c['world_checkpoints']))
+    if held_out:
+        starts = [RolloutStart('held_out_checkpoint', held_out_checkpoint(path)) for path in held_out]
+        seeds = [start.checkpoint.state['world_seed'] for start in starts]
+        batches = [(0, starts)]
+    else:
+        seeds = c['world_seeds']
+        batches = (rollout_start_batches(c, len(seeds), concurrency(c), store=checkpoint_store)
+                   if checkpoint_store else [(0, [RolloutStart() for _ in seeds])])
+    save_store = checkpoint_store or (CheckpointStore(capture, partition='held_out') if capture else None)
     resources = workers(c)
     manifest['world_workers'] = resources
     async def worker(slot):
         while not queue.empty() and time.monotonic() < deadline:
-            index, seed = queue.get_nowait()
+            index, start = queue.get_nowait()
+            seed = start.checkpoint.state['world_seed'] if start.checkpoint else seeds[index]
             world = EvaluationWorld(c,policies,out/f'world-{index:04d}',index,deadline,contract,
                                     lock_fd=lock_for(lock_fd,slot))
             world.worker = resources[slot]
             episode = dict(world_index=index,world_seed=seed,worker=world.worker,status='running',eligible_for_update=False)
+            if save_store or held_out:
+                world.start, world.checkpoint_store = start, save_store
+                episode['start'] = start.provenance()
             manifest['episodes'].append(episode); save()
             try:
                 await world.open()
@@ -318,9 +360,11 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
                         raise ValueError('Task PPO requires a complete recorded world boundary')
                     record = world.collector.task_ppo_record(episode['ending']['reason'],
                         manifest['task_ppo_behavior'], contract, world.level)
+                    record['start'] = start.provenance()
                     with death_log.open() as stream:
                         stream.seek(death_offset)
-                        record['deaths'] = death_ledger(record['raw_progress_events'], stream, world.worker['username'])
+                        record['deaths'] = death_ledger(record['raw_progress_events'], stream,
+                                                       episode['final_observation']['username'])
                     with (world.directory/'events.jsonl').open() as events:
                         record['progress_events'] = [
                             event for line in events
@@ -344,9 +388,14 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
                             (world.directory/'task-ppo-rollout.json').write_text(json.dumps(record, ensure_ascii=False)+'\n')
                         (world.directory/'result.json').write_text(json.dumps(episode,indent=2,ensure_ascii=False)+'\n')
                     save(); queue.task_done()
-    results = await collect_round([worker(slot) for slot in range(min(concurrency(c),len(c['world_seeds'])))])
-    for result in results:
-        if isinstance(result,BaseException): raise result
+    for offset, starts in batches:
+        if time.monotonic() >= deadline:
+            break
+        for index, start in enumerate(starts, offset):
+            queue.put_nowait((index, start))
+        results = await collect_round([worker(slot) for slot in range(min(concurrency(c),len(starts)))])
+        for result in results:
+            if isinstance(result,BaseException): raise result
     episodes = manifest['episodes']
     episodes.sort(key=lambda e:e['world_index'])
     completed = sum(e['status']=='completed' for e in episodes)
@@ -355,7 +404,7 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
         deaths=sum((e.get('global_progress') or {}).get('deaths',0) for e in episodes),
         successes=sum(e.get('success',False) for e in episodes),
         game_seconds=sum(e.get('metrics',{}).get('game_seconds',0.) for e in episodes))
-    manifest['status'] = 'completed' if completed==len(c['world_seeds']) else 'incomplete'
+    manifest['status'] = 'completed' if completed==len(seeds) else 'incomplete'
 
 
 def run(c, out):
@@ -373,7 +422,14 @@ def run(c, out):
     from scripts.workspace import archive_sources, source_files
     hashes = archive_sources(out/'workspace-source.zip',source_files())
     contract = interface(c)
-    manifest = dict(status='preparing',kind='frozen-survival-evaluation',eligible_for_update=False,
+    kind = 'frozen-survival-evaluation'
+    if behavior is not None:
+        kind = 'frozen-task-ppo-collection'
+    elif c.get('held_out_world_checkpoints'):
+        kind = 'frozen-held-out-checkpoint-evaluation'
+    elif c.get('held_out_world_checkpoint_output'):
+        kind = 'frozen-held-out-fresh-evaluation'
+    manifest = dict(status='preparing',kind=kind,eligible_for_update=False,
         started_at_utc=datetime.now(timezone.utc).isoformat(),config=c,interface=contract,
         source_sha256=hashes,episodes=[])
     if behavior is not None:
