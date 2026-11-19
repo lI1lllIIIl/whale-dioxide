@@ -40,6 +40,7 @@ class InterruptManager:
         self.pending, self.frame = [], None
         self.cursor = None
         self.epoch = 0
+        self.entered_at = None
         self.last_event = None
         self.failure = None
         self.wake = asyncio.Event()
@@ -206,7 +207,7 @@ class InterruptManager:
         events = sorted(self.pending, key=lambda item: -item['priority'])
         self.pending = []
         self.wake.clear()
-        self.last_event = self.clock()
+        self.entered_at = self.last_event = self.clock()
         self.frame = dict(id=self.epoch, source=Mode(source).value, phase=phase,
             task=self.task_summary(self.context() or fallback_context), events=events, request=payload,
             interrupted_result=copy.deepcopy(result), entry_observation=copy.deepcopy(observation))
@@ -230,7 +231,8 @@ class InterruptManager:
         if target == Mode.TASK:
             invalid = (self.frame['source'] != 'task' or not observation.get('connected', True)
                 or observation.get('alive') is False or observation.get('health', 1) <= 0
-                or observation.get('dimension') != self.frame['entry_observation'].get('dimension'))
+                or observation.get('dimension') != self.frame['entry_observation'].get('dimension')
+                or observation.get('last_death') != self.frame['entry_observation'].get('last_death'))
             if task and (task.get('status') == 'returned' or task.get('budget_expired')): invalid = True
             if invalid: target, reason = Mode.THINKING, 'suspended_task_invalid'
         payload = json.dumps(clean(without_local_map(dict(kind='interrupt_return', interrupt_id=self.frame['id'],
@@ -253,6 +255,7 @@ class InterruptManager:
         if self.failure and not diagnostic: raise self.failure
         return copy.deepcopy(dict(version=1, cursor=self.cursor, epoch=self.epoch, last_event_seq=self.last_event_seq,
             pending=self.pending, frame=self.frame,
+            **({'interrupt_elapsed': self.clock()-self.entered_at} if self.frame else {}),
             failure=dict(code=getattr(self.failure, 'code', 'monitor_failure'), message=str(self.failure)) if self.failure else None,
             quiet_remaining=max(0., self.quiet_seconds-(self.clock()-self.last_event)) if self.last_event is not None else 0.))
 
@@ -262,6 +265,7 @@ class InterruptManager:
         self.cursor, self.epoch = value['cursor'], value['epoch']
         self.last_event_seq = value['last_event_seq']
         self.pending, self.frame = copy.deepcopy((value['pending'], value['frame']))
+        self.entered_at = self.clock()-value.get('interrupt_elapsed', 0.) if self.frame else None
         self.last_event = self.clock()-(self.quiet_seconds-value['quiet_remaining'])
         self.wake.clear()
         if self.pending: self.wake.set()

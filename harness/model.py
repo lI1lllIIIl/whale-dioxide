@@ -11,7 +11,7 @@ from .runner import HarnessError, validate_message
 def validate_model_options(options):
     """Validate HTTP settings without reading credentials or opening a connection."""
     required = {'endpoint_env', 'model_env', 'timeout_ms', 'max_completion_tokens'}
-    optional = {'provider', 'thinking', 'reasoning_effort', 'cancellation', 'api_key_env', 'api_key_file'}
+    optional = {'provider', 'thinking', 'reasoning_effort', 'enable_thinking', 'cancellation', 'api_key_env', 'api_key_file', 'transient_retries', 'retry_backoff_ms'}
     if not isinstance(options, dict) or not required <= set(options) or set(options)-required-optional:
         raise ValueError('Invalid model configuration fields')
     provider = options.get('provider', 'openai')
@@ -28,8 +28,14 @@ def validate_model_options(options):
     for key, low, high in (('timeout_ms', 1, 300000), ('max_completion_tokens', 1, completion_limit)):
         if type(options[key]) is not int or not low <= options[key] <= high:
             raise ValueError('Invalid model '+key)
+    for key in ('transient_retries', 'retry_backoff_ms'):
+        if key in options and (type(options[key]) is not int or options[key] < 0):
+            raise ValueError('Invalid model '+key)
     if provider != 'deepseek' and any(key in options for key in ('thinking', 'reasoning_effort')):
         raise ValueError('thinking and reasoning_effort require provider=deepseek')
+    if 'enable_thinking' in options:
+        if provider == 'deepseek' or type(options['enable_thinking']) is not bool:
+            raise ValueError('enable_thinking must be a boolean for provider=openai')
     if 'thinking' in options and options['thinking'] not in ('enabled', 'disabled'):
         raise ValueError('model.thinking must be enabled or disabled')
     if 'reasoning_effort' in options and options['reasoning_effort'] not in ('none', 'low', 'high', 'max'):
@@ -38,8 +44,6 @@ def validate_model_options(options):
         raise ValueError('Enabled thinking conflicts with reasoning_effort=none')
     if options.get('cancellation', 'acknowledged') not in ('acknowledged', 'client'):
         raise ValueError('model.cancellation must be acknowledged or client')
-    if options.get('cancellation') == 'client' and provider != 'deepseek':
-        raise ValueError('Client-only cancellation is supported only for provider=deepseek')
 
 
 class ChatModel:
@@ -160,9 +164,23 @@ class ChatModel:
                     for tool in tools],
                 'tool_choice': 'auto', 'parallel_tool_calls': False,
                 'max_completion_tokens': self.options['max_completion_tokens']}
+            if 'enable_thinking' in self.options:
+                body['chat_template_kwargs'] = {'enable_thinking': self.options['enable_thinking']}
+        retries = self.options.get('transient_retries', 0)
+        backoff_s = self.options.get('retry_backoff_ms', 500) / 1000.0
+        async def post():
+            for attempt in range(retries + 1):
+                try:
+                    response = (await self._managed_post(self._headers(), body, timeout) if self.control_origin else
+                                await self.client.post(self.endpoint, headers=self._headers(), json=body, timeout=timeout))
+                    if response.status_code not in (502, 503, 504) or attempt == retries:
+                        return response
+                except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+                    if attempt == retries: raise
+                await asyncio.sleep(backoff_s * (attempt + 1))
+
+        request = asyncio.create_task(post())
         try:
-            request = asyncio.create_task(self._managed_post(self._headers(), body, timeout) if self.control_origin else
-                self.client.post(self.endpoint, headers=self._headers(), json=body, timeout=timeout))
             try:
                 response = await asyncio.wait_for(asyncio.shield(request), timeout)
             except (asyncio.CancelledError, asyncio.TimeoutError):
@@ -173,9 +191,9 @@ class ChatModel:
                 if not request.cancelled(): request.result()
                 raise
         except (asyncio.TimeoutError, httpx.TimeoutException) as error:
-            raise HarnessError('model_timeout', 'Model request timed out; no automatic retry') from error
+            raise HarnessError('model_timeout', 'Model request timed out') from error
         except httpx.HTTPError as error:
-            raise HarnessError('model_connection_error', 'Model request failed; no automatic retry') from error
+            raise HarnessError('model_connection_error', 'Model request failed') from error
         if response.status_code != 200:
             raise HarnessError('model_http_error', f'Model endpoint returned HTTP {response.status_code}')
         try:
@@ -189,8 +207,8 @@ class ChatModel:
         reason = body['choices'][0].get('finish_reason')
         result = {'message': message, 'usage': body.get('usage'), 'resolved_model': body.get('model'),
                   'response_id': body.get('id'), 'finish_reason': reason}
-        if self.provider == 'deepseek' and reason not in ('stop', 'tool_calls'):
-            code = {'length': 'generation_token_limit', 'aborted': 'model_generation_aborted',
+        if (self.provider == 'deepseek' or reason is not None) and reason not in ('stop', 'tool_calls'):
+            code = {'length': 'generation_token_limit', 'time_limit': 'generation_time_limit', 'aborted': 'model_generation_aborted',
                     'content_filter': 'model_content_filtered',
                     'insufficient_system_resource': 'model_resource_exhausted'}.get(
                         reason if isinstance(reason, str) else None, 'invalid_model_response')
@@ -201,6 +219,8 @@ class ChatModel:
             error.model_reply = result
             error.model_message = copy.deepcopy(message)
             raise error
+        if body['choices'][0].get('parse_error'):
+            raise HarnessError('invalid_model_output', body['choices'][0]['parse_error'])
         return result
 
     def cancellation_metadata(self):

@@ -231,8 +231,10 @@ def main():
                 for call in message.get('tool_calls', []):
                     if isinstance(call['function']['arguments'], str):
                         call['function']['arguments'] = json.loads(call['function']['arguments'])
+            enable_thinking = body.get('chat_template_kwargs', {}).get('enable_thinking', False)
             inputs = tokenizer.apply_chat_template(messages, tools=body.get('tools', []), tokenize=True,
-                add_generation_prompt=True, enable_thinking=False, return_dict=True, return_tensors='pt').to('cuda:0')
+                add_generation_prompt=True, enable_thinking=enable_thinking,
+                return_dict=True, return_tensors='pt').to('cuda:0')
             if cancelled.is_set(): return None
             prompt_tokens = inputs['input_ids'].shape[1]
             limit = body.get('max_completion_tokens', 1024)
@@ -254,10 +256,11 @@ def main():
             raw = tokenizer.decode(output, skip_special_tokens=False)
             text = tokenizer.decode(output, skip_special_tokens=True)
             # Non-thinking templates may still emit an empty thinking prefix.
-            if '<think>' in text or '</think>' in text:
-                text = text.split('</think>', 1)[-1].strip() if '</think>' in text else text
             parse_error = None
             try:
+                if '<think>' in text and '</think>' not in text:
+                    raise ValueError('Incomplete reasoning block')
+                text = text.split('</think>', 1)[-1].strip()
                 message = parse_tools(text, args.family, body.get('tools', []))
             except (ValueError, KeyError, TypeError) as error:
                 parse_error = str(error)
@@ -265,11 +268,15 @@ def main():
             usage = {'prompt_tokens': prompt_tokens, 'completion_tokens': len(output),
                      'total_tokens': prompt_tokens + len(output)}
             response_id = 'local_' + uuid.uuid4().hex
-            record({'type': 'generation', 'id': response_id, 'seed': seed, 'raw': raw,
+            stopped = len(output) > 0 and int(output[-1]) in stop_ids
+            record({'type': 'generation', 'id': response_id, 'seed': seed, 'raw': raw, 'thinking': enable_thinking,
                     'parse_error': parse_error, 'usage': usage, 'wall_s': time.monotonic() - started,
                     'peak_allocated_bytes': torch.cuda.max_memory_allocated(),
-                    'eos_reached': int(output[-1]) in stop_ids})
-            return {'id': response_id, 'model': args.model, 'choices': [{'message': message}], 'usage': usage}
+                    'eos_reached': stopped})
+            finish = ('tool_calls' if message.get('tool_calls') else 'stop') if stopped else (
+                'length' if len(output) >= limit else 'time_limit')
+            return {'id': response_id, 'model': args.model, 'choices': [{'message': message,
+                    'finish_reason': finish, 'parse_error': parse_error}], 'usage': usage}
         finally:
             if cancelled.is_set(): torch.cuda.synchronize()
 

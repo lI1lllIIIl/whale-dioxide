@@ -73,6 +73,38 @@ class SamplerTests(unittest.TestCase):
 
 
 class BranchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_held_out_start_is_captured_once_before_first_decision(self):
+        with tempfile.TemporaryDirectory() as directory, patch('training.world_checkpoints.local_path', Path):
+            root = Path(directory)
+            order = []
+            class World:
+                def __init__(self, config, policies, path, index, *args, **kwargs):
+                    self.directory, self.level, self.final_progress = path, str(index), {}
+
+                async def open(self):
+                    self.directory.mkdir()
+                    self.game = SimpleNamespace(observe=AsyncMock(return_value={}))
+                    self.collector = SimpleNamespace(runtime=HarnessState(), options=SimpleNamespace(settled_action=object()),
+                        clock=GameClock(), evaluate=self.evaluate, metrics=lambda: {})
+
+                async def capture_world_checkpoint(self, runtime, *, initial):
+                    order.append(('capture', runtime.turns, initial))
+                    return SimpleNamespace(directory=root/'saved')
+
+                async def evaluate(self):
+                    order.append(('evaluate', self.collector.options.settled_action))
+                    return dict(reason='world_time_budget')
+
+            config = dict(world_seeds=[42], world_concurrency=1, held_out_world_checkpoint_output=dict(
+                directory=str(root/'held-out'), item_predicates={}, initial_only=True))
+            manifest = dict(episodes=[])
+            with patch('training.survival_eval.workers', return_value=[dict(slot=0)]), \
+                    patch('training.survival_eval.EvaluationWorld', World), \
+                    patch('training.survival_eval.close_world', new_callable=AsyncMock):
+                await evaluate_worlds(config, {}, root, manifest, {}, time.monotonic()+10)
+            self.assertEqual(order, [('capture', 0, True), ('evaluate', None)])
+            self.assertEqual(manifest['episodes'][0]['initial_checkpoint'], str(root/'saved'))
+
     async def test_recorded_task_batch_uses_training_starts_and_restored_player_for_death_credit(self):
         with tempfile.TemporaryDirectory() as directory, patch('training.world_checkpoints.local_path', Path):
             root = Path(directory)

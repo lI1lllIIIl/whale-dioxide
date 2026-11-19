@@ -103,6 +103,11 @@ def _handoff(value):
     return result
 
 
+def world_binding(observation):
+    return dict(version=COORDINATE_VERSION, dimension=observation['dimension'],
+                last_death=copy.deepcopy(observation.get('last_death')))
+
+
 class DecisionCoordinates:
     """One world-coordinate decision and its immutable dimension/life binding."""
     def __init__(self, messages, mode='task', *, identifiers=None):
@@ -125,8 +130,7 @@ class DecisionCoordinates:
         dimension = observation.get('dimension')
         if not isinstance(dimension, str) or not dimension.strip():
             raise ValueError('World-coordinate decisions require the observation dimension')
-        self.binding = dict(version=COORDINATE_VERSION, dimension=dimension,
-                            last_death=copy.deepcopy(observation.get('last_death')))
+        self.binding = world_binding(observation)
 
     def messages(self):
         messages = []

@@ -25,6 +25,8 @@ def load_config(path, overrides=(), *, for_evaluation=False):
     c['training']['local_map'] = map_settings(c['training'].get('local_map'))
     c['training']['runtime_hints'] = hint_settings(c['training'].get('runtime_hints'))
     c['training']['thinking_reward_model'] = scorer_settings(c['training'].get('thinking_reward_model'))
+    for section in ('training', 'evaluation'):
+        c[section].setdefault('controller_assistance', True)
     for override in overrides:
         key, separator, raw = override.partition('=')
         if not separator: raise ValueError('Use --set path.to.field=value')

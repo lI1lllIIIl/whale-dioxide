@@ -170,7 +170,7 @@ uv pip sync --python .venv-harness/bin/python environments/harness-requirements.
 
 ## 结束、取消和当前边界
 
-- 任务模式无工具调用的最终回复会结束整个 harness。思考和中断模式的普通文本会作为 `mode_action_required` 反馈回原模式，要求用 `switch_mode` 修正；步数耗尽仍会结束运行，不自动判定任务成功。
+- 启用辅助时，Task 正常结束且没有工具调用会交回 Thinking。独立 CLI 关闭辅助时仍允许 Task 用最终回复结束整局。思考和中断模式的普通文本会作为 `mode_action_required` 反馈回原模式，要求用 `switch_mode` 修正；步数耗尽仍会结束运行，不自动判定任务成功。
 - 一轮输出多个调用时整批拒绝，包括“切换 + 游戏动作”，避免先切状态又执行旧模式动作。
 - 工具只能来自当前模式清单；重复调用 ID 在整次运行内不能再次执行。参数错误只返回当前模式，模型服务异常终止运行。
 - 退出信号或全局时间预算通过 asyncio 取消执行；迟到的模型回复不能执行动作或切换。HTTP 使用原生异步取消，不在后台线程继续请求。游戏 HTTP 请求被取消、超时、响应与工具调用不匹配或通信失败时，Harness 会回收自己的服务进程。正常的游戏工具失败会作为工具结果返回模型。
@@ -212,3 +212,9 @@ Python 源码已纳入 `scripts/workspace.py` 的检查和打包范围。HTTP �
 源模式保留自己的历史、事实记忆和最近的进入契约；Interrupt 每次使用新的私有会话，只接收事件证据、必要契约、当前观察和实际部分效果。返回包标记模型战斗报告未经验证，保留原 Task ID、预算和反馈。来源为 Thinking、维度变化或 Task 预算失效时不能恢复旧 Task。`quiet_ms` 检查的是注册事件的安静窗口，不证明附近不存在敌人；战斗策略仍需据观察判断退出。
 
 状态快照包含事件游标、最后已读事件序号、被中断上下文和安静窗口剩余时间；保留模式一致性检查，失败诊断不能直接续跑。管理器不重复校验触发配置指纹；训练 checkpoint 仍使用原有接口身份校验。监测任务在运行结束、异常或采集边界退出时关闭。离线测试只验证控制与数据语义，不证明真实战斗效果或 GPU 取消延迟。
+
+### 生存 rollout 的控制器辅助
+
+日常生存 rollout、训练采集和冻结 rollout 默认启用 `controller_assistance`。纯模型对照可在冻结评估命令 `python -m training.survival_eval evaluate` 后加 `--pure-model`，或在 harness／生存配置设 `"controller_assistance": false`。事件触发 Interrupt、取消旧动作和原有 Task 预算在两种配置中都生效。
+
+辅助模式下，Interrupt 使用本次观察决定进食、装备、近战或撤退。一次 Interrupt 最多执行 6 次反射，累计 2 次失败后由模型接管。周围没有近敌、战斗事件静默期已过时可交回；期间死亡会让 Thinking 重新规划。同一 Interrupt 已用满 12 个决策或 90 秒时，控制器在周边安全且静默后交给 Thinking。独立 CLI 与训练入口共用 Task 合同预算、成功条件评估和强制交回报告。Task 正常结束生成却未调用工具时，控制器将其交回 Thinking。轨迹中的控制器动作和交接标记为 `origin=controller`、`eligible_for_update=false`。Task 模型实际采样的空回复保留原样，交回本身不产生 PPO 样本。

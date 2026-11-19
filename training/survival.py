@@ -32,6 +32,7 @@ from training.objective import PPO_CREDIT_VERSION
 from training.task_rewards import settings as task_reward_settings, REWARD_VERSION
 from harness.task_conditions import CONDITION_VERSION
 from harness.game_progress import GameProgress, is_game_advancement, reward_settings as progress_reward_settings
+from harness.assistance import assisted
 from harness.runtime_hints import settings as hint_settings, contract as hint_contract
 from harness.interrupts import configured_manager, settings as interrupt_settings
 from training.thinking_segments import (THINKING_SEGMENT_VERSION, NoTrainablePrefix, configured_scorer,
@@ -172,6 +173,7 @@ def interface(c):
               'model_interface_sha256':world_model_interface_sha256(),
               'task_conditions':CONDITION_VERSION,
               'task_return':TASK_RETURN_VERSION,
+              'controller_assistance':assisted(c),
               'runtime_hints':hint_contract(c.get('runtime_hints')),
               'actor_initialization':ACTOR_INITIALIZATION_VERSION,
               'credit_assignment':PPO_CREDIT_VERSION,
@@ -388,8 +390,12 @@ class SurvivalWorld:
             inventory = await self.game._request('GET', '/inventory')
             if not self.checkpoint_store.bottlenecks(inventory, completed, self.seen_bottlenecks):
                 return
+        await self.capture_world_checkpoint(runtime)
+
+    async def capture_world_checkpoint(self, runtime, *, initial=False):
         status = await self.game._request('GET', '/status')
         if not status['ready'] or status['busy']:
+            if initial: raise RuntimeError('Initial checkpoint requires an idle connected world')
             return
         await self.game.stop_action()
         await self.command('tick freeze', ['The game is frozen'])
@@ -405,7 +411,7 @@ class SurvivalWorld:
                 armor=observation['equipment'], offhand=observation['offhand_item'], item_tags=observation['item_tags'],
                 enchantment_tags=observation['enchantment_tags']),
                 completed, self.seen_bottlenecks))
-            if not advancements and not bottlenecks:
+            if not initial and not advancements and not bottlenecks:
                 return
             manager = self.collector.options.interrupts
             if manager:
@@ -442,6 +448,7 @@ class SurvivalWorld:
             self.seen_bottlenecks.update(bottlenecks)
             self.log('world_checkpoint_saved', RolloutStart('captured', checkpoint).provenance() |
                 dict(advancements=sorted(advancements), bottlenecks=sorted(bottlenecks)))
+            return checkpoint
         finally:
             await self.command('tick unfreeze', ['The game runs normally','The game is running'])
             self.game.tracker.resume()
@@ -494,14 +501,9 @@ class SurvivalWorld:
         options = HarnessOptions(modes=modes, initial_mode=Mode.THINKING, max_turns=self.c['max_turns']+1,
             history_turns=2, max_context_chars=self.c.get('max_context_chars', 24000),
             run_timeout_seconds=max(1,self.deadline-time.monotonic()-30), log=self.log, progress=progress,
-            coordinate_binding=True, runtime_hints=self.c.get('runtime_hints'))
+            coordinate_binding=True, runtime_hints=self.c.get('runtime_hints'), controller_assistance=assisted(self.c))
         def task_context():
-            task = self.collector.tasks.current if self.collector else None
-            if task is None: return None
-            value = dict(task)
-            value['budget_expired'] = (task['decisions'] >= task['max_decisions'] or
-                self.collector.clock.now()-task['started_game_seconds'] >= task['max_seconds'])
-            return value
+            return self.collector.tasks.interrupt_context() if self.collector else None
         options.interrupts = configured_manager(self.game, self.c.get('interrupts'), context=task_context, log=self.log)
         self.collector = self.make_collector(options)
         if source:

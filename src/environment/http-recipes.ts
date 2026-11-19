@@ -1,11 +1,11 @@
 import type { Bot } from 'mineflayer'
 import type { Recipe } from 'prismarine-recipe'
 import { ActionError } from '../runtime/errors.ts'
-import { name, number, type Body } from './http-values.ts'
+import { name, number, registryName, type Body } from './http-values.ts'
 
 /** Read the same crafting registry as craft(), without opening a window or moving. */
 export function queryRecipe(bot: Bot, body: Body) {
-  const itemName = name(body.item, 'item').replace(/^minecraft:/, '')
+  const itemName = registryName(name(body.item, 'item'))
   const count = number(body.count ?? 1, 'count', 1, 64)
   const limit = number(body.limit ?? 8, 'limit', 1, 32)
   const offset = number(body.offset ?? 0, 'offset', 0, Number.MAX_SAFE_INTEGER)

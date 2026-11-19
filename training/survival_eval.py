@@ -124,6 +124,13 @@ class FrozenRollout:
                 if prepare: await prepare()
             async def complete(self, messages, tools):
                 return await owner.complete(self.mode,messages,tools)
+            async def admit_controller_action(self, messages, tools):
+                await owner.admit_decision(self.mode)
+            async def empty_return_note(self, messages):
+                if owner.clock.now() >= owner.c['episode_seconds']: return None
+                return await generate_task_return_note(owner.tasks, owner.options, owner.runtime,
+                    owner.policies[self.mode], messages, 'task_empty_reply', owner.c['seed']+owner.sample_index,
+                    min(110, max(.001, owner.run_deadline-time.monotonic())), owner.base_log)
             def accept(self):
                 if owner.task_decision is not None:
                     owner.task_decision['decisions'] += 1
@@ -175,7 +182,7 @@ class FrozenRollout:
         if include_episode and self.clock.now() >= self.c['episode_seconds']:
             raise EvaluationBoundary('world_time_budget')
 
-    async def complete(self, mode, messages, tools):
+    async def admit_decision(self, mode):
         self.task_decision = self.task_ppo_candidate = None
         await self.tasks.observe(self.runtime.pending_request['observation'])
         if self.progress and 'kill_dragon' in self.progress.get('completed',[]):
@@ -183,6 +190,9 @@ class FrozenRollout:
         self.check_time_budget()
         if self.runtime.turns - getattr(self, 'turn_start', 0) >= self.c['max_turns']:
             raise EvaluationBoundary('world_turn_budget')
+
+    async def complete(self, mode, messages, tools):
+        await self.admit_decision(mode)
         task = self.tasks.current
         reason = forced_task_return(self.tasks) if mode == Mode.TASK else None
         if reason:
@@ -219,7 +229,7 @@ class FrozenRollout:
             self.task_ppo_candidate = dict(decision_id=uuid.uuid4().hex, harness_turn=self.runtime.turns,
                 logical_task_id=task['task_id'], sample=sample, environment_results=[], invalid_reasons=[],
                 observation_before=copy.deepcopy(self.runtime.pending_request['observation']))
-        error = output_error(sample)
+        error = output_error(sample, allow_text=self.options.controller_assistance and mode == Mode.TASK)
         if error:
             if error.code in ('generation_revoked', 'world_time_budget', 'generation_failure'):
                 self.task_decision = self.task_ppo_candidate = None
@@ -347,6 +357,12 @@ async def evaluate_worlds(c, policies, out, manifest, contract, deadline, *, loc
             manifest['episodes'].append(episode); save()
             try:
                 await world.open()
+                if capture and capture.get('initial_only'):
+                    checkpoint = await world.capture_world_checkpoint(world.collector.runtime, initial=True)
+                    episode['initial_checkpoint'] = str(checkpoint.directory)
+                    world.collector.options.settled_action = None
+                    world.collector.clock.elapsed = 0.
+                    world.collector.clock.started = time.monotonic()
                 if c.get('record_task_ppo'):
                     death_log = Path(world.worker['server_directory'])/'logs/latest.log'
                     death_offset = death_log.stat().st_size
@@ -502,6 +518,7 @@ def main():
     p.add_argument('--output')
     p.add_argument('--thinking-experiment', action='store_true')
     p.add_argument('--record-task-ppo', action='store_true')
+    p.add_argument('--pure-model', action='store_true', help='Disable combat reflexes and automatic empty Task returns')
     args=p.parse_args()
     if args.thinking_experiment:
         if args.overrides: raise ValueError('Thinking experiment uses its saved configuration')
@@ -510,6 +527,8 @@ def main():
     else:
         shared=load_config(args.config,args.overrides,for_evaluation=True)
         c=evaluation_config(shared,{r:e['checkpoint'] for r,e in shared['roles'].items()})
+    if args.pure_model:
+        c['controller_assistance'] = False
     if args.record_task_ppo:
         c['record_task_ppo'] = True
     if args.command=='validate':

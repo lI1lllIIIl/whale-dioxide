@@ -1,5 +1,9 @@
 import copy
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from harness.runner import HarnessOptions, Mode, ModeOptions
 from tests.test_survival_eval import FrozenPolicy
@@ -8,7 +12,45 @@ from training.fragments import GameClock
 from training.survival_eval import FrozenRollout
 
 from training.algorithms import ppo_targets
-from training.task_ppo import ROLLOUT_VERSION, prepare_world
+from training.policy import HFPolicy
+from training.task_ppo import ROLLOUT_VERSION, calibrate_critic, prepare_world, realized_returns
+
+
+class ActorWarmStartTests(unittest.TestCase):
+    def test_actor_and_version_restore_without_previous_value_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root/'adapter'
+            directory.mkdir()
+            weights = directory/'weights'
+            weights.write_bytes(b'actor')
+            (root/'checkpoint.json').write_text('{"policy_version":14}')
+            policy = HFPolicy.__new__(HFPolicy)
+            policy.trainable, policy.value_head, policy.metadata = True, Mock(), {}
+            with patch('training.policy.local_path', Path), patch('training.policy.ROOT', root), \
+                    patch.object(policy, '_load_actor_weights', return_value=weights) as load:
+                policy.load_training_adapter(directory, restore_critic=False)
+            load.assert_called_once_with(directory)
+            policy.value_head.load_state_dict.assert_not_called()
+            self.assertEqual(policy.version, 14)
+            self.assertEqual(policy.metadata['resumed_adapter']['policy_version'], 14)
+
+    def test_calibration_uses_observed_discounted_return_after_each_decision(self):
+        episode = dict(world_id='calibration', continuation=dict(reward=2.), steps=[
+            dict(transition=dict(reward=0.), sample=dict(prompt_ids=[1])),
+            dict(transition=dict(reward=3.), sample=dict(prompt_ids=[2]))])
+        self.assertEqual(realized_returns(episode, .5), [2., 4.])
+        try:
+            import torch
+        except ImportError:
+            self.skipTest('PyTorch unavailable')
+        head = torch.nn.Linear(2, 1)
+        def value(prompt):
+            return head(torch.tensor([[[float(prompt[0]), 1.]]]))
+        metrics = calibrate_critic(SimpleNamespace(value_head=head, value=value), [episode], .5)
+        self.assertEqual(metrics['target_mean'], 3.)
+        self.assertLess(metrics['fitted_mse'], metrics['zero_head_mse'])
+        self.assertLess(value([1]).item(), value([2]).item())
 
 
 def progress(*identifiers):

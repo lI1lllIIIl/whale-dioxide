@@ -17,13 +17,17 @@ def normalize_finish(sample):
     return normalized
 
 
-def output_error(sample):
+def output_error(sample, *, allow_text=False):
     """A complete call can survive a time/token limit; revoked output cannot."""
     reason = normalize_finish(sample)
+    if rejection := sample.get('provider_rejection'):
+        error = HarnessError(rejection['code'], 'Provider ended generation before accepting the call')
+        error.details = dict(rejection['details'], normalized_finish_reason=reason)
+        return error
     complete = not sample.get('parse_error')
     try:
         calls = validate_message(sample.get('message'))
-        complete = complete and bool(calls)
+        complete = complete and (bool(calls) or (allow_text and reason == 'completed'))
         for call in calls:
             if not isinstance(json.loads(call['function']['arguments']), dict): complete = False
     except (HarnessError, ValueError, TypeError):

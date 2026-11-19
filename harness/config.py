@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+from .assistance import assisted
 from .game import ROOT
 from .game_tools import TOOLS
 from .runner import Mode
@@ -30,8 +31,10 @@ def read_config(path):
     path = Path(path).resolve()
     config = json.loads(path.read_text())
     exact(config, 'schema_version environment initial_mode max_turns history_turns max_context_chars modes'
+          + (' controller_assistance' if 'controller_assistance' in config else '')
           + (' interrupts' if 'interrupts' in config else '')
           + (' local_map' if 'local_map' in config else ''), 'harness')
+    config['controller_assistance'] = assisted(config)
     config['local_map'] = map_settings(config.get('local_map'))
     if 'interrupts' in config:
         if config['interrupts'] is None: raise ValueError('interrupts must be an object')

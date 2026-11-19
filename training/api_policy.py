@@ -44,11 +44,13 @@ class APIPolicy:
         functions = [{k: copy.deepcopy(v) for k, v in spec.get('function', spec).items() if k != 'strict'}
                      for spec in tools]
         started = time.monotonic()
+        rejected = None
         try:
             reply = await asyncio.wait_for(self.model.complete(messages, functions), max_time)
         except (asyncio.TimeoutError, HarnessError) as error:
-            if isinstance(error, HarnessError) and error.code == 'generation_token_limit':
+            if isinstance(error, HarnessError) and error.code in ('generation_token_limit', 'generation_time_limit'):
                 reply = error.model_reply
+                rejected = dict(code=error.code, details=error.details)
             elif not isinstance(error, HarnessError) or error.code == 'model_timeout':
                 elapsed = time.monotonic()-started
                 return dict(message=dict(role='assistant', content=None), parse_error=None,
@@ -61,7 +63,8 @@ class APIPolicy:
             engine_finish_reason=reply['finish_reason'], generation_seconds=elapsed, inference_seconds=elapsed,
             usage=reply['usage'], resolved_model=reply['resolved_model'], response_id=reply['response_id'],
             prompt_chars=len(json.dumps(messages, ensure_ascii=False)), backend='api', native_message=True,
-            sampling_seed=None, seed_requested=seed, seed_supported=False)
+            sampling_seed=None, seed_requested=seed, seed_supported=False,
+            **({'provider_rejection': rejected} if rejected else {}))
 
     async def close(self):
         await self.model.close()

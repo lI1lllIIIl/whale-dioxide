@@ -120,16 +120,16 @@ class HFPolicy:
         if self.trainable: raise ValueError('Use the training checkpoint restore path for trainable policies')
         self._load_adapter(directory, evaluation=True)
 
-    def load_training_adapter(self, directory):
+    def load_training_adapter(self, directory, *, restore_critic=True):
         if not self.trainable: raise ValueError('Training resume requires a trainable policy')
-        self._load_adapter(directory, evaluation=False)
+        self._load_adapter(directory, evaluation=False, restore_critic=restore_critic)
 
     def load_sft_actor(self, directory):
         """Import Task actor weights into a fresh PPO policy and critic."""
         if not self.trainable or self.value_head is None or self.version != 0:
             raise ValueError('SFT actor import requires a fresh trainable PPO policy')
         record = sft_actor_checkpoint(directory, self.config)
-        self._load_adapter(local_path(str(directory))/'adapter', evaluation=False, actor_only=True)
+        self._load_actor_weights(local_path(str(directory))/'adapter')
         import torch
         torch.nn.init.zeros_(self.value_head.weight); torch.nn.init.zeros_(self.value_head.bias)
         self.value_head.requires_grad_(True); self.value_head.eval()
@@ -138,18 +138,21 @@ class HFPolicy:
         self.metadata['training_initialization'] = provenance
         return provenance
 
-    def _load_adapter(self, directory, evaluation, *, actor_only=False):
+    def _load_actor_weights(self, directory):
         from peft import set_peft_model_state_dict
         from safetensors.torch import load_file
-        directory = local_path(str(directory))
-        checkpoint = json.loads((directory.parent / 'checkpoint.json').read_text())
         weights = directory / 'adapter_model.safetensors'
         state = load_file(str(weights), device='cpu')
         set_peft_model_state_dict(self.model, state)
-        if evaluation: self.model.requires_grad_(False)
         self.model.eval()
-        if actor_only: return
-        if self.value_head is not None:
+        return weights
+
+    def _load_adapter(self, directory, evaluation, *, restore_critic=True):
+        directory = local_path(str(directory))
+        checkpoint = json.loads((directory.parent / 'checkpoint.json').read_text())
+        weights = self._load_actor_weights(directory)
+        if evaluation: self.model.requires_grad_(False)
+        if restore_critic and self.value_head is not None:
             import torch
             critic = directory/'value_head.pt'
             critic_hash = hashlib.sha256(critic.read_bytes()).hexdigest()

@@ -745,3 +745,42 @@ test('pickup cancellation preserves partial effects through the scheduler and ex
   inventory.oak_log = 1
   assert.deepEqual(details.gained, {})
 })
+
+function deferredRoute() {
+  let resolve!: () => void, reject!: (reason: Error) => void
+  const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+
+test('inventory gain stops an in-flight pickup route and waits for the cancelled goto', async () => {
+  const { game, bot, target, inventory } = digFixture()
+  const started = deferredRoute(), route = deferredRoute(), stopped = deferredRoute()
+  bot.pathfinder.goto = () => { started.resolve(); return route.promise }
+  bot.pathfinder.setGoal = goal => { assert.equal(goal, null); stopped.resolve() }
+  let settled = false
+  const dig = game.digAt(target, true, game.signal).finally(() => { settled = true })
+  await started.promise
+  inventory.oak_log = 1
+  await stopped.promise
+  assert.equal(settled, false)
+  route.reject(new Error('GoalChanged'))
+  assert.deepEqual((await dig).gained, { oak_log: 1 })
+})
+
+test('a stationary route replans once after the old goto settles, then reports a stall', async t => {
+  const { actions, bot } = approachFixture(new Vec3(8, 64, 0))
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let now = 0, attempts = 0
+  t.mock.method(performance, 'now', () => now)
+  let route = deferredRoute()
+  bot.pathfinder.goto = () => { attempts++; route = deferredRoute(); return route.promise }
+  Object.assign(bot.pathfinder, { setGoal: () => route.reject(new Error('GoalChanged')) })
+  const move = actions.approachBlock(new Vec3(8, 64, 0), new AbortController().signal)
+  now = 3500
+  t.mock.timers.tick(500)
+  await Promise.resolve()
+  assert.equal(attempts, 2)
+  now = 8000
+  t.mock.timers.tick(500)
+  await assert.rejects(move, (e: unknown) => e instanceof ActionError && e.code === 'path_not_found' && (e.details as any).stalled)
+})

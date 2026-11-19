@@ -105,7 +105,27 @@ def _model_schema(schema):
 TOOLS = [{**spec, 'parameters': _model_schema(spec['parameters'])} for spec in TOOLS]
 
 
-def validate(schema, value):
+def _schema_detail(schema, value, path):
+    kind = schema['type']
+    parts = [f'{path}: expected {kind}']
+    if 'minimum' in schema or 'maximum' in schema:
+        parts.append(f"range=[{schema.get('minimum', '-inf')}, {schema.get('maximum', 'inf')}]")
+    if 'minLength' in schema or 'maxLength' in schema:
+        parts.append(f"len=[{schema.get('minLength', 0)}, {schema.get('maxLength', 'inf')}]")
+    if 'enum' in schema:
+        parts.append(f"enum={schema['enum']}")
+    if kind == 'object' and isinstance(value, dict):
+        missing = sorted(set(schema.get('required', [])) - set(value))
+        extra = sorted(set(value) - set(schema['properties']))
+        if missing:
+            parts.append(f'missing={missing}')
+        if extra:
+            parts.append(f'extra={extra}')
+    parts.append(f'got={repr(value)[:80]}')
+    return '; '.join(parts)
+
+
+def validate(schema, value, path='arguments'):
     kind = schema['type']
     valid = {
         'object': lambda: isinstance(value, dict) and set(schema.get('required', [])) <= set(value) <= set(schema['properties']),
@@ -116,13 +136,13 @@ def validate(schema, value):
         'number': lambda: type(value) in (int, float) and schema.get('minimum', -float('inf')) <= value <= schema.get('maximum', float('inf')) and isfinite(value),
     }[kind]()
     if not valid or ('enum' in schema and value not in schema['enum']):
-        raise HarnessError('invalid_arguments', 'Arguments must match the tool schema')
+        raise HarnessError('invalid_arguments', 'Arguments must match the tool schema: ' + _schema_detail(schema, value, path))
     if kind == 'object':
         for key, item in value.items():
-            validate(schema['properties'][key], item)
+            validate(schema['properties'][key], item, f'{path}.{key}')
     elif kind == 'array':
-        for item in value:
-            validate(schema['items'], item)
+        for idx, item in enumerate(value):
+            validate(schema['items'], item, f'{path}[{idx}]')
 
 
 def point(value):
@@ -148,6 +168,9 @@ def stamped():
 async def execute(game, name, args):
     if name not in BY_NAME:
         raise HarnessError('unknown_tool', f'Unknown game tool {name}')
+    if isinstance(args, dict):
+        args = {k: v.removeprefix('minecraft:') if k in ('item', 'weapon', 'fuel') and isinstance(v, str) else v
+                for k, v in args.items()}
     validate(BY_NAME[name]['parameters'], args)
     post = game._post
     if name == 'observe':
@@ -228,9 +251,9 @@ DROP_ITEMS = {
 
 
 async def collect(post, args):
-    block = args['block']
+    block = args['block'].removeprefix('minecraft:')
     drops = DROP_ITEMS.get(block, (block,))
-    gained, dug, failures = {}, 0, []
+    gained, dug, failures, failed_columns = {}, 0, [], set()
     warnings = []
 
     def remember_warnings(result):
@@ -253,9 +276,21 @@ async def collect(post, args):
         error = HarnessError('no_candidates', 'No exposed candidates found for this registry block name in the search radius')
         error.details = progress()
         raise error
-    for candidate in found['blocks']:
+    def candidates():
+        # Defer other heights in a blocked column until the other approaches have been tried.
+        deferred = []
+        for candidate in found['blocks']:
+            x, _, z = candidate['pos']
+            if (x, z) in failed_columns:
+                deferred.append(candidate)
+            else:
+                yield candidate
+        yield from deferred
+
+    for candidate in candidates():
+        cpos = candidate['pos']
         try:
-            result = await post('/dig', pos=candidate['pos'], collect=True, collection_target=block)
+            result = await post('/dig', pos=cpos, collect=True, collection_target=block)
         except HarnessError as error:
             partial = getattr(error, 'details', {})
             remember_warnings(partial)
@@ -277,6 +312,8 @@ async def collect(post, args):
                 raise
             failures.append({'position': point(candidate['pos']), 'code': error.code,
                              'message': str(error), 'details': partial})
+            if not partial.get('dug') and (error.code in ('path_not_found', 'out_of_reach', 'target_too_far', 'goal_not_reached') or search_timeout):
+                failed_columns.add((cpos[0], cpos[2]))
         else:
             dug += 1
             remember_warnings(result)

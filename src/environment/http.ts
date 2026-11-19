@@ -8,7 +8,7 @@ import { Scheduler } from '../runtime/scheduler.ts'
 import { MineflayerGame } from './mineflayer.ts'
 import { AgentActions, entityRef } from './http-actions.ts'
 import { AgentEvents, effects, entities, getBlock, getEntities, inventory, vehicle } from './http-observe.ts'
-import { air, badArgs, isObject, name, number, pos, position, type Body } from './http-values.ts'
+import { air, badArgs, isObject, name, number, pos, position, registryName, type Body } from './http-values.ts'
 import { runWindow } from './http-window.ts'
 import { queryRecipe } from './http-recipes.ts'
 import { CollectionWarnings, prioritizeCollection } from './collection-dig.ts'
@@ -49,7 +49,8 @@ function findBlocks({ bot }: MineflayerGame, body: Body) {
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) throw badArgs('limit must be a positive integer')
   if (properties !== undefined && !isObject(properties)) throw badArgs('properties must be an object')
   if (mature !== undefined && typeof mature !== 'boolean') throw badArgs('mature must be a boolean')
-  const ids = types === undefined ? null : new Set(types.map(name => {
+  const ids = types === undefined ? null : new Set(types.map(value => {
+    const name = registryName(value)
     if (!Object.hasOwn(bot.registry.blocksByName, name)) {
       throw new ActionError('unknown_block', 'Use an exact registry block name, e.g. oak_log; map symbols and display names are not names', { block: name })
     }
@@ -215,7 +216,7 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
           if (typeof collect !== 'boolean') throw badArgs('collect must be a boolean')
           const { x, y, z } = position(body)
           return session.digAt({ x, y, z }, collect, signal, (target, active) => operations.approachBlock(target, active),
-            body.collection_target === undefined ? undefined : name(body.collection_target, 'collection_target'))
+            body.collection_target === undefined ? undefined : registryName(name(body.collection_target, 'collection_target')))
         }
         case '/place': return operations.place(body, signal)
         case '/interact': return operations.interact(body, signal)

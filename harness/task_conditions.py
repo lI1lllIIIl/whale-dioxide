@@ -87,7 +87,7 @@ def validate_conditions(value, *, observation=None):
         elif kind == 'item':
             if not {'kind', 'count'} <= set(condition) or not ({'item','predicate'} & set(condition)) or not set(condition) <= {
                     'kind', 'item', 'predicate', 'count', 'enchantments', 'durability'}:
-                raise ValueError('Item condition requires kind, item, count and only supported predicates')
+                raise ValueError('Item condition requires kind, a top-level integer count, and item or predicate. Optional fields are enchantments and durability')
             if 'item' in condition:
                 if not isinstance(condition['item'],str): raise ValueError('item must be an exact ID or explicit tag')
                 condition['item'] = item_predicates.validate(dict(items=condition['item']))['items']

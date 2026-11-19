@@ -4,6 +4,7 @@ import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import json
+from .assistance import combat_reflex, nearby_threats
 from .coordinates import COORDINATE_VERSION
 from .presentation import compact_messages
 from .identifiers import ModelIdentifiers
@@ -79,6 +80,7 @@ class HarnessOptions:
     before_task_return: Callable[[], Awaitable[None]] | None = None
     runtime_hints: dict | None = None
     context_reserve_chars: int = 0
+    controller_assistance: bool = False
     settled_action: Callable[['HarnessState'], Awaitable[None]] | None = None
 
 
@@ -253,6 +255,12 @@ async def run_harness(options: HarnessOptions, payload: str | None = None, *, st
             raise ValueError('Invalid mode tool registry or missing executor')
     runtime = state or HarnessState()
     manager = options.interrupts
+    handoffs = manager
+    if options.controller_assistance and handoffs is None:
+        # Manual switches also own a suspended context, without an event listener.
+        from .interrupts import InterruptManager
+        handoffs = InterruptManager(quiet_seconds=0, log=options.log)
+        if runtime.interrupt_state: handoffs.restore(runtime.interrupt_state)
     try:
         if manager and runtime.interrupt_state and bool(runtime.interrupt_state.get('frame')) != (
                 (runtime.mode or options.initial_mode) == Mode.INTERRUPT):
@@ -265,13 +273,14 @@ async def run_harness(options: HarnessOptions, payload: str | None = None, *, st
                 prepare = getattr(profile.model, 'prepare_cancellation', None)
                 if prepare: await prepare()
         if manager: await manager.start(runtime.interrupt_state)
-        return await asyncio.wait_for(_run(options, payload, runtime), timeout=options.run_timeout_seconds)
+        return await asyncio.wait_for(_run(options, payload, runtime, handoffs), timeout=options.run_timeout_seconds)
     except asyncio.TimeoutError as error:
         raise HarnessError('run_budget', 'Harness wall-clock budget exhausted') from error
     finally:
         if manager:
             await manager.close()
-            runtime.interrupt_state = manager.snapshot(diagnostic=True)
+        if handoffs:
+            runtime.interrupt_state = handoffs.snapshot(diagnostic=True)
 
 
 def reenter_session(session, delivered, payload):
@@ -308,7 +317,7 @@ async def controller_switch(options, runtime, source, target, payload, reason, t
         runtime.sessions[target] = Session(delivered, entry_payload=entry.payload)
     runtime.mode, runtime.switches, runtime.turns = target, runtime.switches+1, turn+1
     runtime.pending_request = None
-    options.log('harness_transition', {'turn': turn, **entry.envelope(), 'origin': 'controller', 'reason': reason})
+    options.log('harness_transition', {'turn': turn, **entry.envelope(), 'origin': 'controller', 'reason': reason, 'eligible_for_update': False})
 
 
 def source_context(runtime, source):
@@ -332,7 +341,7 @@ async def enter_interrupt(options, runtime, source, interruption, turn):
         raise
 
 
-async def _run(options, payload, runtime):
+async def _run(options, payload, runtime, handoffs):
     from .interrupts import InterruptRequested
     manager = options.interrupts
     machine = StateMachine(runtime.mode or options.initial_mode)
@@ -363,7 +372,7 @@ async def _run(options, payload, runtime):
         fitted = False
         for facts in session.memory.views():
             observation = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
-            if manager and manager.frame: observation['interrupt'] = clean(manager.active_context())
+            if handoffs and handoffs.frame: observation['interrupt'] = clean(handoffs.active_context())
             if global_progress is not None: observation['global_progress'] = clean(global_progress)
             if facts: observation['memory'] = facts
             fresh = [] if not observation else [{'role': 'user', 'content': json.dumps(observation, ensure_ascii=False, separators=(',', ':'))}]
@@ -383,10 +392,28 @@ async def _run(options, payload, runtime):
         messages = compact_messages(messages)
         runtime.global_progress = copy.deepcopy(global_progress)
         runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools, observation=state))
-        options.log('harness_model_request', {'mode': mode.value, 'turn': turn, 'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools),
-                    **({'coordinate_space': 'world', 'coordinate_version': COORDINATE_VERSION} if options.coordinate_binding else {})})
+        reflex = None
+        if options.controller_assistance and handoffs and mode == Mode.INTERRUPT and handoffs.frame:
+            first = handoffs.frame.setdefault('first_harness_turn', turn)
+            reflex = combat_reflex(handoffs, state, tools, decisions=turn-first)
+        origin = {'origin': 'controller', 'reason': reflex[0], 'eligible_for_update': False} if reflex else {}
+        async def generate():
+            if reflex:
+                admit = getattr(config.model, 'admit_controller_action', None)
+                if admit: await admit(messages, tools)
+                _, name, args = reflex
+                handoffs.frame['reflex_turns'] = handoffs.frame.get('reflex_turns', 0) + 1
+                call = dict(id=f'controller_{handoffs.frame["id"]}_{turn}', type='function',
+                            function=dict(name=name, arguments=json.dumps(args)))
+                if options.coordinate_binding:
+                    from .model_coordinates import world_binding
+                    call['_coordinate_frame'] = world_binding(state)
+                return dict(message=dict(role='assistant', content=None, tool_calls=[call]))
+            options.log('harness_model_request', {'mode': mode.value, 'turn': turn,
+                        'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools),
+                        **({'coordinate_space': 'world', 'coordinate_version': COORDINATE_VERSION} if options.coordinate_binding else {})})
+            return await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
         try:
-            generate = lambda: config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
             reply = await manager.guard(generate, mode=mode, phase='generation') if manager else await generate()
         except InterruptRequested as interruption:
             discard = getattr(config.model, 'discard', None)
@@ -435,7 +462,7 @@ async def _run(options, payload, runtime):
             machine.mode, switches = runtime.mode, runtime.switches
             continue
         runtime.turns, runtime.pending_request = turn + 1, None
-        options.log('harness_model_response', {'mode': mode.value, 'turn': turn, 'reply': copy.deepcopy(reply),
+        options.log('harness_controller_action' if reflex else 'harness_model_response', {'mode': mode.value, 'turn': turn, **origin, 'reply': copy.deepcopy(reply),
                     **({'coordinate_space': 'world', 'coordinate_version': COORDINATE_VERSION} if options.coordinate_binding else {})})
         calls = validate_message(reply.get('message'))
         if not calls:
@@ -448,6 +475,32 @@ async def _run(options, payload, runtime):
                     session.pending.append(copy.deepcopy(reply['message']))
                 session.pending.append({'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)})
                 options.log('harness_model_output_error', {'mode': mode.value, 'turn': turn, 'error': feedback})
+                continue
+            if options.controller_assistance:
+                # Only the model's actual empty reply is a policy sample.
+                accept = getattr(config.model, 'accept', None)
+                if accept: accept()
+                reason = 'task_empty_reply'
+                options.log('harness_model_output_error', {'mode': mode.value, 'turn': turn,
+                    'error': {'code': 'invalid_model_output', 'message': 'Task finished without a tool call'}})
+                async def return_payload():
+                    if options.before_task_return: await options.before_task_return()
+                    note = getattr(config.model, 'empty_return_note', None)
+                    if note:
+                        return await note([*messages, reply['message']])
+                    task = source_context(runtime, Mode.TASK)
+                    return json.dumps(dict(kind='task_return', end_reason=reason,
+                                           contract=task.get('contract') if task else None), ensure_ascii=False)
+                try:
+                    payload = await manager.guard(return_payload, mode=mode, phase='generation') if manager else await return_payload()
+                    if manager and manager.check(mode):
+                        await manager._stop()
+                        raise InterruptRequested('dispatch')
+                except InterruptRequested as interrupted:
+                    await enter_interrupt(options, runtime, mode, interrupted, turn)
+                else:
+                    await controller_switch(options, runtime, mode, Mode.THINKING, payload, reason, turn)
+                machine.mode, switches = runtime.mode, runtime.switches
                 continue
             return {'reason': 'model_finished', 'mode': mode.value, 'turns': turn + 1,
                     'switches': switches, 'text': reply['message'].get('content'),
@@ -472,7 +525,8 @@ async def _run(options, payload, runtime):
                     raise HarnessError('duplicate_call_id', 'Use a new call ID; no action was executed')
                 seen.add(call['id'])
                 if call['function']['name'] not in {tool['name'] for tool in tools}:
-                    raise HarnessError('unknown_tool', 'Tool is not available in the current mode')
+                    available = ', '.join(tool['name'] for tool in tools)
+                    raise HarnessError('unknown_tool', f"{call['function']['name']!r} is unavailable in {mode.value}. Available tools: {available}")
                 try:
                     args = json.loads(call['function']['arguments'])
                     json.dumps(args, allow_nan=False)
@@ -493,7 +547,7 @@ async def _run(options, payload, runtime):
                     # Managed Interrupt returns use the controller's saved
                     # contract. Validate new Task entries before the final
                     # interrupt check so no await splits check from commit.
-                    if target == Mode.TASK and not (manager and mode == Mode.INTERRUPT):
+                    if target == Mode.TASK and not (handoffs and handoffs.frame and mode == Mode.INTERRUPT):
                         from .task_conditions import normalize_task_payload
                         try:
                             payload=await asyncio.to_thread(normalize_task_payload,payload,
@@ -503,31 +557,33 @@ async def _run(options, payload, runtime):
                         if manager and manager.check(mode):
                             await manager._stop()
                             raise InterruptRequested('dispatch')
-                    if manager and target == Mode.INTERRUPT:
-                        await manager._stop()
+                    if handoffs and target == Mode.INTERRUPT:
+                        if manager: await manager._stop()
                         fresh = await options.modes[Mode.INTERRUPT].observe() if options.modes[Mode.INTERRUPT].observe else {}
-                        payload = manager.enter(mode, fresh, phase='manual', payload=payload,
+                        payload = handoffs.enter(mode, fresh, phase='manual', payload=payload,
                                                 fallback_context=source_context(runtime, mode))
-                    elif manager and mode == Mode.INTERRUPT:
-                        await manager.poll()
+                    elif handoffs and handoffs.frame and mode == Mode.INTERRUPT:
+                        if manager: await manager.poll()
                         fresh = await config.observe() if config.observe else {}
-                        target, payload = manager.exit(target, payload, fresh)
+                        if reflex and any(d <= 14 for d, _ in nearby_threats(fresh)):
+                            raise HarnessError('interrupt_not_quiet', 'A hostile appeared before the controller return')
+                        target, payload = handoffs.exit(target, payload, fresh)
                     if mode == Mode.TASK and target == Mode.THINKING and options.before_task_return:
                         await options.before_task_return()
                         if manager and manager.check(mode):
                             await manager._stop()
                             raise InterruptRequested('dispatch')
-                    candidate = options.prepare_entry(Entry(mode, target, payload), 'model_handoff')
+                    candidate = options.prepare_entry(Entry(mode, target, payload), reflex[0] if reflex else 'model_handoff')
                     try: rendered = entry_messages(options.modes[target], candidate)
                     except Exception:
-                        if manager and target == Mode.INTERRUPT: manager.abort_entry()
+                        if handoffs and target == Mode.INTERRUPT: handoffs.abort_entry()
                         raise
                     entry, target_messages = candidate, rendered
                     result = {'call_id': call['id'], 'tool': 'switch_mode', 'status': 'succeeded',
                               'data': {'from': mode.value, 'to': target.value, 'delivered': True}}
                 else:
                     execute = lambda: config.execute(copy.deepcopy(call), args)
-                    accept = getattr(config.model, 'accept', None)
+                    accept = None if reflex else getattr(config.model, 'accept', None)
                     if manager:
                         result = await manager.guard(execute, mode=mode, phase='tool', on_start=accept)
                     else:
@@ -549,15 +605,19 @@ async def _run(options, payload, runtime):
             # A managed switch is committed without yielding after its final
             # event/quiet-window check; a new event cannot slip into this gap.
             if not (manager and entry): await checkpoint()
+            if reflex:
+                result.update(origin)
             binding = call.get('_coordinate_frame')
             if binding:
                 result['_coordinate_dimension'] = binding['dimension']
             session.memory.record(result, args if 'args' in locals() else None)
             batch.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
-            options.log('harness_tool_result', {'mode': mode.value, 'turn': turn, 'result': copy.deepcopy(result)})
+            if reflex and result['status'] != 'succeeded':
+                handoffs.frame['reflex_failures'] = handoffs.frame.get('reflex_failures', 0) + 1
+            options.log('harness_tool_result', {'mode': mode.value, 'turn': turn, **origin, 'result': copy.deepcopy(result)})
         session.pending = []
         session.history = [*session.history, batch][-options.history_turns:]
-        accept = getattr(config.model, 'accept', None)
+        accept = None if reflex else getattr(config.model, 'accept', None)
         if accept: accept()
         if interruption:
             await enter_interrupt(options, runtime, mode, interruption, turn)
@@ -573,9 +633,10 @@ async def _run(options, payload, runtime):
             machine.switch(entry.target)
             switches += 1
             runtime.mode, runtime.switches = machine.mode, switches
-            options.log('harness_transition', {'turn': turn, **entry.envelope()})
-            if manager and mode == Mode.INTERRUPT: manager.finish(entry.target)
+            options.log('harness_transition', {'turn': turn, **entry.envelope(), **origin})
+            if handoffs and handoffs.frame and mode == Mode.INTERRUPT: handoffs.finish(entry.target)
         if options.settled_action and action_started:
+            if handoffs and not manager: runtime.interrupt_state = handoffs.snapshot()
             await options.settled_action(runtime)
     return {'reason': 'turn_budget', 'mode': machine.mode.value, 'turns': options.max_turns,
             'switches': switches, 'text': None,

@@ -4,11 +4,12 @@ import pathfinder from 'mineflayer-pathfinder'
 import { Vec3 } from 'vec3'
 import { ActionError } from '../runtime/errors.ts'
 import type { MineflayerGame } from './mineflayer.ts'
+import { followRoute } from './navigation.ts'
 import { GoalVisibleBlock } from './block-goal.ts'
 import { intersectsPlayerCell } from './placement.ts'
 import { arrowSolution, crossbowState } from './ranged.ts'
 import { effects, itemPayload, vehicle } from './http-observe.ts'
-import { air, badArgs, isObject, name, number, pos, position, round, type Body } from './http-values.ts'
+import { air, badArgs, isObject, name, number, pos, position, registryName, round, type Body } from './http-values.ts'
 
 const { Goal, GoalNear, GoalNearXZ, GoalFollow } = pathfinder.goals
 const destinations = ['hand', 'off-hand', 'head', 'torso', 'legs', 'feet'] as const
@@ -57,15 +58,11 @@ export class AgentActions {
 
   async go(goal: InstanceType<typeof Goal>, signal: AbortSignal) {
     this.check(signal)
-    try { await this.bot.pathfinder.goto(goal) }
+    try { await followRoute(this.bot, goal, AbortSignal.any([signal, this.game.signal])) }
     catch (error) {
       this.check(signal)
-      const searchTimeout = error instanceof Error && error.name === 'Timeout'
-      // goto has settled, but a timed-out search can leave its partial route active.
-      if (searchTimeout) this.bot.pathfinder.setGoal(null)
-      throw new ActionError(searchTimeout ? 'timeout' : 'path_not_found',
-        error instanceof Error ? error.message : 'No route to the target',
-        searchTimeout ? { timeout_kind: 'path_search' } : undefined)
+      if (error instanceof ActionError) throw error
+      throw new ActionError('path_not_found', error instanceof Error ? error.message : 'No route to the target')
     }
     this.check(signal)
     if (!goal.isEnd(this.bot.entity.position.floored() as unknown as Parameters<typeof goal.isEnd>[0])) throw new ActionError('path_not_found', 'Path ended outside the goal')
@@ -180,7 +177,7 @@ export class AgentActions {
   }
 
   async equip(body: Body, signal: AbortSignal) {
-    const item = name(body.item, 'item'), slot = name(body.slot ?? 'hand', 'slot')
+    const item = registryName(name(body.item, 'item')), slot = name(body.slot ?? 'hand', 'slot')
     const destination = destinations.find(candidate => candidate === slot)
     if (!destination) throw badArgs('Unknown equipment slot')
     if (this.bot.inventory.slots[this.bot.getEquipmentDestSlot(destination)]?.name !== item) await this.game.equip(item, destination, signal)
@@ -189,7 +186,7 @@ export class AgentActions {
   }
 
   async place(body: Body, signal: AbortSignal) {
-    const item = name(body.item, 'item'), bot = this.bot
+    const item = registryName(name(body.item, 'item')), bot = this.bot
     const target = hasPosition(body) ? position(body).floored() : null
     if (!target) {
       bot.setControlState('sneak', true)
@@ -226,7 +223,7 @@ export class AgentActions {
   }
 
   async interact(body: Body, signal: AbortSignal) {
-    const bot = this.bot, item = body.item === undefined ? undefined : name(body.item, 'item')
+    const bot = this.bot, item = body.item === undefined ? undefined : registryName(name(body.item, 'item'))
     const target = body.entity_id === undefined ? undefined : this.entity(body.entity_id)
     if (target && hasPosition(body)) throw badArgs('Choose either coordinates or entity_id')
     const point = target ? undefined : position(body).floored()
@@ -271,7 +268,7 @@ export class AgentActions {
   }
 
   async craft(body: Body, signal: AbortSignal) {
-    const item = name(body.item, 'item'), count = number(body.count ?? 1, 'count', 1, 64), bot = this.bot
+    const item = registryName(name(body.item, 'item')), count = number(body.count ?? 1, 'count', 1, 64), bot = this.bot
     const type = bot.registry.itemsByName[item]
     if (!type) throw new ActionError('no_recipe', 'Unknown recipe output')
     let table: Vec3 | null = null
@@ -297,7 +294,7 @@ export class AgentActions {
   }
 
   async drop(body: Body, signal: AbortSignal) {
-    const nameValue = name(body.item, 'item'), count = number(body.count ?? 1, 'count', 1, 2304)
+    const nameValue = registryName(name(body.item, 'item')), count = number(body.count ?? 1, 'count', 1, 2304)
     const bot = this.bot, before = this.game.inventory()[nameValue] ?? 0
     const item = bot.inventory.items().find(item => item.name === nameValue)
     if (!item || before < count) throw new ActionError('missing_item', 'Not enough items to drop')
@@ -347,7 +344,7 @@ export class AgentActions {
   }
 
   async shoot(body: Body, signal: AbortSignal) {
-    const weapon = name(body.weapon ?? 'bow', 'weapon'), bot = this.bot
+    const weapon = registryName(name(body.weapon ?? 'bow', 'weapon')), bot = this.bot
     if (!['bow', 'crossbow', 'trident'].includes(weapon)) throw badArgs('weapon must be bow, crossbow, or trident')
     const charge = number(body.charge_ms ?? (weapon === 'bow' ? 1100 : 500), 'charge_ms', 1, 10000)
     this.aimPoint(body)
@@ -423,7 +420,7 @@ export class AgentActions {
   }
 
   async useItem(body: Body, signal: AbortSignal) {
-    const bot = this.bot, item = name(body.item, 'item'), source = body.source ?? 'hand'
+    const bot = this.bot, item = registryName(name(body.item, 'item')), source = body.source ?? 'hand'
     if (source !== 'hand' && source !== 'off-hand') throw badArgs('source must be hand or off-hand')
     const target = body.target
     if (target !== undefined && !isObject(target)) throw badArgs('target must be an object')

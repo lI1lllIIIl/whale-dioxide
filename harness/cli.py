@@ -9,7 +9,7 @@ import signal
 from .config import read_config
 from .game import GameClient, ROOT
 from .model import ChatModel
-from .runner import HarnessOptions, HarnessState, Mode, ModeOptions, run_harness
+from .runner import ControllerTransition, HarnessError, HarnessOptions, HarnessState, Mode, ModeOptions, SWITCH_PAYLOAD_MAX_CHARS, run_harness
 from .interrupts import configured_manager
 from .local_map import LOCAL_MAP_VERSION
 from .coordinates import coordinate_contract
@@ -22,6 +22,77 @@ def feedback(result, automatic_observation):
         value['data'] = ({'observation_in_current_state': True} if value['tool'] in ('observe', 'inspect_inventory')
                          else {'result': value['data'].get('result')})
     return value
+
+
+def manage_cli_tasks(options, runtime, goal):
+    from training.fragments import GameClock, TaskLifecycle, forced_task_return, task_return_note, task_return_note_messages
+    tasks = TaskLifecycle(GameClock(), goal=goal)
+    base_log, progress = options.log, options.progress
+
+    def log(kind, data):
+        if kind == 'harness_transition':
+            tasks.transition(data)
+        base_log(kind, data)
+
+    async def read_progress():
+        value = await progress()
+        tasks.latest_progress = value
+        tasks.progress_events(value.get('events', []))
+        return value
+
+    class Model:
+        def __init__(self, mode, inner):
+            self.mode, self.inner, self.candidate = mode, inner, None
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        async def admit_controller_action(self, messages, tools):
+            await tasks.observe(runtime.pending_request['observation'])
+
+        async def empty_return_note(self, messages, reason='task_empty_reply'):
+            messages = await task_return_note_messages(tasks, messages, reason)
+            if messages is None: return None
+            try:
+                reply = await self.inner.complete(messages, [])
+            except HarnessError as error:
+                if error.code not in ('generation_time_limit', 'generation_token_limit', 'invalid_model_output'): raise
+                return None
+            if reply['message'].get('tool_calls'): return None
+            note = task_return_note(reply['message'].get('content'))
+            payload = json.dumps(dict(note=note), ensure_ascii=False) if note else None
+            return payload if payload and len(payload) <= SWITCH_PAYLOAD_MAX_CHARS else None
+
+        async def complete(self, messages, tools):
+            if self.mode == Mode.TASK and tasks.current is None:
+                tasks.transition({'from': None, 'to': 'task', 'payload': runtime.sessions[self.mode].entry_payload})
+            await self.admit_controller_action(messages, tools)
+            reason = forced_task_return(tasks) if self.mode == Mode.TASK else None
+            if reason:
+                payload = await self.empty_return_note(messages, reason) if reason != 'task_death' else None
+                raise ControllerTransition(Mode.THINKING, payload, reason)
+            self.candidate = tasks.current if self.mode == Mode.TASK else None
+            return await self.inner.complete(await tasks.context(messages, self.mode, session=runtime.sessions[self.mode]), tools)
+
+        def accept(self):
+            if self.candidate is not None:
+                self.candidate['decisions'] += 1
+                self.candidate = None
+
+        def discard(self):
+            self.candidate = None
+
+    for mode, profile in options.modes.items():
+        profile.model = Model(mode, profile.model)
+    options.prepare_entry, options.log, options.progress = tasks.prepare_entry, log, read_progress
+    async def before_return():
+        value = await read_progress()
+        if value.get('reward') or value.get('events'): log('global_reward', value)
+        if tasks.pending_death:
+            await tasks.observe(await options.modes[Mode.TASK].observe())
+    options.before_task_return = before_return
+    if options.interrupts: options.interrupts.context = tasks.interrupt_context
+    return tasks
 
 
 async def run(config_path, payload, output):
@@ -78,8 +149,9 @@ async def run(config_path, payload, output):
                     max_turns=config['max_turns'], history_turns=config['history_turns'],
                     max_context_chars=config['max_context_chars'],
                     run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress,
-                    coordinate_binding=True)
+                    coordinate_binding=True, controller_assistance=config['controller_assistance'])
                 options.interrupts = configured_manager(game, config.get('interrupts'), log=log)
+                manage_cli_tasks(options, runtime, payload)
                 ending = await run_harness(options, payload, state=runtime)
                 final_progress = await game.progress(finalize=True)
                 if final_progress.get('reward') or final_progress.get('events'):

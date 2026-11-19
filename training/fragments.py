@@ -48,9 +48,10 @@ def forced_task_return(tasks):
     return tasks.hints.invalidated
 
 
-async def generate_task_return_note(tasks, options, runtime, policy, messages, reason, seed, max_time, log):
+async def task_return_note_messages(tasks, messages, reason):
     observation = tasks.latest_observation or {}
-    if (observation.get('alive') is False or observation.get('health', 1) <= 0
+    if ((tasks.current or {}).get('end_kind') == 'death'
+            or observation.get('alive') is False or observation.get('health', 1) <= 0
             or (tasks.latest_progress or {}).get('recovery')):
         return None
     messages = await tasks.context(messages, Mode.TASK)
@@ -59,6 +60,12 @@ async def generate_task_return_note(tasks, options, runtime, policy, messages, r
         'the next plan and missing from the final observation. Avoid copying results or claiming success. '
         'There are no tools. Reply with a JSON object containing only a note, or null.'))
     messages.append(dict(role='user', content=json.dumps(dict(kind='task_ended', end_reason=reason))))
+    return messages
+
+
+async def generate_task_return_note(tasks, options, runtime, policy, messages, reason, seed, max_time, log):
+    messages = await task_return_note_messages(tasks, messages, reason)
+    if messages is None: return None
     if options.coordinate_binding:
         _, messages = model_request(messages, log=log, mode=Mode.TASK.value,
             turn=runtime.turns, identifiers=runtime.identifiers)
@@ -267,11 +274,16 @@ class TaskLifecycle:
                         normal_return=source == 'task' and reason == 'model_handoff')
             # A model's outcome label is not environment-verified success.
 
+    def budget_exhausted(self, task):
+        return (task['decisions'] >= task['max_decisions'] or
+                self.clock.now() - task['started_game_seconds'] >= task['max_seconds'])
+
     def expired(self):
         task = self.current
-        return bool(task and task['status'] == 'active' and
-            (task['decisions'] >= task['max_decisions'] or
-             self.clock.now() - task['started_game_seconds'] >= task['max_seconds']))
+        return bool(task and task['status'] == 'active' and self.budget_exhausted(task))
+
+    def interrupt_context(self):
+        return {**self.current, 'budget_expired': self.budget_exhausted(self.current)} if self.current else None
 
     def prepare_entry(self, entry, reason):
         """Keep raw execution evidence in records, outside the planning handoff."""
@@ -396,6 +408,13 @@ class FragmentCollector:
             def __init__(self, mode): self.mode = mode
             async def complete(self, messages, tools):
                 return await owner.complete(self.mode, messages, tools)
+            async def admit_controller_action(self, messages, tools):
+                await owner.admit_decision(self.mode, messages, tools)
+            async def empty_return_note(self, messages):
+                if owner.stop(): return None
+                return await generate_task_return_note(owner.tasks, owner.options, owner.runtime,
+                    owner.policies[self.mode], messages, 'task_empty_reply', owner.seed+owner.sample_index,
+                    owner.generation_budget(), owner.base_log)
             def accept(self): owner.accept_candidate()
             def discard(self): owner.discard_candidate()
 
@@ -594,7 +613,7 @@ class FragmentCollector:
     async def _task_context(self, messages):
         return await self.tasks.context(messages, self.runtime.mode, session=self.runtime.sessions.get(self.runtime.mode))
 
-    async def complete(self, mode, messages, tools):
+    async def admit_decision(self, mode, messages, tools):
         if self.mode == Mode.THINKING and self.behavior_versions != {m.value:p.version for m,p in self.policies.items()}:
             raise ValueError('Thinking collection behavior versions changed before segment scoring')
         self.observation = copy.deepcopy(self.runtime.pending_request['observation'])
@@ -632,6 +651,10 @@ class FragmentCollector:
                 raise WorldBoundary(self.stop_reason)
         elif self.world_done:
             raise WorldBoundary(self.stop_reason)
+
+    async def complete(self, mode, messages, tools):
+        await self.admit_decision(mode, messages, tools)
+        task = self.tasks.current
         policy = self.policies[mode]
         if not self.runtime.pending_request.get('bootstrap_ready'):
             messages = await self._task_context(messages)
@@ -666,7 +689,7 @@ class FragmentCollector:
             raise WorldBoundary(stop)
         if mode == Mode.TASK and task:
             task['decisions'] += 1
-        error = output_error(sample)
+        error = output_error(sample, allow_text=self.options.controller_assistance and mode == Mode.TASK)
         empty_limit = (error is not None and error.code in ('generation_time_limit','generation_token_limit')
                        and sample.get('completion_ids') == [])
         if mode == self.mode and not empty_limit:

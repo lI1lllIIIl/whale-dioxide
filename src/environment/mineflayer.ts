@@ -1,3 +1,5 @@
+import { followRoute } from './navigation.ts'
+import { registryName } from './http-values.ts'
 import { ItemTags } from './item-components.ts'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -272,6 +274,7 @@ export class MineflayerGame implements GamePort {
 
   findBlocks(name: string, radius: number, limit: number) {
     this.signal.throwIfAborted()
+    name = registryName(name)
     const type = this.bot.registry.blocksByName[name]
     if (!type) throw new ActionError('unknown_block', `Block is not in the negotiated registry: ${name}`)
     const positions = this.bot.findBlocks({ matching: type.id, maxDistance: Math.min(radius, this.radius), count: limit })
@@ -287,7 +290,7 @@ export class MineflayerGame implements GamePort {
     if (distance(position, this.bot.entity.position) > 32) throw new ActionError('target_too_far', 'Navigation is limited to 32 blocks per call')
     const goal = new pathfinderPlugin.goals.GoalNear(position.x, position.y, position.z, range)
     this.log('navigation_started', { position, range })
-    await this.bot.pathfinder.goto(goal)
+    await followRoute(this.bot, goal, AbortSignal.any([signal, this.signal]))
     this.check(signal)
     if (distance(position, this.bot.entity.position.floored()) > range) throw new ActionError('goal_not_reached', 'Path ended outside the requested goal')
     return { position: plain(this.bot.entity.position) }
@@ -584,8 +587,9 @@ export class MineflayerGame implements GamePort {
           const goal = new pathfinderPlugin.goals.GoalFollow(drop, 1)
           this.log('navigation_started', { position: plain(drop.position.floored()), range: 1,
             entity_id: drop.id, purpose: 'pickup_approach' })
-          await bot.pathfinder.goto(goal)
+          await followRoute(bot, goal, AbortSignal.any([signal, this.signal]), pickedUp)
           this.check(signal)
+          if (pickedUp()) return
           if (!goal.isEnd(bot.entity.position.floored() as unknown as Parameters<typeof goal.isEnd>[0])) {
             throw new ActionError('goal_not_reached', 'Path ended outside the current drop approach')
           }

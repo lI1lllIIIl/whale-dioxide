@@ -163,6 +163,46 @@ def score(episodes, policy):
     validate_group(episodes, len(episodes), algorithm='ppo')
 
 
+def realized_returns(episode, gamma):
+    remaining = episode['continuation']['reward']
+    returns = []
+    for step in reversed(episode['steps']):
+        remaining = step['transition']['reward'] + gamma * remaining
+        returns.append(remaining)
+    return returns[::-1]
+
+
+def calibrate_critic(policy, episodes, gamma):
+    """Fit the fresh linear head on pre-decision features and observed returns."""
+    import numpy as np
+    import torch
+    features, targets = [], []
+    def capture(module, inputs):
+        features.append(inputs[0].detach().reshape(-1).cpu().double())
+    with policy.value_head.register_forward_pre_hook(capture):
+        for episode in episodes:
+            targets.extend(realized_returns(episode, gamma))
+            for step in episode['steps']:
+                policy.value(step['sample']['prompt_ids'])
+    x = torch.stack(features)
+    y = torch.tensor(targets, dtype=x.dtype)
+    center = x.mean(0)
+    centered = x - center
+    width = x.shape[1]
+    # Dual ridge with kernel scaled by feature width and an unpenalized intercept.
+    kernel = (centered @ centered.T) / width
+    kernel.diagonal().add_(1.)
+    dual = torch.from_numpy(np.linalg.solve(kernel.numpy(), (y-y.mean()).numpy()))
+    weights = centered.T @ dual / width
+    bias = y.mean() - center @ weights
+    with torch.no_grad():
+        policy.value_head.weight.copy_(weights.unsqueeze(0))
+        policy.value_head.bias.copy_(bias.reshape(1))
+    return dict(worlds=sorted({e['world_id'] for e in episodes}), decisions=len(y),
+                method='linear-ridge', normalized_kernel_ridge=1., target_mean=float(y.mean()),
+                zero_head_mse=float(y.square().mean()), fitted_mse=float((x@weights+bias-y).square().mean()))
+
+
 def write(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2)+'\n')
 
@@ -173,10 +213,21 @@ def main():
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('rollouts', nargs='+', type=Path)
+    parser.add_argument('--calibrate-critic-from', nargs='+', type=Path, metavar='ROLLOUT',
+        help='Warm-start the Task actor, fit a fresh critic on these separate worlds and start a new optimizer.')
     args = parser.parse_args()
     directory = local_path(args.checkpoint)
     identity, checkpoint = checkpoint_identity(directory)
     episodes = replay(args.rollouts, identity)
+    calibration = None
+    if args.calibrate_critic_from:
+        if args.command != 'train':
+            parser.error('--calibrate-critic-from requires train')
+        calibration = replay(args.calibrate_critic_from, identity)
+        if {e['world_id'] for e in episodes} & {e['world_id'] for e in calibration}:
+            parser.error('Critic calibration and Task PPO must use separate worlds')
+        if episodes[0]['interface_sha256'] != calibration[0]['interface_sha256']:
+            parser.error('Critic calibration and Task PPO interfaces differ')
     args.output.mkdir(exist_ok=False)
     config = checkpoint['config']
     algorithm = dict(config['algorithm'], gamma=1., gae_lambda=.95)
@@ -190,19 +241,37 @@ def main():
         return
 
     import torch
-    if digest(directory/'optimizer.pt') != checkpoint['artifacts_sha256']['optimizer.pt']:
+    if calibration is None and digest(directory/'optimizer.pt') != checkpoint['artifacts_sha256']['optimizer.pt']:
         raise ValueError('Task checkpoint optimizer differs')
     policy = HFPolicy(config['policy'], config['seed'], trainable=True, with_value_head=True, enable_thinking=True)
-    policy.load_training_adapter(directory/'adapter')
+    policy.load_training_adapter(directory/'adapter', restore_critic=calibration is None)
     verify_policy(policy, identity)
     optimizer = torch.optim.AdamW(trainable_parameters(policy), lr=config['optimizer']['learning_rate'])
-    optimizer.load_state_dict(torch.load(directory/'optimizer.pt', map_location='cpu', weights_only=True))
+    if calibration is None:
+        optimizer.load_state_dict(torch.load(directory/'optimizer.pt', map_location='cpu', weights_only=True))
+    else:
+        config['training_initialization'] = dict(actor=identity['actor_sha256'], actor_version=policy.version,
+            critic='fresh_calibrated', optimizer='fresh')
+        policy.metadata['training_initialization'] = config['training_initialization']
+        calibration_metrics = calibrate_critic(policy, calibration, algorithm['gamma'])
+        write(args.output/'critic-calibration.json', calibration_metrics)
     score(episodes, policy)
+    if calibration is not None:
+        pairs = [(step['sample']['old_value'], target) for e in episodes
+                 for step, target in zip(e['steps'], realized_returns(e, algorithm['gamma']), strict=True)]
+        calibration_metrics['ppo_worlds'] = dict(worlds=sorted({e['world_id'] for e in episodes}),
+            decisions=len(pairs), zero_head_mse=sum(target**2 for _, target in pairs)/len(pairs),
+            calibrated_mse=sum((value-target)**2 for value, target in pairs)/len(pairs))
+        write(args.output/'critic-calibration.json', calibration_metrics)
     write(args.output/'episodes.json', episodes)
     write(args.output/'ppo-targets.json', [dict(world_id=e['world_id'], task_id=e['task_id'],
           **ppo_targets(e, algorithm)) for e in episodes])
+    if calibration is not None:
+        optimizer.register_step_post_hook(lambda *_: print(json.dumps(
+            dict(phase='task_optimizer_step', completed=policy.version-identity['policy_version']+1)), flush=True))
+    update_timeout = config.get('update_timeout_seconds', config['max_run_seconds'])
     update = update_group(policy, optimizer, episodes, config['optimizer'],
-        time.monotonic()+config['max_run_seconds'], algorithm, seed=config['seed'])
+        time.monotonic()+update_timeout, algorithm, seed=config['seed'])
     write(args.output/'result.json', update)
     save_checkpoint(args.output, policy, optimizer, config, episodes[0]['interface_sha256'], checkpoint['next_group']+1)
 

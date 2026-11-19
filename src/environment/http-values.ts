@@ -28,3 +28,5 @@ export function name(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) throw badArgs(`${field} must be a non-empty string`)
   return value
 }
+
+export const registryName = (value: string) => value.replace(/^minecraft:/, '')

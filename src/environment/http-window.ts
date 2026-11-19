@@ -3,7 +3,7 @@ import { ActionError, failure } from '../runtime/errors.ts'
 import { itemKey, moveSlots, transferTargets } from './inventory.ts'
 import { AgentActions, hasPosition } from './http-actions.ts'
 import { itemPayload } from './http-observe.ts'
-import { badArgs, isObject, name, number, position, type Body } from './http-values.ts'
+import { badArgs, isObject, name, number, position, registryName, type Body } from './http-values.ts'
 
 type Window = NonNullable<Bot['currentWindow']>
 type Item = NonNullable<Window['slots'][number]>
@@ -145,7 +145,7 @@ async function apply(actions: AgentActions, window: Window, op: Body, signal: Ab
     return { op: 'select', option, times }
   }
   if (op.op !== 'put' && op.op !== 'take') throw badArgs('Expected put, take, select or text')
-  const put = op.op === 'put', item = put || op.item !== undefined ? name(op.item, 'item') : undefined
+  const put = op.op === 'put', item = put || op.item !== undefined ? registryName(name(op.item, 'item')) : undefined
   const count = number(op.count ?? 1, 'count', 1, 2304)
   const selector = put ? op.to : op.from
   if (selector !== undefined && typeof selector !== 'string') throw badArgs('Section name must be a string')
