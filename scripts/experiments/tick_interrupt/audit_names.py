@@ -30,7 +30,8 @@ def check(paths,actions,melee_only=False):
             for m in sorted(mobs,key=lambda m:(math.dist(m['pos'],[position[a] for a in 'xyz']),m['id'])):
                 nearest.setdefault(m['slot'],m['id'])
             valid={m['slot'] for m in mobs if nearest[m['slot']]==m['id'] and (not melee_only or m['can_melee'])}
-            assert sum(1<<(n-1) for n in valid)==(s['slots'] & ((1<<24)-1))
+            combat=s['slots'][0] if isinstance(s['slots'],list) else s['slots']
+            assert sum(1<<(n-1) for n in valid)==(combat & ((1<<24)-1))
             prev=now;peak=max(peak,len(now));collisions+=len(now)>len(nearest)
             near=Counter(m['slot'] for m in mobs if math.dist(m['pos'],[position[a] for a in 'xyz'])<=3)
             close_collisions+=any(v>1 for v in near.values())

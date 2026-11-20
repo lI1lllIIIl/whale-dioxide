@@ -97,7 +97,7 @@ def build_scenes(rt,stage):
     return scenes
 
 
-def collect(rt,policy,path,index,horizon,version,scene,seed):
+def collect(rt,policy,path,index,horizon,version,scene,seed,*,evaluation=False):
     # Remove earlier encounter participants before a new client starts tracking entities.
     rt.barrier(['kill @e[type=!minecraft:player]'])
     for _ in range(15):
@@ -105,7 +105,7 @@ def collect(rt,policy,path,index,horizon,version,scene,seed):
             break
         time.sleep(.15)
     else:raise RuntimeError('Previous encounter mob still present')
-    return episode(rt,policy,path,index,horizon,version,scene=scene,seed=seed)
+    return episode(rt,policy,path,index,horizon,version,scene=scene,seed=seed,evaluation=evaluation)
 
 
 def run(out):
@@ -137,7 +137,7 @@ def run(out):
                 seed=42000+100*v+layout
                 idx=100*v+{'before':0,'train':10,'after':20}[group]+j
                 data,stats=collect(rt,policy,folder/f'{group}-{j}',idx,EVAL_TICKS if evaluation else TRAIN_TICKS,
-                                   version,scenes[layout],seed)
+                                   version,scenes[layout],seed,evaluation=evaluation)
                 r['episodes'].setdefault(group,[]).append(stats)
                 atomic_json(out/'result.json',result)
                 return data

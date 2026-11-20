@@ -4,7 +4,6 @@ import asyncio
 from functools import partial
 import json
 from pathlib import Path
-import random
 
 import torch
 
@@ -20,13 +19,12 @@ async def handle_world(reader, writer, *, policy, version):
 
     try:
         world = json.loads(await reader.readline())
-        rng = random.Random(world['seed'])
         await send(dict(actions=policy.actions, version=version, foodPriority=FOOD,
                         stoneNames=sorted(STONE), palette={i: character(n) for i, n in world['registry']}))
         while line := await reader.readline():
             frame = json.loads(line)
             ids, slots = policy.encode(frame['observation'], frame['history'])
-            choice = policy.decide(ids, slots, rng)
+            choice = policy.decide(ids, slots)
             await send(dict(tick=frame['tick'], action=policy.actions[choice['a']], input_tokens=len(ids)))
     except ConnectionError:
         pass

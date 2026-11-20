@@ -1,19 +1,16 @@
 import net from 'node:net'
 import readline from 'node:readline'
-import { buildingStack } from './blocks.mjs'
+import { blockController, dirs } from './blocks.mjs'
 import { bowObservation, shieldController, moveFacing } from './shield.mjs'
 import { Vec3 } from 'vec3'
-import { intersectsPlayerCell } from '../../../src/environment/placement.ts'
 import { foodController } from './eating.mjs'
 import { EntityNames } from './names.mjs'
 import { entities } from '../../../src/environment/http-observe.ts'
 
 export function tickController(bot) {
  const clock=()=>Number(process.hrtime.bigint())/1e6
-const dirs = { 东: [1,0], 西: [-1,0], 南: [0,1], 北: [0,-1] }
-const faces = [new Vec3(0,1,0),new Vec3(0,-1,0),new Vec3(1,0,0),new Vec3(-1,0,0),new Vec3(0,0,1),new Vec3(0,0,-1)]
 
- let creeperPrimed,ticks=0,current=null,hist,palette,actions,food,stones,shield,bow,names,pendingPlace=false
+ let creeperPrimed,ticks=0,current=null,hist,palette,actions,food,stones,shield,bow,names,blocks
  let running=false,dispatched=0,pending=null,dist={},choices={},firstFrame,lastFailure=null,sock,version,dead=false
  let latencySum=0, missed=0
 function canMelee(entity){
@@ -59,7 +56,7 @@ function observe(tick=false){
         targets.get(mob.slot)===mob.id && bow.aim(bot.entities[mob.id]))
     }
   }
-  return {observation:{...(bowState && {bow_state:bowState}),position:point(p.toArray()),local_map:{radius:4,origin:origin.toArray(),layers},nearby_entities:mobs,...(shield && {shield_state:shield.state()}),...(food && {food_state:food.state()})},targets}
+  return {observation:{block_mask:blocks.mask(origin),...(bowState && {bow_state:bowState}),position:point(p.toArray()),local_map:{radius:4,origin:origin.toArray(),layers},nearby_entities:mobs,...(shield && {shield_state:shield.state()}),...(food && {food_state:food.state()})},targets}
 }
 
 function dispatch(a){
@@ -101,39 +98,7 @@ function dispatch(a){
     bow?.cancel()
     bot.setQuickBarSlot(0);bot.attack(e);return 'attack_sent'
   }
-  const [,op,d,h]=/^<([挖放])([东西南北])([+-]\d)>$/.exec(a)
-  const [dx,dz]=dirs[d]
-  const pos=current.origin.offset(dx,Number(h),dz)
-  const block=bot.blockAt(pos)
-  if(op==='挖'){
-    if(!block || block.boundingBox==='empty' || !bot.canDigBlock(block))return 'no_diggable_block'
-    if(bot.targetDigBlock?.position.equals(pos))return 'continued_dig'
-    if(bot.targetDigBlock)bot.stopDigging()
-    shield?.lower()
-    food?.interrupt()
-    bow?.cancel()
-    bot.setQuickBarSlot(0)
-    bot.dig(block,'ignore').catch(()=>{})
-    return 'dig_started'
-  }
-  if(!block || block.boundingBox!=='empty' || pendingPlace || intersectsPlayerCell(pos,bot.entity))return 'place_unavailable'
-  const face=faces.find(f=>bot.blockAt(pos.minus(f))?.boundingBox==='block')
-  const stack=buildingStack(bot.inventory.items(),stones)
-  if(!face || !stack)return 'no_support_or_item'
-  const first=bot.QUICK_BAR_START
-  if(stack.slot < first || stack.slot >= first+9){
-    pendingPlace=true
-    bot.moveSlotItem(stack.slot,first+1).catch(()=>{}).finally(()=>{pendingPlace=false})
-    return 'staging_block'
-  }
-  shield?.lower()
-  food?.interrupt()
-  if(bot.targetDigBlock)bot.stopDigging()
-  bow?.cancel()
-  bot.setQuickBarSlot(stack.slot-first);pendingPlace=true
-  bot._placeBlockWithOptions(bot.blockAt(pos.minus(face)),face,{forceLook:'ignore',swingArm:'right'})
-    .catch(()=>{}).finally(()=>{pendingPlace=false})
-  return 'place_sent'
+  return blocks.dispatch(a,current.origin)
 }
 
  function settle(){
@@ -164,6 +129,7 @@ function dispatch(a){
    sock.once('error',reject);sock.once('connect',()=>sock.write(JSON.stringify({seed,registry:bot.registry.blocksArray.map(b=>[b.id,b.name])})+'\n'));lines.once('line',l=>resolve(JSON.parse(l)))
   })
   ;({actions,palette,version}=config);stones=new Set(config.stoneNames)
+  blocks=blockController(bot,actions,stones,()=>{shield?.lower();food?.interrupt();bow?.cancel()})
   if(actions.includes('<举盾>'))shield??=shieldController(bot)
   if(actions.includes('<吃>'))food??=foodController(bot,config.foodPriority)
   if(actions.includes('<射01>')){const api=await import('./bow.mjs');creeperPrimed=api.creeperPrimed;bow??=api.bowController(bot)}
