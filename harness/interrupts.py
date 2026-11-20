@@ -48,6 +48,7 @@ class InterruptManager:
         self.monitor = None
         self.paused = False
         self.last_event_seq = 0
+        self.replan_grace_until = 0.0
 
     def register(self, name, matches, *, priority=0):
         if not isinstance(name, str) or not name or not callable(matches) or type(priority) is not int:
@@ -75,7 +76,7 @@ class InterruptManager:
                 break
         else:
             target.append(item)
-        if not self.frame: self.wake.set()
+        if not self.frame and self.clock() >= self.replan_grace_until: self.wake.set()
         self.log('interrupt_event', copy.deepcopy(item))
         return True
 
@@ -94,6 +95,8 @@ class InterruptManager:
         try:
             while True:
                 await self.poll()
+                if self.pending and self.replan_grace_until and self.clock() >= self.replan_grace_until:
+                    self.wake.set()
                 await asyncio.sleep(self.poll_seconds)
         except asyncio.CancelledError:
             raise
@@ -115,8 +118,20 @@ class InterruptManager:
             except asyncio.CancelledError: pass
             self.monitor = None
 
+    def grant_replan_grace(self, seconds):
+        self.replan_grace_until = self.clock() + seconds
+        self.wake.clear()
+
+    def finish_replan(self):
+        if self.clock() < self.replan_grace_until:
+            self.pending.clear()
+            self.wake.clear()
+        self.replan_grace_until = 0.0
+
     def check(self, mode):
         if self.failure: raise self.failure
+        if Mode(mode) == Mode.THINKING and self.clock() < self.replan_grace_until:
+            return False
         return bool(self.pending and Mode(mode) != Mode.INTERRUPT)
 
     async def suspend(self):
@@ -222,7 +237,17 @@ class InterruptManager:
     def exit(self, target, report, observation):
         if not self.frame: raise HarnessError('interrupt_missing_context', 'No suspended interrupt context')
         if self.failure: raise self.failure
-        if self.clock()-self.last_event < self.quiet_seconds:
+        entry_death = (self.frame.get('entry_observation') or {}).get('last_death')
+        cur_death = observation.get('last_death') if isinstance(observation, dict) else None
+        died_since_entry = bool(cur_death and cur_death != entry_death)
+        death_t = cur_death.get('t') if isinstance(cur_death, dict) else None
+        post_death_event = any(
+            isinstance((item.get('event') or {}).get('t'), (int, float)) and item['event']['t'] > death_t
+            for item in self.frame.get('events', [])
+        ) if isinstance(death_t, (int, float)) else True
+        quiet_bypass = (died_since_entry and not post_death_event and isinstance(observation, dict)
+                        and observation.get('alive') is not False and observation.get('health', 1) > 0)
+        if self.clock()-self.last_event < self.quiet_seconds and not quiet_bypass:
             raise HarnessError('interrupt_not_quiet', 'Recent combat events: remain in interrupt and observe or act')
         target = Mode(target)
         if target not in (Mode.TASK, Mode.THINKING): raise HarnessError('invalid_arguments', 'Return to task or thinking')
@@ -254,7 +279,7 @@ class InterruptManager:
     def snapshot(self, *, diagnostic=False):
         if self.failure and not diagnostic: raise self.failure
         return copy.deepcopy(dict(version=1, cursor=self.cursor, epoch=self.epoch, last_event_seq=self.last_event_seq,
-            pending=self.pending, frame=self.frame,
+            pending=self.pending, frame=self.frame, replan_remaining=max(0., self.replan_grace_until-self.clock()),
             **({'interrupt_elapsed': self.clock()-self.entered_at} if self.frame else {}),
             failure=dict(code=getattr(self.failure, 'code', 'monitor_failure'), message=str(self.failure)) if self.failure else None,
             quiet_remaining=max(0., self.quiet_seconds-(self.clock()-self.last_event)) if self.last_event is not None else 0.))
@@ -268,7 +293,9 @@ class InterruptManager:
         self.entered_at = self.clock()-value.get('interrupt_elapsed', 0.) if self.frame else None
         self.last_event = self.clock()-(self.quiet_seconds-value['quiet_remaining'])
         self.wake.clear()
-        if self.pending: self.wake.set()
+        remaining = value.get("replan_remaining", 0.)
+        self.replan_grace_until = self.clock() + remaining if remaining else 0.
+        if self.pending and not remaining: self.wake.set()
 
 
 def settings(value):

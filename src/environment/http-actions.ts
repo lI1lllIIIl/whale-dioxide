@@ -5,6 +5,7 @@ import { Vec3 } from 'vec3'
 import { ActionError } from '../runtime/errors.ts'
 import type { MineflayerGame } from './mineflayer.ts'
 import { followRoute } from './navigation.ts'
+import { clearCollectionObstructions, CollectionWarnings } from './collection-dig.ts'
 import { GoalVisibleBlock } from './block-goal.ts'
 import { intersectsPlayerCell } from './placement.ts'
 import { arrowSolution, crossbowState } from './ranged.ts'
@@ -72,11 +73,22 @@ export class AgentActions {
     this.check(signal)
     const block = this.bot.blockAt(point)
     if (!block) throw new ActionError('not_loaded', 'The target chunk is not loaded')
-    const goal = GoalVisibleBlock.forBot(this.bot, point)
-    if (!goal.visibleFrom(this.bot.entity.position)) await this.go(goal, signal)
+    const target = point.floored()
+    const goal = GoalVisibleBlock.forBot(this.bot, target)
+    if (!goal.visibleFrom(this.bot.entity.position)) {
+      try {
+        await this.go(goal, signal)
+      } catch (error) {
+        if (!(error instanceof ActionError && error.code === 'path_not_found' && !block.name?.endsWith('_leaves'))) throw error
+        const leaves = Array.from(goal.faceHits(this.bot.entity.position), hit => this.bot.blockAt(hit.block.position))
+        if (!leaves.some(leaf => leaf?.name.endsWith('_leaves'))) throw error
+        await clearCollectionObstructions(this.game, target, block.name, signal, new CollectionWarnings(), true)
+        if (!goal.visibleFrom(this.bot.entity.position)) throw error
+      }
+    }
     this.check(signal)
     if (!goal.visibleFrom(this.bot.entity.position)) throw new ActionError('out_of_reach', 'No target face is visible within reach')
-    return this.game.blockInReach(point.floored())
+    return this.game.blockInReach(target)
   }
 
   async approachEntity(target: Entity, signal: AbortSignal) {

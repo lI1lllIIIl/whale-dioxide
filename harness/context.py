@@ -30,6 +30,20 @@ def collection_warning_facts(warnings):
     return {'warnings': list(first.values()), 'other_warning_locations': len(warnings) - len(first)}
 
 
+def compact_collection_feedback(payload):
+    # The game and harness logs retain the full per-candidate navigation
+    # samples. History needs each target, its outcome and any partial effects.
+    for result in ((payload.get('data') or {}).get('result'),
+                   (payload.get('error') or {}).get('details')):
+        if not isinstance(result, dict):
+            continue
+        for candidate in result.get('candidate_failures', []):
+            details = {key: value for key, value in candidate.pop('details', {}).items()
+                       if key in ('dug', 'gained', 'incomplete_stage', 'timeout_kind', 'action_status')}
+            if details:
+                candidate['details'] = details
+
+
 def compact_turn(turn, fresh_observation=True):
     result = copy.deepcopy(turn)
     for message in result:
@@ -49,11 +63,14 @@ def compact_turn(turn, fresh_observation=True):
                 payload = {'goal': payload['goal']}
             elif payload.get('kind') == 'observation':
                 payload = {'kind': 'observation', 'superseded_by_current_state': True}
-        elif message['role'] == 'tool' and isinstance(payload.get('data'), dict):
-            if 'result' in payload['data']:
-                payload['data'] = {'result': payload['data']['result']}
-            if fresh_observation and payload.get('tool') in ('observe', 'inspect_inventory'):
-                payload['data'] = {'observation_in_current_state': True}
+        elif message['role'] == 'tool':
+            if payload.get('tool') == 'collect_blocks':
+                compact_collection_feedback(payload)
+            if isinstance(payload.get('data'), dict):
+                if 'result' in payload['data']:
+                    payload['data'] = {'result': payload['data']['result']}
+                if fresh_observation and payload.get('tool') in ('observe', 'inspect_inventory'):
+                    payload['data'] = {'observation_in_current_state': True}
         message['content'] = json.dumps(clean(payload), ensure_ascii=False, separators=(',', ':'))
     return result
 

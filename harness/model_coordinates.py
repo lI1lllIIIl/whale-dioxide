@@ -171,7 +171,7 @@ class DecisionCoordinates:
                 raise ValueError('Tool arguments must be an object')
             if any(key.startswith('_coordinate_') for key in call):
                 raise ValueError('Coordinate metadata is owned by the harness')
-            name = call['function']['name']
+            name = call['function']['name'].strip()
             native_args = json.loads(original['function']['arguments'])
             payload_chars = None
             if name == 'switch_mode':
@@ -182,6 +182,8 @@ class DecisionCoordinates:
                     payload_chars = len(json.dumps(native_payload, ensure_ascii=False, separators=(',', ':')))
                 if self.mode == 'thinking' and args.get('mode') == 'task' and args.get('payload') is None:
                     raise ValueError('Thinking to Task requires a task object with overall_goal and subgoal')
+                if self.mode != 'thinking' and args.get('mode') == 'thinking' and args.get('payload') in ('', 'None', 'null'):
+                    args['payload'] = None
                 if args.get('payload') is not None:
                     try:
                         payload = args['payload'] if isinstance(args['payload'], dict) else json.loads(args['payload'])

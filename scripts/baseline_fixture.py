@@ -70,7 +70,7 @@ def start():
     tmux('new-session', '-d', '-s', SESSION, '-c', str(ROOT),
          f'AIMC_INSTANCE={INSTANCE} AIMC_SERVER_PORT={PORT} AIMC_MINECRAFT_VERSION={VERSION} bash scripts/start-server.sh')
     try:
-        for _ in range(120):
+        for _ in range(2 * int(os.environ.get('AIMC_SERVER_START_SECONDS', '60'))):
             if not alive():
                 raise RuntimeError('Server exited during startup')
             if latest.exists() and latest.stat().st_mtime_ns != before and 'Done (' in latest.read_text():

@@ -784,3 +784,37 @@ test('a stationary route replans once after the old goto settles, then reports a
   t.mock.timers.tick(500)
   await assert.rejects(move, (e: unknown) => e instanceof ActionError && e.code === 'path_not_found' && (e.details as any).stalled)
 })
+
+test('block approach clears the obstructing leaf after path search fails', async () => {
+  const tree = collectionFixture()
+  const target = new Vec3(3, 65, 0)
+  tree.set(target, 'oak_log')
+  tree.set(new Vec3(1, 65, 0), 'oak_leaves')
+  const actions = new AgentActions(tree.game)
+  const reached = await actions.approachBlock(target, new AbortController().signal)
+  assert.equal(reached.name, 'oak_log')
+  assert.deepEqual(tree.digs, ['oak_leaves'])
+})
+
+test('stalled navigation releases nudge controls when the caller cancels', async t => {
+  const { actions, bot } = approachFixture(new Vec3(8, 64, 0))
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const route = deferredRoute(), nudged = deferredRoute(), controller = new AbortController()
+  const controls = new Map<string, boolean>()
+  bot.pathfinder.goto = () => route.promise
+  Object.assign(bot.pathfinder, { setGoal: () => route.reject(new Error('GoalChanged')) })
+  Object.assign(bot, { setControlState(name: string, active: boolean) {
+    controls.set(name, active)
+    if (active && name === 'left') nudged.resolve()
+  } })
+  const move = actions.approachBlock(new Vec3(8, 64, 0), controller.signal)
+  now = 3500
+  t.mock.timers.tick(500)
+  await nudged.promise
+  const reason = new ActionError('interrupted', 'stop')
+  controller.abort(reason)
+  await assert.rejects(move, error => error === reason)
+  assert.deepEqual([...controls.values()], [false, false, false])
+})

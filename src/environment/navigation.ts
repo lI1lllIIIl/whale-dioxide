@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type { Bot } from 'mineflayer'
 import { Vec3 } from 'vec3'
 import { ActionError } from '../runtime/errors.ts'
@@ -8,6 +9,7 @@ type Goal = Parameters<Bot['pathfinder']['goto']>[0]
 export async function followRoute(bot: Bot, goal: Goal, signal: AbortSignal, pickedUp?: () => boolean) {
   const current = () => new Vec3(bot.entity.position.x, bot.entity.position.y, bot.entity.position.z)
   let anchor = current(), lastMove = performance.now(), replanned = false
+  let nudges = 0
   for (;;) {
     signal.throwIfAborted()
     if (pickedUp?.()) return
@@ -23,8 +25,8 @@ export async function followRoute(bot: Bot, goal: Goal, signal: AbortSignal, pic
           lastMove = now
           replanned = false
         }
-        if (now - lastMove >= 8000) stop = 'stalled'
-        else if (!replanned && now - lastMove >= 3500) stop = 'replan'
+        if (now - lastMove >= (pickedUp ? 7000 : 8000)) stop = 'stalled'
+        else if (!replanned && now - lastMove >= (pickedUp ? 2200 : 3500)) stop = 'replan'
       }
       if (stop) cancel()
     }, pickedUp ? 150 : 500)
@@ -49,7 +51,21 @@ export async function followRoute(bot: Bot, goal: Goal, signal: AbortSignal, pic
     if (stop === 'pickup' || pickedUp?.()) return
     if (stop === 'stalled') throw new ActionError('path_not_found', 'No movement after replanning the route', { stalled: true })
     if (stop !== 'replan') return
-    // Reuse the configured pathfinder movements, including its hazard rules.
+    // The old goto has settled, so its cleanup cannot cancel the nudge or the new route.
+    if (nudges < 2 && typeof bot.setControlState === 'function') {
+      const controls = pickedUp ? ['jump', 'forward'] as const :
+        ['jump', 'forward', nudges % 2 === 0 ? 'left' : 'right'] as const
+      nudges++
+      try {
+        for (const control of controls) bot.setControlState(control, true)
+        await delay(450, undefined, { signal })
+      } catch (error) {
+        signal.throwIfAborted()
+        throw error
+      } finally {
+        for (const control of controls) bot.setControlState(control, false)
+      }
+    }
     replanned = true
   }
 }

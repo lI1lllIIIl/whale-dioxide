@@ -112,6 +112,9 @@ class HFPolicy:
                          'max_context_tokens': config['max_context_tokens'], 'max_new_tokens': config['max_new_tokens'],
                          'sampling': {key: config[key] for key in ['temperature', 'top_p', 'top_k']},
                          'kl_reference': 'frozen quantized base with adapters disabled'}
+        if trainable and config.get('offload_frozen_mlp'):
+            from .frozen_mlp import offload_frozen_mlp
+            self.metadata['offloaded_frozen_mlp_bytes'] = offload_frozen_mlp(self.model)
         self.metadata['value_head'] = {'enabled': with_value_head, 'alignment': 'pre-decision-v2',
             'trainable_parameters': sum(p.numel() for p in self.value_head.parameters() if p.requires_grad) if self.value_head is not None else 0}
         if adapter_dir is not None: self.load_evaluation_adapter(adapter_dir)

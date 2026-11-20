@@ -1,0 +1,1723 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rollout 回放</title>
+<style>
+  :root {
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --surface-subtle: #f4f5f7;
+    --border: #e6e8ec;
+    --border-strong: #d1d5db;
+    --text: #111827;
+    --text-secondary: #4b5563;
+    --text-muted: #8b92a1;
+    --accent: #111827;
+    --accent-soft: #f3f4f6;
+    --blue: #2563eb;
+    --blue-soft: #eff6ff;
+    --green: #16a34a;
+    --green-soft: #f0fdf4;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+    --radius: 10px;
+    --radius-sm: 6px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0c0e12;
+    --surface: #14171d;
+    --surface-subtle: #1c2029;
+    --border: #252a34;
+    --border-strong: #343b49;
+    --text: #f3f4f6;
+    --text-secondary: #b4bcc9;
+    --text-muted: #768091;
+    --accent: #f3f4f6;
+    --accent-soft: #222733;
+    --blue: #60a5fa;
+    --blue-soft: rgba(59, 130, 246, 0.14);
+    --green: #4ade80;
+    --green-soft: rgba(34, 197, 94, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --red: #f87171;
+    --red-soft: rgba(239, 68, 68, 0.14);
+    --purple: #a78bfa;
+    --purple-soft: rgba(139, 92, 246, 0.16);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font: 13.5px/1.55 var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .app {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+  .meta-line {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .meta-line code {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Buttons & Inputs */
+  .btn, select, input[type="search"] {
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 6px 10px;
+    outline: none;
+    transition: border-color 0.15s, background-color 0.15s;
+  }
+  .btn { cursor: pointer; user-select: none; }
+  .btn:hover, select:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
+  input[type="search"]:focus, select:focus { border-color: var(--text-muted); }
+
+  /* Segmented control */
+  .seg {
+    display: inline-flex;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  }
+
+  /* Surfaces */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  /* KPI Strip */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .kpi {
+    padding: 14px 18px;
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi:last-child { border-right: 0; }
+  .kpi-label { font-size: 12px; color: var(--text-muted); }
+  .kpi-val { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.2; }
+  .kpi-sub { font-size: 11.5px; color: var(--text-muted); }
+  .c-ok { color: var(--green); }
+  .c-bad { color: var(--red); }
+
+  /* Error Filter Strip */
+  .error-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+  }
+  .strip-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-right: 4px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 99px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+  .chip:hover { border-color: var(--border-strong); color: var(--text); }
+  .chip.active {
+    background: var(--red-soft);
+    border-color: var(--red);
+    color: var(--red);
+  }
+  .chip code { font-family: var(--mono); font-size: 11.5px; }
+  .chip .cnt { font-weight: 600; opacity: 0.85; }
+
+  /* Route / Trajectory Map */
+  .route-panel {
+    overflow: hidden;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .panel-title {
+    font-size: 13px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .dot-obs { background: var(--blue); }
+  .dot-try { background: var(--amber); }
+  .dot-fail { background: var(--red); }
+
+  .route-wrap {
+    position: relative;
+    height: 250px;
+    background: var(--bg);
+    overflow: hidden;
+  }
+  .route-wrap svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  .route-wrap svg:active { cursor: grabbing; }
+  .detail-head { position: sticky; top: 0; z-index: 2; background: var(--surface); }
+  .route-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .route-controls .btn {
+    padding: 3px 8px;
+    font-size: 12px;
+    line-height: 1.3;
+  }
+  .route-tip {
+    position: absolute;
+    pointer-events: none;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+    font-size: 11.5px;
+    font-family: var(--mono);
+    color: var(--text);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+    display: none;
+    white-space: nowrap;
+    z-index: 5;
+  }
+
+  /* Workspace Split */
+  .workspace {
+    display: grid;
+    grid-template-columns: 370px minmax(0, 1fr);
+    gap: 16px;
+    align-items: stretch;
+  }
+
+  /* Timeline Sidebar */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    height: 68vh;
+    min-height: 460px;
+    overflow: hidden;
+  }
+  .filter-bar {
+    padding: 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .filter-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .search-input {
+    width: 100%;
+  }
+  .list-count {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .timeline {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .turn {
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: background-color 0.12s, border-color 0.12s;
+  }
+  .turn:hover { background: var(--surface-subtle); }
+  .turn.selected {
+    background: var(--surface-subtle);
+    border-color: var(--border-strong);
+    box-shadow: inset 3px 0 0 var(--text);
+  }
+  .turn-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .turn-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .turn-id {
+    font-family: var(--mono);
+    font-weight: 600;
+    font-size: 12.5px;
+    color: var(--text);
+  }
+  .turn-time {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .turn-calls {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .turn-flags {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  /* Badges / Pills */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: var(--surface-subtle);
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+  }
+  .badge.thinking { background: var(--purple-soft); color: var(--purple); border-color: transparent; }
+  .badge.task { background: var(--blue-soft); color: var(--blue); border-color: transparent; }
+  .badge.interrupt { background: var(--red-soft); color: var(--red); border-color: transparent; }
+  .badge.ok { background: var(--green-soft); color: var(--green); border-color: transparent; }
+  .badge.bad { background: var(--red-soft); color: var(--red); border-color: transparent; }
+  .badge.warn { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
+
+  /* Detail Inspector */
+  .inspector {
+    height: 68vh;
+    min-height: 460px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+  }
+  .inspector-empty {
+    margin: auto;
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+  .detail-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    position: sticky;
+    top: 0;
+    background: var(--surface);
+    z-index: 2;
+  }
+  .detail-body {
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .sec-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    margin: 0 0 8px 0;
+  }
+
+  /* Vitals Grid */
+  .vitals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 8px;
+  }
+  .vital {
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+  .vital-k { font-size: 11px; color: var(--text-muted); }
+  .vital-v { font-size: 13px; font-weight: 600; font-family: var(--mono); margin-top: 2px; }
+
+  .inv-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .inv-item {
+    font-size: 11.5px;
+    font-family: var(--mono);
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+
+  /* Tool Call Cards */
+  .call-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .call-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    background: var(--bg);
+  }
+  .call-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .call-name {
+    font-family: var(--mono);
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .call-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .kv-grid {
+    margin-top: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    font-size: 12px;
+  }
+  .kv-pair {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+  }
+  .kv-k { color: var(--text-muted); font-family: var(--mono); }
+  .kv-v { color: var(--text); font-family: var(--mono); word-break: break-all; }
+
+  .error-box {
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 5px;
+    background: var(--red-soft);
+    color: var(--red);
+    font-size: 12px;
+    font-family: var(--mono);
+    word-break: break-word;
+  }
+
+  .prose-box {
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text);
+    max-height: 260px;
+    overflow: auto;
+  }
+  .map-layer { margin: 10px 0; overflow: auto; }
+  .map-layer b { display: block; margin-bottom: 4px; }
+  .map-layer pre { display: block; width: max-content; margin: 0; line-height: 1.75; letter-spacing: 2px; }
+  .map-target { background: var(--amber); color: #111; border-radius: 3px; font-weight: 700; }
+  .map-target.failed { background: var(--red); color: white; }
+  .overview-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; padding:12px; }
+  .overview-card { border:1px solid var(--border); border-radius:8px; padding:12px; min-width:0; }
+  .overview-card b { display:block; margin-bottom:5px; }
+  .overview-card div { color:var(--text-secondary); font-size:12px; overflow-wrap:anywhere; }
+  .overview-chart { padding:8px 14px 14px; }
+  .overview-chart svg { width:100%; height:100px; }
+  .role-track { display:flex; gap:2px; overflow-x:auto; padding:10px 14px 14px; }
+  .role-step { flex:0 0 9px; height:30px; border:0; border-radius:2px; cursor:pointer; }
+  .role-step.thinking { background:#8058d8; }
+  .role-step.task { background:var(--blue); }
+  .role-step.interrupt { background:var(--red); }
+  .role-step.selected { outline:2px solid var(--text); outline-offset:1px; }
+  .overview-note { padding:0 14px 12px; color:var(--text-secondary); font-size:12px; }
+
+  details {
+    margin-top: 8px;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-muted);
+    user-select: none;
+  }
+  summary:hover { color: var(--text); }
+  pre {
+    margin: 6px 0 0;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow: auto;
+    color: var(--text-secondary);
+  }
+
+  .empty-state {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12.5px;
+  }
+
+  @media (max-width: 960px) {
+    .app { padding: 14px; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi { border-bottom: 1px solid var(--border); }
+    .workspace { grid-template-columns: 1fr; }
+    .sidebar { height: 340px; min-height: 260px; }
+    .inspector { height: auto; min-height: 360px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div>
+      <div class="title-row">
+        <h1>Rollout 回放</h1>
+        <span id="run-badge" class="badge" style="display:none"></span>
+      </div>
+      <div id="source" class="meta-line"></div>
+    </div>
+    <div class="top-actions">
+      <label id="follow-wrap" class="meta-line" style="display:none;white-space:nowrap"><input id="follow-latest" type="checkbox" checked> 跟随最新</label>
+      <select id="experiment-select" class="btn" aria-label="选择实验" style="display:none;max-width:250px"></select>
+      <select id="run-select" class="btn" aria-label="选择运行" style="display:none;max-width:350px"></select>
+      <select id="compare-select" class="btn" aria-label="对比另一评测" style="display:none;max-width:200px"></select>
+      <button id="import-btn" class="btn" type="button">打开日志</button>
+      <input id="import-file" type="file" accept=".jsonl,.json" style="display:none">
+      <button id="theme-btn" class="btn" type="button" title="切换深浅色主题">深色</button>
+      <button id="export-html-btn" class="btn" type="button" title="保存当前完整报告为单文件 HTML">导出 HTML</button>
+      <button id="export-btn" class="btn" type="button" title="导出当前筛选结果">导出筛选</button>
+    </div>
+  </header>
+  <section id="experiment-overview" class="panel" style="display:none;margin:12px 0"></section>
+  <div id="playback-controls" class="filter-row" style="margin:8px 0"><button id="prev-step" class="btn" type="button">上一步</button>
+    <button id="play-step" class="btn" type="button">播放</button>
+    <button id="next-step" class="btn" type="button">下一步</button>
+    <input id="step-slider" type="range" min="0" max="0" value="0" style="flex:1" aria-label="回合进度">
+    <span id="step-label" class="list-count">—</span></div>
+
+  <section id="kpis" class="panel kpis"></section>
+
+  <section id="error-strip" class="panel error-strip" style="display:none"></section>
+
+  <section id="role-panel" class="panel" style="display:none;margin:12px 0"></section>
+
+  <section class="panel route-panel">
+    <div class="panel-head">
+      <div class="panel-title">
+        <span>世界轨迹</span>
+        <span id="route-stats" class="badge"></span>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="dot dot-obs"></span>观察位置</span>
+        <span class="legend-item"><span class="dot dot-try"></span>尝试目标</span>
+        <span class="legend-item"><span class="dot dot-fail"></span>失败目标</span>
+        <div class="route-controls">
+          <button id="zoom-in" class="btn" type="button" title="放大">+</button>
+          <button id="zoom-out" class="btn" type="button" title="缩小">−</button>
+          <button id="zoom-reset" class="btn" type="button">重置</button>
+        </div>
+      </div>
+    </div>
+    <div id="route" class="route-wrap">
+      <div id="route-tip" class="route-tip"></div>
+    </div>
+    <div id="height-profile" style="padding:8px 18px 14px"></div>
+  </section>
+
+  <section class="workspace">
+    <aside class="panel sidebar">
+      <div class="filter-bar">
+        <div class="filter-row">
+          <div class="seg" role="tablist" aria-label="状态筛选">
+            <button data-f="all" class="active" type="button">全部</button>
+            <button data-f="failed" type="button">失败</button>
+            <button data-f="switch" type="button">切换</button>
+          </div>
+          <select id="mode" aria-label="模式筛选">
+            <option value="all">全部模式</option>
+            <option value="thinking">thinking</option>
+            <option value="task">task</option>
+            <option value="interrupt">interrupt</option>
+          </select>
+        </div>
+        <div class="filter-row">
+          <input id="search" class="search-input" type="search" placeholder="搜索工具、错误码、模型输出或 #回合…">
+        </div>
+        <div class="filter-row">
+          <span id="list-count" class="list-count"></span>
+          <span class="list-count">↑ / ↓ 切换回合</span>
+        </div>
+      </div>
+      <div id="timeline" class="timeline"></div>
+    </aside>
+
+    <main id="detail" class="panel inspector">
+      <div class="inspector-empty">从左侧时间轴或上方轨迹图选择一个回合</div>
+    </main>
+  </section>
+</div>
+
+<script>
+let D = {"source":"live","kind":"preparing","status":"连接中","turns":[],"summary":{},"event_counts":{},"orphan_game_results":[]};
+
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (x) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[x]));
+
+const state = {
+  filter: 'all',
+  errorCode: null,
+  query: '',
+  selected: null,
+  zoom: 1,
+  panX: 0,
+  panY: 0,
+  theme: 'light'
+};
+
+/* Theme toggle */
+(function initTheme() {
+  const btn = $('#theme-btn');
+  const apply = (t) => {
+    state.theme = t;
+    document.documentElement.setAttribute('data-theme', t);
+    btn.textContent = t === 'dark' ? '浅色' : '深色';
+  };
+  btn.onclick = () => apply(state.theme === 'dark' ? 'light' : 'dark');
+  const saved = localStorage.getItem('rollout-theme');
+  apply(saved === 'dark' ? 'dark' : 'light');
+  btn.onclick = () => {
+    const next = state.theme === 'dark' ? 'light' : 'dark';
+    apply(next);
+    localStorage.setItem('rollout-theme', next);
+  };
+})();
+
+/* Header & KPIs */
+function renderHeader() {
+  $('#run-badge').style.display = 'none';
+  $('#error-strip').style.display = 'none';
+  const parts = [
+    `来源 <code>${esc(D.source)}</code>`,
+    `生成于 <code>${esc((D.generated_at || '').replace('T', ' ').slice(0, 19))}</code>`
+  ];
+  if (D.updated) parts.push(`日志更新 <code>${esc(new Date(D.updated * 1000).toLocaleString())}</code>`);
+  if (D.finished?.game_seconds != null) {
+    parts.push(`游戏用时 <code>${Number(D.finished.game_seconds).toFixed(1)}s</code>`);
+  }
+  $('#source').innerHTML = parts.join('<span>·</span>');
+
+  if (D.run_status === 'failed' || D.run_status === 'interrupted') {
+    const rb = $('#run-badge');
+    rb.style.display = 'inline-flex';
+    rb.className = 'badge bad';
+    rb.textContent = D.run_status === 'failed' ? '运行失败' : '运行中断';
+  } else if (D.run_status === 'running' || D.run_status === 'preparing' || D.kind === 'preparing') {
+    const rb = $('#run-badge');
+    rb.style.display = 'inline-flex';
+    rb.textContent = D.run_status === 'running' ? '运行中' : (D.status || '准备中');
+  } else if (D.run_status === 'completed') {
+    const rb = $('#run-badge');
+    rb.style.display = 'inline-flex';
+    rb.className = 'badge ok';
+    rb.textContent = '运行完成';
+  } else if (D.finished) {
+    const rb = $('#run-badge');
+    rb.style.display = 'inline-flex';
+    rb.textContent = '片段结束';
+  } else if (D.started) {
+    const rb = $('#run-badge');
+    rb.style.display = 'inline-flex';
+    rb.textContent = D.started.level ? `关卡 ${D.started.level}` : '已启动';
+  }
+
+  const S = D.summary || {};
+  const totalCalls = (S.tool_successes || 0) + (S.tool_failures || 0);
+  const passRate = totalCalls ? `${Math.round((S.tool_successes / totalCalls) * 100)}% 成功率` : '无调用';
+  const gameResults = (D.turns || []).flatMap((t) => (t.calls || []).map((c) => c.game_result).filter(Boolean));
+  const longestFailure = (() => {
+    let best = 0, current = 0;
+    for (const t of D.turns || []) {
+      const failed = (t.calls || []).some((c) => callStatus(c) === 'failed');
+      current = failed ? current + 1 : 0;
+      best = Math.max(best, current);
+    }
+    return best;
+  })();
+
+  $('#kpis').innerHTML = [
+    ['回合数', S.turns ?? 0, `${S.requests ?? 0} 请求 / ${S.responses ?? 0} 响应`, ''],
+    ['游戏动作成功', S.tool_successes ?? 0, passRate, 'c-ok'],
+    ['游戏动作失败', S.tool_failures ?? 0, `${Object.keys(S.error_codes || {}).length} 种错误码`, (S.tool_failures || 0) > 0 ? 'c-bad' : ''],
+    ['未配对请求', S.unmatched_requests ?? 0, `${(D.orphan_game_results || []).length} 个孤立结果`, ''],
+    ['Harness 工具结果', D.event_counts?.harness_tool_result ?? 0, `${gameResults.length} 个游戏动作结果`, ''],
+    ['最长连续失败', longestFailure, '按回合计算', longestFailure > 0 ? 'c-bad' : '']
+  ].map(([k, v, sub, cls]) => `
+    <div class="kpi">
+      <span class="kpi-label">${esc(k)}</span>
+      <span class="kpi-val ${cls}">${esc(v)}</span>
+      <span class="kpi-sub">${esc(sub)}</span>
+    </div>
+  `).join('');
+
+  const errEntries = Object.entries(S.error_codes || {});
+  if (errEntries.length) {
+    const strip = $('#error-strip');
+    strip.style.display = 'flex';
+    const renderChips = () => {
+      strip.innerHTML = `<span class="strip-label">错误码</span>` + errEntries.map(([code, cnt]) => `
+        <button type="button" class="chip ${state.errorCode === code ? 'active' : ''}" data-err="${esc(code)}">
+          <code>${esc(code)}</code><span class="cnt">${cnt}</span>
+        </button>
+      `).join('') + (state.errorCode ? `<button type="button" class="btn" id="clear-err" style="margin-left:auto;padding:3px 8px;font-size:11.5px">清除筛选</button>` : '');
+
+      strip.querySelectorAll('[data-err]').forEach((el) => {
+        el.onclick = () => {
+          state.errorCode = state.errorCode === el.dataset.err ? null : el.dataset.err;
+          renderChips();
+          renderTimeline();
+        };
+      });
+      const clr = $('#clear-err');
+      if (clr) clr.onclick = () => { state.errorCode = null; renderChips(); renderTimeline(); };
+    };
+    renderChips();
+  }
+  renderExperimentOverview();
+  renderRolePanel();
+}
+renderHeader();
+
+function smallChart(points, label, color) {
+  const values = (points || []).map(p => p.value).filter(v => v != null && Number.isFinite(Number(v))).map(Number);
+  if (!values.length) return '';
+  const lo = Math.min(...values), hi = Math.max(...values), span = Math.max(hi - lo, 0.0001);
+  const x = i => 20 + i * 940 / Math.max(1, values.length - 1);
+  const y = value => 82 - (value - lo) * 65 / span;
+  const path = values.map((value, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(value).toFixed(1)}`).join(' ');
+  return `<div class="overview-chart"><div class="meta-line">${esc(label)} · ${values[0].toFixed(3)} → ${values[values.length - 1].toFixed(3)}</div>
+    <svg viewBox="0 0 1000 100"><path d="${path}" fill="none" stroke="${color}" stroke-width="2"/></svg></div>`;
+}
+
+function renderExperimentOverview() {
+  const panel = $('#experiment-overview'), overview = D.overview;
+  if (!overview) { panel.style.display = 'none'; panel.innerHTML = ''; return; }
+  panel.style.display = '';
+  const roles = overview.roles || D.roles || {};
+  const names = {thinking:'Thinking · 规划',task:'Task · 执行',interrupt:'Interrupt · 战斗/避险'};
+  const cards = Object.entries(roles).map(([role, info]) => `<div class="overview-card">
+    <b>${esc(names[role] || role)}</b><div>基础模型：${esc(info.model || '未知')}</div>
+    <div>权重：${esc(info.adapter || '基础模型 / 未配置')}</div>
+    <div>版本：${esc(info.policy_version ?? '—')} · 上下文：${esc(info.max_context_tokens ?? '—')} tokens</div></div>`).join('');
+  const latest = (overview.inference_events || []).slice(-1)[0];
+  const stage = latest ? `${latest.kind} · ${(latest.modes || []).join('/')} · ${latest.model || ''} · ${Math.round(latest.elapsed_seconds || 0)} 秒` : '';
+  const m = overview.metrics || {};
+  const sft = overview.kind === 'sft' ? `<div class="overview-note">已选 checkpoint：${esc(m.selected_checkpoint?.checkpoint || '—')} · eval loss ${esc(m.selected_checkpoint?.eval_loss ?? '—')}</div>
+    ${smallChart(m.train_loss, 'SFT 训练损失', 'var(--blue)')}${smallChart(m.eval_loss, 'SFT 验证损失', 'var(--red)')}` : '';
+  const groups = m.groups || [];
+  const ppo = groups.length ? `<div class="overview-note">${groups.length} 组 · ${m.episode_total || 0} episode · 成功 ${m.success_total || 0} · 累计奖励 ${Number(m.reward_total || 0).toFixed(2)}</div>
+    ${smallChart(groups.map(g => ({value:g.rewards?.length ? g.rewards.reduce((a,b)=>a+b,0)/g.rewards.length : null})), '每组平均奖励', 'var(--blue)')}
+    ${smallChart(groups.map(g => ({value:g.actor_loss})), '策略损失', 'var(--amber)')}
+    ${smallChart(groups.map(g => ({value:g.approx_kl})), '近似 KL', 'var(--red)')}` : '';
+  const e = overview.evaluation;
+  const evaluation = e ? `<div class="overview-note">评测世界 ${esc(e.worlds ?? '—')} · 完成 ${esc(e.completed_worlds ?? '—')} · 成功 ${esc(e.successes ?? '—')} · 死亡 ${esc(e.deaths ?? '—')} · 奖励 ${esc(e.reward ?? '—')}</div>` : '';
+  const stages = (overview.stages || []).length ? `<div class="overview-note">交替训练：${overview.stages.map(s => `${esc(s.role)} ${esc(s.status)}`).join(' → ')}</div>` : '';
+  const error = overview.error || D.run_error;
+  const comparison = D.comparison;
+  const compareHtml = comparison ? `<div class="overview-note"><b>与 ${esc(comparison.right)} 对比：</b>
+    ${comparison.comparable ? Object.entries(comparison.delta || {}).map(([key,value]) => `${esc(key)} ${Number(value) >= 0 ? '+' : ''}${esc(value)}`).join(' · ')
+      : `不可直接比较：${(comparison.reasons || []).map(esc).join('；')}`}</div>` : '';
+  panel.innerHTML = `<div class="panel-head"><b>实验总览 · ${esc(overview.kind)}</b><span class="badge ${overview.status === 'failed' ? 'bad' : ''}">${esc(overview.status)}</span></div>
+    <div class="overview-note">${esc(overview.id)}${overview.phase ? ` · 阶段 ${esc(overview.phase)}` : ''}${stage ? ` · ${esc(stage)}` : ''}</div>
+    ${error ? `<div class="error-box" style="margin:0 14px 12px">${esc(error)}</div>` : ''}
+    ${cards ? `<div class="overview-grid">${cards}</div>` : ''}${sft}${ppo}${evaluation}${stages}${compareHtml}`;
+}
+
+function renderRolePanel() {
+  const panel = $('#role-panel'), turns = D.turns || [];
+  if (!turns.length) { panel.style.display = 'none'; panel.innerHTML = ''; return; }
+  panel.style.display = '';
+  const names = {thinking:'Thinking',task:'Task',interrupt:'Interrupt'};
+  const transitions = turns.map(t => t.transition).filter(Boolean);
+  const handoffs = {
+    thinking: transitions.filter(t => t.to === 'thinking').length,
+    task: transitions.filter(t => t.to === 'task').length,
+    interrupt: transitions.filter(t => t.to === 'interrupt').length
+  };
+  const cards = Object.keys(names).map(mode => {
+    const part = turns.filter(t => t.mode === mode);
+    const calls = part.flatMap(t => t.calls || []);
+    const failed = calls.filter(c => callStatus(c) === 'failed').length;
+    const seconds = part.reduce((sum,t) => sum + Number(t.generation?.generation_seconds || 0),0);
+    const tokens = part.map(t => t.generation?.prompt_tokens).filter(Number.isFinite);
+    const limit = Number((D.roles || D.overview?.roles || {})[mode]?.max_context_tokens);
+    const maxTokens = tokens.length ? Math.max(...tokens) : null;
+    const pressure = maxTokens !== null && limit > 0 ? Math.round(maxTokens / limit * 100) : null;
+    return `<div class="overview-card"><b>${names[mode]}</b><div>${part.length} 回合 · ${calls.length} 工具调用 · ${failed} 失败</div>
+      <div>切入 ${handoffs[mode]} 次 · 生成耗时 ${seconds.toFixed(1)} 秒</div>
+      <div>最大输入 ${maxTokens ?? '—'} tokens${pressure !== null ? ` · 上下文占用 ${pressure}%` : ''}</div></div>`;
+  }).join('');
+  let taskNumber = 0, activeTask = null;
+  const steps = turns.map(t => {
+    const label = t.task_id || activeTask || '—';
+    const title = `#${t.turn} ${t.mode || '?'} · 任务 ${label} · ${(t.calls || []).map(c => c.tool).join(', ')}`;
+    if (t.transition?.to === 'task' && t.transition.from === 'thinking') activeTask = `task-${++taskNumber}`;
+    if (t.transition?.to === 'thinking') activeTask = null;
+    return `<button class="role-step ${esc(t.mode || '')} ${state.selected === t.turn ? 'selected' : ''}" data-role-turn="${t.turn}" title="${esc(title)}"></button>`;
+  }).join('');
+  panel.innerHTML = `<div class="panel-head"><b>三角色协作时间轴</b><span class="meta-line">紫：规划 · 蓝：任务 · 红：战斗/避险 · 点击跳转</span></div>
+    <div class="overview-grid">${cards}</div><div class="role-track">${steps}</div>`;
+  panel.querySelectorAll('[data-role-turn]').forEach(button => button.onclick = () => selectTurn(Number(button.dataset.roleTurn)));
+}
+
+$('#export-btn').onclick = () => {
+  const payload = { source: D.source, filter: state.filter, mode: $('#mode').value,
+    query: state.query, turns: visibleTurns() };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${String(D.source || 'rollout').replace(/[^a-z0-9_.-]+/gi, '_')}-filtered.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+$('#export-html-btn').onclick = () => {
+  const clone = document.documentElement.cloneNode(true);
+  const scripts = [...clone.querySelectorAll('script')];
+  const data = JSON.stringify(D).replace(/[<>&]/g, c => ({'<':'\\u003c','>':'\\u003e','&':'\\u0026'}[c]));
+  scripts[0].textContent = scripts[0].textContent.replace(/^let D = .*;$/m, `let D = ${data};`);
+  scripts.slice(1).forEach(script => script.remove());
+  const blob = new Blob(['<!doctype html>\n' + clone.outerHTML], {type:'text/html;charset=utf-8'});
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `${String(D.source || 'rollout').split(/[\\/]/).pop().replace(/[^a-z0-9_.-]+/gi,'_')}.html`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+
+function callStatus(c) {
+  return c.status || c.game_result?.status || 'unknown';
+}
+
+function turnMatches(t) {
+  const modeVal = $('#mode').value;
+  if (modeVal !== 'all' && t.mode !== modeVal) return false;
+  if (state.filter === 'switch' && !t.transition) return false;
+  if (state.filter === 'failed' && !(t.calls || []).some((c) => callStatus(c) === 'failed') && !(t.output_errors || []).length) return false;
+  if (state.errorCode) {
+    const hasErr = (t.calls || []).some((c) => {
+      const code = c.error?.code || c.game_result?.error?.code;
+      return code === state.errorCode;
+    });
+    if (!hasErr) return false;
+  }
+  if (state.query) {
+    const q = state.query.toLowerCase();
+    const hay = [
+      '#' + t.turn,
+      t.mode,
+      t.model_text || '',
+      ...(t.calls || []).map((c) => `${c.tool} ${c.error?.code || ''} ${c.error?.message || ''} ${JSON.stringify(c.arguments || '')}`)
+    ].join(' ').toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+
+function summarizeCalls(t) {
+  const calls = t.calls || [];
+  if (!calls.length) return '<span style="color:var(--text-muted)">无工具调用</span>';
+  return calls.map((c) => {
+    const s = callStatus(c);
+    const cls = s === 'failed' ? 'c-bad' : s === 'succeeded' ? 'c-ok' : '';
+    return `<span class="${cls}">${esc(c.tool)}</span>`;
+  }).join(' · ');
+}
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  const m = String(iso).match(/T(\d{2}:\d{2}:\d{2})/);
+  return m ? m[1] : String(iso).slice(0, 19);
+}
+
+function fmtPos(pos) {
+  if (!pos || pos.x == null) return '—';
+  const f = (n) => Number(n).toFixed(1).replace(/\.0$/, '');
+  return `(${f(pos.x)}, ${f(pos.y)}, ${f(pos.z)})`;
+}
+
+function visibleTurns() {
+  return (D.turns || []).filter(turnMatches);
+}
+
+function failureStreaks() {
+  const result = new Map();
+  let failures = 0, stationary = 0, last = null;
+  for (const t of D.turns || []) {
+    const failed = (t.calls || []).some(c => callStatus(c) === 'failed');
+    failures = failed ? failures + 1 : 0;
+    const p = t.state?.position;
+    const key = p ? [p.x, p.y, p.z].map(Math.floor).join(',') : null;
+    stationary = key && key === last ? stationary + 1 : 0;
+    last = key;
+    result.set(t.turn, {failures, stationary});
+  }
+  return result;
+}
+
+function renderTimeline() {
+  const list = visibleTurns();
+  const streaks = failureStreaks();
+  $('#list-count').textContent = `显示 ${list.length} / ${(D.turns || []).length} 回合`;
+
+  const el = $('#timeline');
+  if (!list.length) {
+    el.innerHTML = '<div class="empty-state">没有匹配的回合</div>';
+    return;
+  }
+
+  el.innerHTML = list.map((t) => {
+    return `
+      <div class="turn ${state.selected === t.turn ? 'selected' : ''}" data-t="${t.turn}">
+        <div class="turn-top">
+          <div class="turn-left">
+            <span class="turn-id">#${t.turn}</span>
+            <span class="badge ${esc(t.mode || '')}">${esc(t.mode || 'unknown')}</span>
+            ${t.transition ? `<span class="badge">→ ${esc(t.transition.to)}</span>` : ''}
+            ${t.task_id ? `<span class="badge" title="逻辑任务">${esc(String(t.task_id).slice(0, 8))}</span>` : ''}
+          </div>
+          <span class="turn-time">${esc(fmtTime(t.time))}</span>
+        </div>
+        <div class="turn-calls">${summarizeCalls(t)}</div>
+        <div class="turn-flags">${(t.output_errors || []).length ? '<span class="badge bad">输出错误</span>' : ''}${(t.calls || []).some(c => callStatus(c) === 'failed') ? '<span class="badge bad">工具失败</span>' : ''}${(streaks.get(t.turn)?.failures || 0) >= 3 ? `<span class="badge bad">连败 ${streaks.get(t.turn).failures}</span>` : ''}${(streaks.get(t.turn)?.stationary || 0) >= 3 ? `<span class="badge warn">原地 ${streaks.get(t.turn).stationary + 1} 轮</span>` : ''}</div>
+      </div>
+    `;
+  }).join('');
+
+  el.querySelectorAll('.turn').forEach((node) => {
+    node.onclick = () => selectTurn(Number(node.dataset.t), { scrollTimeline: false });
+  });
+}
+
+function selectTurn(turnNum, opts = { scrollTimeline: true }) {
+  state.selected = turnNum;
+  const turn = (D.turns || []).find((t) => t.turn === turnNum);
+  const sliderIndex = (D.turns || []).findIndex((t) => t.turn === turnNum);
+  if (sliderIndex >= 0) { $('#step-slider').value = sliderIndex; $('#step-label').textContent = `${sliderIndex + 1} / ${D.turns.length}`; }
+  renderDetail(turn);
+  updateSelectedTurn(turnNum);
+  if (opts.scrollTimeline) {
+    const timeline = $('#timeline');
+    const row = timeline.querySelector(`.turn[data-t="${turnNum}"]`);
+    if (row) {
+      const list = timeline.getBoundingClientRect(), item = row.getBoundingClientRect();
+      if (item.top < list.top) timeline.scrollTop += item.top - list.top;
+      else if (item.bottom > list.bottom) timeline.scrollTop += item.bottom - list.bottom;
+    }
+  }
+}
+
+function setReport(report) {
+  if (D.source !== report.source) { state.selected = null; state.errorCode = null; }
+  D = report;
+  const turns = D.turns || [];
+  const hasTurns = turns.length > 0;
+  $('#playback-controls').style.display = hasTurns ? '' : 'none';
+  $('#kpis').style.display = hasTurns ? '' : 'none';
+  $('.route-panel').style.display = hasTurns ? '' : 'none';
+  $('.workspace').style.display = hasTurns ? '' : 'none';
+  $('#step-slider').max = Math.max(0, turns.length - 1);
+  renderHeader();
+  rebuildRoutePoints();
+  renderTimeline();
+  if (turns.length) {
+    const selected = turns.some(t => t.turn === state.selected) ? state.selected : turns[0].turn;
+    selectTurn(selected, { scrollTimeline: false });
+  } else {
+    state.selected = null;
+    renderDetail(null);
+    renderRoute();
+  }
+}
+window.setRolloutReport = setReport;
+
+function renderInventory(inv) {
+  if (!inv) return '';
+  let items = [];
+  if (Array.isArray(inv)) {
+    items = inv.map((it) => {
+      if (typeof it === 'string') return it;
+      const name = it.name || it.id || it.item || 'item';
+      const cnt = it.count ?? it.qty ?? it.amount;
+      return cnt != null ? `${name} ×${cnt}` : name;
+    });
+  } else if (typeof inv === 'object') {
+    items = Object.entries(inv).map(([k, v]) => `${k} ×${v}`);
+  }
+  if (!items.length) return '';
+  return `<div class="inv-list">${items.map((x) => `<span class="inv-item">${esc(x)}</span>`).join('')}</div>`;
+}
+
+function formatArgs(args) {
+  if (!args || typeof args !== 'object') return '';
+  const entries = Object.entries(args);
+  if (!entries.length) return '';
+  return `<div class="kv-grid">${entries.map(([k, v]) => {
+    const val = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    return `<span class="kv-pair"><span class="kv-k">${esc(k)}:</span><span class="kv-v">${esc(val)}</span></span>`;
+  }).join('')}</div>`;
+}
+
+function renderLocalMap(map, calls) {
+  if (!map || !Array.isArray(map.origin) || !Array.isArray(map.layers)) return '';
+  const [ox, oy, oz] = map.origin;
+  const radius = Number(map.radius);
+  const outside = (calls || []).filter(c => c.target &&
+    (Math.abs(Math.floor(c.target.x) - ox) > radius ||
+     Math.abs(Math.floor(c.target.z) - oz) > radius ||
+     !map.layers.some(layer => oy + layer.dy === Math.floor(c.target.y))));
+  return `<div><h3 class="sec-title">局部地图</h3>
+    <div class="meta-line">中心 ${esc(map.origin.join(', '))} · 半径 ${esc(radius)} · 上方为 −Z，右方为 +X · 橙色为目标，红色为失败目标</div>
+    ${outside.length ? `<div class="error-box">${outside.length} 个目标不在已观察的 X/Z 范围或 Y 层中：${outside.map(c => esc(fmtPos(c.target))).join('、')}</div>` : ''}
+    ${map.layers.map(layer => {
+      const rows = (layer.rows || []).map((row, j) => String(row).split(/\s+/).map((cell, i) => {
+        const x = ox + i - radius, y = oy + layer.dy, z = oz + j - radius;
+        const target = (calls || []).find(c => c.target && Math.floor(c.target.x) === x && Math.floor(c.target.y) === y && Math.floor(c.target.z) === z);
+        const cls = target ? ` class="map-target ${callStatus(target) === 'failed' ? 'failed' : ''}"` : '';
+        return `<span${cls} title="${esc(`${x}, ${y}, ${z}`)}">${esc(cell)}</span>`;
+      }).join(' ')).join('\n');
+      return `<div class="map-layer"><b>Y ${esc(oy + layer.dy)} (dy ${esc(layer.dy)})</b><pre>${rows}</pre></div>`;
+    }).join('')}</div>`;
+}
+
+function renderMessages(messages) {
+  return (messages || []).map((m, i) => `<details><summary>${esc(i + 1)}. ${esc(m.role || 'message')}</summary><pre>${esc(typeof m.content === 'string' ? m.content : JSON.stringify(m, null, 2))}</pre></details>`).join('');
+}
+
+function renderDetail(t) {
+  const box = $('#detail');
+  if (!t) {
+    box.innerHTML = '<div class="inspector-empty">从左侧时间轴或上方轨迹图选择一个回合</div>';
+    return;
+  }
+
+  const gen = t.generation;
+  const roleInfo = (D.roles || D.overview?.roles || {})[t.mode] || {};
+  const genMeta = gen ? [
+    roleInfo.model || null,
+    gen.policy_version != null ? `v${gen.policy_version}` : null,
+    gen.backend || null,
+    gen.generation_seconds != null ? `${Number(gen.generation_seconds).toFixed(2)}s` : null,
+    gen.first_token_seconds != null ? `首 token ${Number(gen.first_token_seconds).toFixed(2)}s` : null,
+    gen.prompt_tokens != null || gen.completion_tokens != null ? `${gen.prompt_tokens ?? '?'}→${gen.completion_tokens ?? '?'} tok` : null,
+    gen.finish_reason || null
+  ].filter(Boolean).join(' · ') : '';
+
+  const st = t.state;
+  const previous = (D.turns || [])[(D.turns || []).findIndex(x => x.turn === t.turn) - 1];
+  const changes = previous?.state && st ? ['position', 'health', 'food', 'dimension', 'held_item', 'inventory'].filter(k =>
+    JSON.stringify(previous.state[k]) !== JSON.stringify(st[k])).map(k =>
+      `<div><b>${esc(k)}</b>: ${esc(JSON.stringify(previous.state[k]))} → ${esc(JSON.stringify(st[k]))}</div>`).join('') : '';
+  let vitalsHtml = '<div style="color:var(--text-muted);font-size:12.5px">无状态快照</div>';
+  if (st) {
+    const flags = [
+      st.on_fire ? '<span class="badge bad">着火</span>' : '',
+      st.in_water ? '<span class="badge task">水中</span>' : ''
+    ].filter(Boolean).join(' ');
+    vitalsHtml = `
+      <div class="vitals">
+        <div class="vital"><div class="vital-k">坐标</div><div class="vital-v">${esc(fmtPos(st.position))}</div></div>
+        <div class="vital"><div class="vital-k">维度</div><div class="vital-v">${esc(st.dimension || '—')}</div></div>
+        <div class="vital"><div class="vital-k">生命 / 饱食</div><div class="vital-v">${esc(st.health ?? '—')} / ${esc(st.food ?? '—')}</div></div>
+        <div class="vital"><div class="vital-k">氧气</div><div class="vital-v">${esc(st.oxygen ?? '—')} ${flags}</div></div>
+      </div>
+      ${renderInventory(st.inventory)}
+      <details><summary>完整状态 JSON</summary><pre>${esc(JSON.stringify(st, null, 2))}</pre></details>
+    `;
+  }
+
+  const callsHtml = (t.calls || []).length ? `<div class="call-list">${t.calls.map((c) => {
+    const status = callStatus(c);
+    const badgeCls = status === 'succeeded' ? 'ok' : status === 'failed' ? 'bad' : '';
+    const err = c.error || c.game_result?.error;
+    const ms = c.game_result?.elapsed_ms != null ? `${c.game_result.elapsed_ms} ms` : '';
+    return `
+      <div class="call-card">
+        <div class="call-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="call-name">${esc(c.tool)}</span>
+            <span class="badge ${badgeCls}">${esc(status)}</span>
+            ${c.target ? `<span class="badge warn">目标 ${esc(fmtPos(c.target))}</span>` : ''}
+          </div>
+          <span class="call-meta">${esc(ms)}</span>
+        </div>
+        ${formatArgs(c.arguments)}
+        ${err ? `<div class="error-box">${esc(err.code ? `[${err.code}] ` : '')}${esc(err.message || JSON.stringify(err))}</div>` : ''}
+        <details>
+          <summary>原始参数与结果</summary>
+          <pre>${esc(JSON.stringify({ id: c.id, arguments: c.arguments, raw_arguments: c.raw_arguments, target: c.target, error: c.error, data: c.data, game_result: c.game_result }, null, 2))}</pre>
+        </details>
+      </div>
+    `;
+  }).join('')}</div>` : '<div style="color:var(--text-muted);font-size:12.5px">本回合未调用工具</div>';
+
+  const outputErrHtml = (t.output_errors || []).length
+    ? `<div><h3 class="sec-title">输出错误</h3><div class="error-box">${t.output_errors.map((e) => esc(e)).join('\n')}</div></div>`
+    : '';
+
+  const transHtml = t.transition ? `
+    <div>
+      <h3 class="sec-title">模式切换</h3>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="badge">${esc(t.transition.from || '?')}</span>
+        <span style="color:var(--text-muted)">→</span>
+        <span class="badge ${esc(t.transition.to || '')}">${esc(t.transition.to || '?')}</span>
+        ${t.transition.reason ? `<span class="badge">${esc(t.transition.reason)}</span>` : ''}
+      </div>
+      ${t.transition.payload ? `<details open><summary>切换载荷</summary><pre>${esc(JSON.stringify(t.transition.payload, null, 2))}</pre></details>` : ''}
+    </div>
+  ` : '';
+
+  box.innerHTML = `
+    <div class="detail-head">
+      <div class="turn-left">
+        <span style="font-family:var(--mono);font-size:15px;font-weight:700">#${t.turn}</span>
+        <span class="badge ${esc(t.mode || '')}">${esc(t.mode || 'unknown')}</span>
+        ${t.time ? `<span class="turn-time">${esc(fmtTime(t.time))}</span>` : ''}
+      </div>
+      <div style="font-size:12px;color:var(--text-muted);font-family:var(--mono)">${esc(genMeta)}</div>
+    </div>
+    <div class="detail-body">
+      ${outputErrHtml}
+      <div>
+        <h3 class="sec-title">状态快照</h3>
+        ${vitalsHtml}
+      </div>
+      ${renderLocalMap(st?.local_map, t.calls)}
+      ${previous ? `<div><h3 class="sec-title">与上一回合相比</h3><div class="prose-box">${changes || '关键状态未变化'}</div></div>` : ''}
+      <div>
+        <h3 class="sec-title">工具调用 (${(t.calls || []).length})</h3>
+        ${callsHtml}
+      </div>
+      <div><h3 class="sec-title">模型输入</h3>${renderMessages(t.messages)}
+        ${t.local_messages?.length ? `<details><summary>本地坐标输入</summary>${renderMessages(t.local_messages)}</details>` : ''}</div>
+      <div>
+        <h3 class="sec-title">模型输出</h3>
+        <div class="prose-box">${esc(t.model_text || '(无文字输出)')}</div>
+      </div>
+      ${t.reward != null ? `<div><h3 class="sec-title">本步奖励</h3>${esc(t.reward)}</div>` : ''}
+      ${transHtml}
+    </div>
+  `;
+}
+
+/* Trajectory Map with uniform X/Z scaling, zoom/pan, and click-to-select */
+const routePoints = [];
+let heightCoordinates = new Map();
+function updateSelectedTurn(turnNum) {
+  const previousRow = $('#timeline .turn.selected');
+  if (previousRow) previousRow.classList.remove('selected');
+  const row = $('#timeline').querySelector(`.turn[data-t="${turnNum}"]`);
+  if (row) row.classList.add('selected');
+
+  const previousRole = $('#role-panel .role-step.selected');
+  if (previousRole) previousRole.classList.remove('selected');
+  const role = $('#role-panel').querySelector(`.role-step[data-role-turn="${turnNum}"]`);
+  if (role) role.classList.add('selected');
+
+  const dot = $('#route').querySelector(`.r-dot[data-turn="${turnNum}"]`);
+  const marker = $('#route-selection');
+  if (marker) {
+    marker.style.display = dot ? '' : 'none';
+    if (dot) {
+      marker.setAttribute('cx', dot.getAttribute('cx'));
+      marker.setAttribute('cy', dot.getAttribute('cy'));
+      marker.setAttribute('stroke', dot.getAttribute('fill'));
+    }
+  }
+  const height = heightCoordinates.get(turnNum);
+  const heightMarker = $('#height-selection');
+  if (heightMarker) {
+    heightMarker.style.display = height ? '' : 'none';
+    if (height) {
+      heightMarker.setAttribute('cx', height.x);
+      heightMarker.setAttribute('cy', height.y);
+    }
+  }
+}
+function rebuildRoutePoints() {
+routePoints.length = 0;
+(D.turns || []).forEach((t) => {
+  if (t.state?.position && t.state.position.x != null && t.state.position.z != null) {
+    routePoints.push({ p: t.state.position, obs: true, fail: false, turn: t.turn, label: '观察位置' });
+  }
+  (t.calls || []).forEach((c) => {
+    if (c.target && c.target.x != null && c.target.z != null) {
+      const fail = callStatus(c) === 'failed';
+      routePoints.push({ p: c.target, obs: false, fail, turn: t.turn, label: `${c.tool} (${callStatus(c)})` });
+    }
+  });
+});
+}
+rebuildRoutePoints();
+
+function renderRoute() {
+  const wrap = $('#route');
+  const tip = $('#route-tip');
+  const obsPts = routePoints.filter((pt) => pt.obs);
+  if (routePoints.length) {
+    const xs = routePoints.map((pt) => Number(pt.p.x));
+    const zs = routePoints.map((pt) => Number(pt.p.z));
+    const ys = obsPts.map((pt) => Number(pt.p.y)).filter(Number.isFinite);
+    const range = (values) => `${Math.min(...values).toFixed(1)} → ${Math.max(...values).toFixed(1)}`;
+    $('#route-stats').textContent = `${obsPts.length} 位置 · ${routePoints.length - obsPts.length} 目标 · X ${range(xs)} · Y ${ys.length ? range(ys) : '—'} · Z ${range(zs)}`;
+  }
+
+  if (!routePoints.length) {
+    $('#route-stats').textContent = '';
+    wrap.innerHTML = '<div class="empty-state">没有可绘制的坐标数据</div>';
+    wrap.appendChild(tip);
+    $('#height-profile').innerHTML = '';
+    return;
+  }
+
+  const heights = obsPts.filter(pt => Number.isFinite(Number(pt.p.y)));
+  heightCoordinates = new Map();
+  if (heights.length) {
+    const minY = Math.min(...heights.map(pt => Number(pt.p.y)));
+    const maxY = Math.max(...heights.map(pt => Number(pt.p.y)));
+    const spanY = Math.max(maxY - minY, 1);
+    const x = i => 45 + i * 900 / Math.max(1, heights.length - 1);
+    const y = pt => 66 - (Number(pt.p.y) - minY) * 45 / spanY;
+    const path = heights.map((pt, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(pt).toFixed(1)}`).join(' ');
+    heights.forEach((pt, i) => heightCoordinates.set(pt.turn, {x: x(i), y: y(pt)}));
+    $('#height-profile').innerHTML = `<div class="meta-line">高度 Y · ${minY.toFixed(1)} → ${maxY.toFixed(1)}</div>
+      <svg viewBox="0 0 1000 82" style="width:100%;height:82px"><path d="${path}" fill="none" stroke="var(--blue)" stroke-width="2"/>
+      <circle id="height-selection" r="5" fill="var(--amber)" style="display:none;pointer-events:none"/>
+      <text x="3" y="20" fill="var(--text-muted)" font-size="11">${maxY.toFixed(0)}</text>
+      <text x="3" y="70" fill="var(--text-muted)" font-size="11">${minY.toFixed(0)}</text></svg>`;
+  } else $('#height-profile').innerHTML = '';
+
+  const W = 1000, H = 250, PAD = 28;
+  const xs = routePoints.map((pt) => Number(pt.p.x));
+  const zs = routePoints.map((pt) => Number(pt.p.z));
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minZ = Math.min(...zs), maxZ = Math.max(...zs);
+  const spanX = Math.max(maxX - minX, 4);
+  const spanZ = Math.max(maxZ - minZ, 4);
+  const scale = Math.min((W - PAD * 2) / spanX, (H - PAD * 2) / spanZ);
+  const midX = (minX + maxX) / 2;
+  const midZ = (minZ + maxZ) / 2;
+  const px = (x) => W / 2 + (x - midX) * scale;
+  const py = (z) => H / 2 + (z - midZ) * scale;
+
+  const pathD = obsPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${px(pt.p.x).toFixed(1)},${py(pt.p.z).toFixed(1)}`).join(' ');
+
+  const gridLines = [];
+  for (let gx = 100; gx < W; gx += 100) gridLines.push(`<line x1="${gx}" y1="0" x2="${gx}" y2="${H}" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="3,3"/>`);
+  for (let gy = 50; gy < H; gy += 50) gridLines.push(`<line x1="0" y1="${gy}" x2="${W}" y2="${gy}" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="3,3"/>`);
+
+  const vw = W / state.zoom;
+  const vh = H / state.zoom;
+  const vx = (W - vw) / 2 + state.panX;
+  const vy = (H - vh) / 2 + state.panY;
+
+  const dotsSvg = routePoints.map((pt, idx) => {
+    const cx = px(pt.p.x).toFixed(1);
+    const cy = py(pt.p.z).toFixed(1);
+    const fill = pt.obs ? 'var(--blue)' : pt.fail ? 'var(--red)' : 'var(--amber)';
+    const r = (pt.obs ? 3.2 : 2.8) / Math.sqrt(state.zoom);
+    return `
+      <circle class="r-dot" data-idx="${idx}" data-turn="${pt.turn}" cx="${cx}" cy="${cy}" r="${r.toFixed(2)}" fill="${fill}" opacity="${pt.obs ? '0.92' : '0.82'}" style="cursor:pointer"/>
+      ${pt.fail ? `<text x="${(Number(cx) + 5).toFixed(1)}" y="${(Number(cy) - 5).toFixed(1)}" fill="var(--red)" font-size="${(12 / Math.sqrt(state.zoom)).toFixed(1)}" font-weight="700">×</text>` : ''}
+    `;
+  }).join('');
+
+  let markersSvg = '';
+  if (obsPts.length) {
+    const s = obsPts[0], e = obsPts[obsPts.length - 1];
+    markersSvg = `
+      <text x="${(px(s.p.x) + 6).toFixed(1)}" y="${(py(s.p.z) - 6).toFixed(1)}" font-size="${(11 / Math.sqrt(state.zoom)).toFixed(1)}" fill="var(--text-muted)" font-family="var(--mono)">S</text>
+      <text x="${(px(e.p.x) + 6).toFixed(1)}" y="${(py(e.p.z) - 6).toFixed(1)}" font-size="${(11 / Math.sqrt(state.zoom)).toFixed(1)}" fill="var(--text)" font-weight="600" font-family="var(--mono)">E</text>
+    `;
+  }
+
+  wrap.innerHTML = `
+    <svg id="route-svg" viewBox="${vx.toFixed(1)} ${vy.toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}">
+      <g>${gridLines.join('')}</g>
+      ${pathD ? `<path d="${pathD}" fill="none" stroke="var(--blue)" stroke-width="${(1.8 / Math.sqrt(state.zoom)).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>` : ''}
+      ${dotsSvg}
+      ${markersSvg}
+      <circle id="route-selection" r="${(10 / Math.sqrt(state.zoom)).toFixed(2)}" fill="none" stroke-width="${(1.5 / Math.sqrt(state.zoom)).toFixed(2)}" opacity="0.75" style="display:none;pointer-events:none"/>
+    </svg>
+  `;
+  wrap.appendChild(tip);
+  updateSelectedTurn(state.selected);
+
+  const svg = $('#route-svg');
+  svg.querySelectorAll('.r-dot').forEach((c) => {
+    const pt = routePoints[Number(c.dataset.idx)];
+    c.onmouseenter = (ev) => {
+      const rect = wrap.getBoundingClientRect();
+      tip.textContent = `#${pt.turn} ${pt.label} · ${fmtPos(pt.p)}`;
+      tip.style.display = 'block';
+      tip.style.left = Math.min(rect.width - 210, Math.max(8, ev.clientX - rect.left + 10)) + 'px';
+      tip.style.top = Math.max(8, ev.clientY - rect.top - 28) + 'px';
+    };
+    c.onmouseleave = () => { tip.style.display = 'none'; };
+    c.onclick = (ev) => {
+      ev.stopPropagation();
+      selectTurn(Number(c.dataset.turn));
+    };
+  });
+
+  let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+  svg.onmousedown = (ev) => {
+    if (ev.target.classList.contains('r-dot')) return;
+    dragging = true;
+    sx = ev.clientX; sy = ev.clientY;
+    ox = state.panX; oy = state.panY;
+  };
+  window.onmousemove = (ev) => {
+    if (!dragging) return;
+    const rect = wrap.getBoundingClientRect();
+    const dx = ((ev.clientX - sx) / rect.width) * vw;
+    const dy = ((ev.clientY - sy) / rect.height) * vh;
+    state.panX = ox - dx;
+    state.panY = oy - dy;
+    const nx = (W - vw) / 2 + state.panX;
+    const ny = (H - vh) / 2 + state.panY;
+    svg.setAttribute('viewBox', `${nx.toFixed(1)} ${ny.toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}`);
+  };
+  window.onmouseup = () => { dragging = false; };
+  svg.onwheel = (ev) => {
+    ev.preventDefault();
+    const factor = ev.deltaY < 0 ? 1.25 : 0.8;
+    state.zoom = Math.min(16, Math.max(0.5, state.zoom * factor));
+    renderRoute();
+  };
+}
+
+$('#zoom-in').onclick = () => { state.zoom = Math.min(16, state.zoom * 1.4); renderRoute(); };
+$('#zoom-out').onclick = () => { state.zoom = Math.max(0.5, state.zoom / 1.4); renderRoute(); };
+$('#zoom-reset').onclick = () => { state.zoom = 1; state.panX = 0; state.panY = 0; renderRoute(); };
+
+/* Filter & keyboard bindings */
+document.querySelectorAll('[data-f]').forEach((b) => {
+  b.onclick = () => {
+    state.filter = b.dataset.f;
+    document.querySelectorAll('[data-f]').forEach((x) => x.classList.toggle('active', x === b));
+    renderTimeline();
+  };
+});
+$('#mode').onchange = renderTimeline;
+$('#search').oninput = (e) => { state.query = e.target.value.trim(); renderTimeline(); };
+
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const list = visibleTurns();
+  if (!list.length) return;
+  e.preventDefault();
+  const idx = list.findIndex((t) => t.turn === state.selected);
+  const nextIdx = e.key === 'ArrowDown'
+    ? (idx < 0 ? 0 : Math.min(list.length - 1, idx + 1))
+    : (idx <= 0 ? 0 : idx - 1);
+  selectTurn(list[nextIdx].turn);
+});
+
+let playback = null;
+function stepBy(delta) {
+  const turns = D.turns || [];
+  if (!turns.length) return;
+  const index = turns.findIndex(t => t.turn === state.selected);
+  selectTurn(turns[Math.max(0, Math.min(turns.length - 1, index + delta))].turn);
+}
+$('#prev-step').onclick = () => stepBy(-1);
+$('#next-step').onclick = () => stepBy(1);
+$('#step-slider').oninput = e => {
+  const turn = (D.turns || [])[Number(e.target.value)];
+  if (turn) selectTurn(turn.turn, { scrollTimeline: false });
+};
+$('#play-step').onclick = () => {
+  if (playback) { clearInterval(playback); playback = null; $('#play-step').textContent = '播放'; return; }
+  $('#play-step').textContent = '暂停';
+  playback = setInterval(() => {
+    const turns = D.turns || [];
+    if (!turns.length || state.selected === turns[turns.length - 1].turn) {
+      clearInterval(playback); playback = null; $('#play-step').textContent = '播放'; return;
+    }
+    stepBy(1);
+  }, 750);
+};
+
+function browserPoint(value) {
+  const values = Array.isArray(value) ? value : value && [value.x, value.y, value.z];
+  return values && values.length >= 3 && values.slice(0, 3).every(Number.isFinite)
+    ? { x: values[0], y: values[1], z: values[2] } : null;
+}
+function browserObservation(messages) {
+  for (const message of [...(messages || [])].reverse()) {
+    try {
+      const value = JSON.parse(message.content);
+      if (value?.kind === 'observation') return {state: value.state || null, progress: value.global_progress || null};
+    } catch (_) { /* The prompt also contains prose. */ }
+  }
+  return {state: null, progress: null};
+}
+function browserEvents(lines, source) {
+  const turns = new Map(), calls = new Map(), pending = new Map(), counts = {}, orphans = [];
+  let started = null, finished = null, active = null;
+  const turnFor = n => {
+    if (!Number.isInteger(n) || n < 0) return null;
+    if (!turns.has(n)) turns.set(n, {turn:n,mode:null,time:null,state:null,progress:null,request:false,response:false,
+      model_text:'',calls:[],output_errors:[],generation:null,transition:null,messages:[],local_messages:[],reward:null});
+    return turns.get(n);
+  };
+  for (const row of lines) {
+    const e = JSON.parse(row), k = e.type, d = e.data || {};
+    counts[k] = (counts[k] || 0) + 1;
+    if (k === 'natural_world_started') { started = {state:d.initial_observation,level:d.level}; continue; }
+    if (k === 'natural_world_finished') { finished = {game_seconds:d.game_seconds,progress:d.progress}; continue; }
+    if (k === 'game_tool_result') {
+      const result = {tool:d.tool,status:d.status,elapsed_ms:d.elapsed_ms,error:d.error,data:d.data};
+      if (calls.has(d.call_id)) calls.get(d.call_id).game_result = result;
+      else if (d.call_id) pending.set(d.call_id, result);
+      else orphans.push(result);
+      continue;
+    }
+    if (k === 'harness_model_request_local') { const t=turnFor(d.turn); if (t) t.local_messages=d.messages||[]; continue; }
+    if (k === 'generation') { const t=turnFor(active); if (t) t.generation = {generation_seconds:d.sample?.generation_seconds,
+      inference_seconds:d.sample?.inference_seconds,parse_error:d.sample?.parse_error,
+      prompt_tokens:d.sample?.prompt_ids?.length,completion_tokens:d.sample?.completion_ids?.length}; continue; }
+    const t = turnFor(d.turn); if (!t) continue;
+    t.mode = d.mode || t.mode; t.time ||= e.time;
+    if (k === 'harness_model_request') {
+      active = d.turn; t.request = true; t.messages = d.messages || [];
+      const obs = browserObservation(t.messages); t.state = obs.state; t.progress = obs.progress;
+    } else if (k === 'harness_model_response') {
+      t.response = true; const m=d.reply?.message||{}; t.model_text=m.content||'';
+      for (const raw of m.tool_calls||[]) {
+        let args=null, rawArgs=null;
+        try { args=JSON.parse(raw.function?.arguments||'null'); } catch (_) {rawArgs=raw.function?.arguments;}
+        const c={id:raw.id,tool:raw.function?.name,arguments:args,raw_arguments:rawArgs,
+          target:d.coordinate_space==='world'?browserPoint(args?.position):null,
+          status:null,error:null,data:null,game_result:pending.get(raw.id)||null};
+        t.calls.push(c); if (raw.id) {calls.set(raw.id,c);pending.delete(raw.id);}
+      }
+    } else if (k === 'harness_tool_result') {
+      const r=d.result||{};let c=calls.get(r.call_id);
+      if (!c) {c={id:r.call_id,tool:r.tool,arguments:null,target:null,status:null,error:null,data:null,game_result:null};t.calls.push(c);}
+      c.status=r.status;c.error=r.error;c.data=r.data;
+    } else if (k === 'harness_model_output_error') t.output_errors.push(String(d.error||''));
+    else if (k === 'harness_transition') t.transition={from:d.from,to:d.to,payload:d.payload};
+  }
+  const ordered=[...turns.values()].sort((a,b)=>a.turn-b.turn);
+  const results=[...ordered.flatMap(t=>t.calls.map(c=>c.game_result).filter(Boolean)),...orphans,...pending.values()];
+  const errors={};for(const r of results) if(r.status==='failed') errors[r.error?.code||'unknown']=(errors[r.error?.code||'unknown']||0)+1;
+  return {source,kind:'events',generated_at:new Date().toISOString(),event_counts:counts,started,finished,turns:ordered,
+    orphan_game_results:orphans,summary:{turns:ordered.length,requests:counts.harness_model_request||0,
+      responses:counts.harness_model_response||0,tool_successes:results.filter(r=>r.status==='succeeded').length,
+      tool_failures:results.filter(r=>r.status==='failed').length,
+      unmatched_requests:ordered.filter(t=>t.request&&!t.response).length,error_codes:errors}};
+}
+async function importFile(file) {
+  if (!file) return;
+  try {
+    const value = await file.text();
+    const report = file.name.endsWith('.jsonl')
+      ? browserEvents(value.split(/\r?\n/).filter(line=>line.trim()),file.name)
+      : JSON.parse(value);
+    if (!Array.isArray(report.turns)) throw new Error('请选择 events.jsonl 或标准化报告 JSON');
+    setReport(report);
+    window.rolloutImportActive = true;
+    $('#run-select').style.display = 'none';
+    $('#experiment-select').style.display = 'none';
+    $('#compare-select').style.display = 'none';
+    $('#follow-wrap').style.display = 'none';
+  } catch (error) { alert(`读取失败：${error.message}`); }
+}
+$('#import-btn').onclick = () => $('#import-file').click();
+$('#import-file').onchange = e => importFile(e.target.files?.[0]);
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => { e.preventDefault(); importFile(e.dataTransfer?.files?.[0]); });
+
+/* Init */
+renderTimeline();
+if ((D.turns || []).length) {
+  selectTurn(D.turns[0].turn, { scrollTimeline: false });
+} else {
+  renderRoute();
+}
+</script>
+
+<script>
+let selectedRun = new URLSearchParams(location.search).get('id');
+let selectedExperiment = new URLSearchParams(location.search).get('experiment') || selectedRun?.split('/')[0];
+let followLatest = !selectedRun && !selectedExperiment;
+let compareId = null;
+let shownVersion = '';
+let refreshing = false, pending = false, selectionEpoch = 0, activeController = null;
+document.querySelector('#follow-latest').checked = followLatest;
+
+function replaceOptions(select, rows, selected) {
+  const changed = select.options.length !== rows.length || rows.some(([value, label], i) =>
+    select.options[i]?.value !== value || select.options[i]?.textContent !== label);
+  if (changed) select.replaceChildren(...rows.map(([value, label]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }));
+  select.value = selected || '';
+}
+
+function renderChoices(data) {
+  const experiments = data.experiments || [];
+  const entries = data.runs || [];
+  const experimentSelect = document.querySelector('#experiment-select');
+  experimentSelect.style.display = '';
+  replaceOptions(experimentSelect, experiments.map(entry =>
+    [entry.id, `${entry.status} · ${entry.kind} · ${entry.id}`]), selectedExperiment);
+  const runSelect = document.querySelector('#run-select');
+  runSelect.style.display = '';
+  document.querySelector('#follow-wrap').style.display = '';
+  replaceOptions(runSelect, entries.map(entry =>
+    [entry.id, `${entry.kind === 'preparing' ? '准备中' : entry.kind === 'events' ? '世界' : '片段'} · ${entry.label.split('/').slice(-3).join('/')}`]),
+    selectedRun);
+  const compareSelect = document.querySelector('#compare-select');
+  const experiment = experiments.find(entry => entry.id === selectedExperiment);
+  compareSelect.style.display = experiment?.kind === 'evaluation' ? '' : 'none';
+  replaceOptions(compareSelect, [['', '对比另一评测…'],
+    ...experiments.filter(entry => entry.kind === 'evaluation' && entry.id !== selectedExperiment)
+      .map(entry => [entry.id, `${entry.status} · ${entry.id}`])], compareId);
+}
+
+async function refreshLive() {
+  if (window.rolloutImportActive) return;
+  if (refreshing) { pending = true; return; }
+  refreshing = true;
+  const epoch = selectionEpoch;
+  const controller = new AbortController();
+  activeController = controller;
+  try {
+    const params = new URLSearchParams({experiment:selectedExperiment || '', id:selectedRun || '',
+      version:shownVersion, follow:followLatest ? '1' : '0', compare:compareId || ''});
+    const response = await fetch('/api/live?' + params, {cache:'no-store', signal:controller.signal});
+    if (!response.ok) throw new Error('实时数据 HTTP ' + response.status);
+    const data = await response.json();
+    if (epoch !== selectionEpoch) { pending = true; return; }
+    if (!data.changed) return;
+    selectedExperiment = data.experiment_id || null;
+    selectedRun = data.item_id || null;
+    renderChoices(data);
+    const overview = data.overview;
+    const report = data.report || {source:selectedExperiment || 'live', kind:'preparing',
+      run_status:overview?.status, run_error:overview?.error,
+      turns:[], summary:{}, event_counts:{}, orphan_game_results:[]};
+    report.overview = overview;
+    if (data.comparison) report.comparison = data.comparison;
+    setRolloutReport(report);
+    shownVersion = data.version;
+  } catch (error) {
+    if (error.name !== 'AbortError') document.querySelector('#source').textContent = '实时连接失败：' + error.message;
+  } finally {
+    refreshing = false;
+    activeController = null;
+    if (pending) { pending = false; queueMicrotask(refreshLive); }
+  }
+}
+
+function selectionChanged() {
+  selectionEpoch++;
+  shownVersion = '';
+  document.querySelector('#source').textContent = '正在切换…';
+  if (activeController) activeController.abort();
+  refreshLive();
+}
+
+document.querySelector('#experiment-select').onchange = event => {
+  window.rolloutImportActive = false;
+  followLatest = false;
+  document.querySelector('#follow-latest').checked = false;
+  selectedExperiment = event.target.value;
+  selectedRun = null; compareId = null;
+  history.replaceState(null, '', '?experiment=' + encodeURIComponent(selectedExperiment));
+  selectionChanged();
+};
+document.querySelector('#run-select').onchange = event => {
+  window.rolloutImportActive = false;
+  followLatest = false;
+  document.querySelector('#follow-latest').checked = false;
+  selectedRun = event.target.value;
+  selectedExperiment = selectedRun.split('/')[0];
+  history.replaceState(null, '', '?id=' + encodeURIComponent(selectedRun));
+  selectionChanged();
+};
+document.querySelector('#compare-select').onchange = event => {
+  compareId = event.target.value || null;
+  selectionChanged();
+};
+document.querySelector('#follow-latest').onchange = event => {
+  followLatest = event.target.checked;
+  if (followLatest) {
+    selectedExperiment = null;
+    selectedRun = null;
+    history.replaceState(null, '', location.pathname);
+    selectionChanged();
+  }
+};
+refreshLive();
+setInterval(refreshLive, 3000);
+</script>
+
+</body>
+</html>

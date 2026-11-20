@@ -1,4 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import type { Bot } from 'mineflayer'
+import { Vec3 } from 'vec3'
 import type { Position } from '../contracts.ts'
 import { ActionError } from '../runtime/errors.ts'
 import type { CombatTarget } from './combat.ts'
@@ -43,6 +45,22 @@ export function arrowSolution(origin: Position, target: Position, velocity: Posi
   }
   throw new ActionError('no_ballistic_solution', 'No short air trajectory reaches this moving target')
 }
+const vector = (p: Position) => new Vec3(p.x, p.y, p.z)
+export function aimProjectile(bot: Bot, target: Bot['entity'], speed: number) {
+  const eye = bot.entity.position.offset(0, (bot.entity as typeof bot.entity & { eyeHeight?: number }).eyeHeight ?? 1.62, 0)
+  const origin = eye.offset(0, -.1, 0)
+  const point = target.position.offset(0, Math.min(target.height*.55, 1), 0)
+  const solution = arrowSolution(origin, point, target.velocity, speed)
+  for (let i=1; i<solution.path.length; i++) {
+    const from = vector(solution.path[i-1]), to = vector(solution.path[i]), delta = to.minus(from), length = delta.norm()
+    const block = bot.blockAt(to)
+    if (!block) throw new ActionError('unknown_trajectory', 'Projectile arc enters unloaded terrain')
+    if (['water', 'lava', 'bubble_column'].includes(block.name)) throw new ActionError('unsupported_medium', 'Air-only trajectory crosses liquid')
+    if (length && bot.world.raycast(from, delta.scaled(1/length), length)) throw new ActionError('trajectory_blocked', 'Predicted projectile arc is blocked')
+  }
+  return { origin, point, solution, lookAt: eye.plus(vector(solution.launch).scaled(4)) }
+}
+
 export function crossbowState(nbt: unknown): { charged: boolean; projectiles: string[] } {
   const root = nbt as any
   if (root?.type !== 'compound') return { charged: false, projectiles: [] }

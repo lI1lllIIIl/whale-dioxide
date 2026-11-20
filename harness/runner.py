@@ -55,13 +55,14 @@ def default_entry(entry):
 
 @dataclass
 class ModeOptions:
-    model: Model
+    model: Model | None
     prompt: str
     tools: list[dict] = field(default_factory=list)
     execute: Callable[[dict, dict], Awaitable[dict]] | None = None
     observe: Callable[[], Awaitable[Any]] | None = None
     validate_entry: Callable[[Entry], None] | None = None
     format_entry: Callable[[Entry], list[dict]] = default_entry
+    switch_schema: dict | None = None
 
 
 @dataclass
@@ -75,12 +76,14 @@ class HarnessOptions:
     log: Callable[[str, dict], None] = lambda *_: None
     progress: Callable[[], Awaitable[Any]] | None = None
     interrupts: Any = None
+    native_interrupt: Callable[[], Awaitable[tuple[Mode, str]]] | None = None
     coordinate_binding: bool = False
     prepare_entry: Callable[[Entry, str], Entry] = lambda entry, reason: entry
     before_task_return: Callable[[], Awaitable[None]] | None = None
     runtime_hints: dict | None = None
     context_reserve_chars: int = 0
     controller_assistance: bool = False
+    task_boundary: Callable[[int, Mode, Mode], Awaitable[None]] | None = None
     settled_action: Callable[['HarnessState'], Awaitable[None]] | None = None
 
 
@@ -249,7 +252,10 @@ async def run_harness(options: HarnessOptions, payload: str | None = None, *, st
     for mode in Mode:
         config = options.modes[mode]
         names = [tool['name'] for tool in config.tools]
-        if not config.prompt.strip() or not callable(getattr(config.model, 'complete', None)):
+        native = mode == Mode.INTERRUPT and options.native_interrupt is not None
+        if native and options.interrupts is None:
+            raise ValueError('Native tick control requires an enabled interrupt manager')
+        if not config.prompt.strip() or (not native and not callable(getattr(config.model, 'complete', None))):
             raise ValueError('Every mode requires its own prompt and model')
         if len(set(names)) != len(names) or 'switch_mode' in names or (names and not config.execute):
             raise ValueError('Invalid mode tool registry or missing executor')
@@ -296,9 +302,23 @@ def reenter_session(session, delivered, payload):
         historical.append(dict(role='user', content=json.dumps(
             {**value, 'kind': 'historical_mode_entry'}, ensure_ascii=False)))
     if session.history:
-        session.history[-1] = [*historical, *session.history[-1]]
+        combined = [*historical, *session.history[-1]]
+        kept = []
+        entries = 0
+        for message in combined:
+            if message['role'] == 'user' and '"historical_mode_entry"' in message['content']:
+                try:
+                    value = json.loads(message['content'])
+                except ValueError:
+                    value = None
+                if isinstance(value, dict) and value.get('kind') == 'historical_mode_entry':
+                    entries += 1
+                    if entries > 3:
+                        continue
+            kept.append(message)
+        session.history[-1] = kept
     elif historical:
-        session.history.append(historical)
+        session.history.append(historical[-3:])
     session.memory.invalidate('mode_reentry')
     session.initial = copy.deepcopy(delivered)
     session.entry_payload = payload
@@ -317,6 +337,7 @@ async def controller_switch(options, runtime, source, target, payload, reason, t
         runtime.sessions[target] = Session(delivered, entry_payload=entry.payload)
     runtime.mode, runtime.switches, runtime.turns = target, runtime.switches+1, turn+1
     runtime.pending_request = None
+    if options.task_boundary: await options.task_boundary(turn, source, target)
     options.log('harness_transition', {'turn': turn, **entry.envelope(), 'origin': 'controller', 'reason': reason, 'eligible_for_update': False})
 
 
@@ -358,7 +379,14 @@ async def _run(options, payload, runtime, handoffs):
         await checkpoint()
         mode = machine.mode
         config, session = options.modes[mode], sessions[mode]
-        tools = [*config.tools, switch_tool(mode)]
+        if mode == Mode.INTERRUPT and options.native_interrupt is not None:
+            target, report = await options.native_interrupt()
+            await controller_switch(options, runtime, mode, target, report, 'native_interrupt_return', turn)
+            machine.switch(target)
+            switches = runtime.switches
+            manager.finish(target)
+            continue
+        tools = [*config.tools, config.switch_schema or switch_tool(mode)]
         saved = runtime.pending_request
         state = saved['observation'] if saved else await config.observe() if config.observe else None
         if options.progress and not saved:
@@ -425,6 +453,10 @@ async def _run(options, payload, runtime, handoffs):
         except ControllerTransition as handoff:
             target = machine.check(handoff.target)
             await controller_switch(options, runtime, mode, target, handoff.payload, handoff.reason, turn)
+            if manager and mode == Mode.INTERRUPT and manager.frame:
+                manager.finish(target)
+                if handoff.reason == 'interrupt_death_limit' and target == Mode.THINKING:
+                    manager.grant_replan_grace(45.)
             machine.switch(target)
             switches = runtime.switches
             continue
@@ -524,7 +556,11 @@ async def _run(options, payload, runtime, handoffs):
                 if call['id'] in seen:
                     raise HarnessError('duplicate_call_id', 'Use a new call ID; no action was executed')
                 seen.add(call['id'])
-                if call['function']['name'] not in {tool['name'] for tool in tools}:
+                names = {tool['name'] for tool in tools}
+                name = call['function']['name']
+                if name not in names and name.strip() in names:
+                    call['function']['name'] = name.strip()
+                if call['function']['name'] not in names:
                     available = ', '.join(tool['name'] for tool in tools)
                     raise HarnessError('unknown_tool', f"{call['function']['name']!r} is unavailable in {mode.value}. Available tools: {available}")
                 try:
@@ -633,8 +669,11 @@ async def _run(options, payload, runtime, handoffs):
             machine.switch(entry.target)
             switches += 1
             runtime.mode, runtime.switches = machine.mode, switches
+            if options.task_boundary: await options.task_boundary(turn, mode, entry.target)
             options.log('harness_transition', {'turn': turn, **entry.envelope(), **origin})
             if handoffs and handoffs.frame and mode == Mode.INTERRUPT: handoffs.finish(entry.target)
+            if manager and mode == Mode.THINKING and entry.target == Mode.TASK:
+                manager.finish_replan()
         if options.settled_action and action_started:
             if handoffs and not manager: runtime.interrupt_state = handoffs.snapshot()
             await options.settled_action(runtime)

@@ -79,7 +79,7 @@ def validate_conditions(value, *, observation=None):
         kind = condition.get('kind')
         if kind == 'position':
             if set(condition) != {'kind', 'position', 'dimension', 'radius'}:
-                raise ValueError('Position condition requires kind, position, dimension and radius')
+                raise ValueError('Position condition requires kind, position, dimension and radius (e.g. {"kind":"position","position":{"x":0,"y":64,"z":0},"dimension":"overworld","radius":4})')
             _coordinates(condition['position'], block=False, horizontal=True)
             if not isinstance(condition['dimension'], str) or not condition['dimension'].strip():
                 raise ValueError('Position condition requires a dimension')
@@ -87,7 +87,7 @@ def validate_conditions(value, *, observation=None):
         elif kind == 'item':
             if not {'kind', 'count'} <= set(condition) or not ({'item','predicate'} & set(condition)) or not set(condition) <= {
                     'kind', 'item', 'predicate', 'count', 'enchantments', 'durability'}:
-                raise ValueError('Item condition requires kind, a top-level integer count, and item or predicate. Optional fields are enchantments and durability')
+                raise ValueError('Item condition requires kind, a top-level integer count, and item or predicate. Optional fields are enchantments and durability. Example: {"kind":"item","item":"minecraft:oak_log","count":4}')
             if 'item' in condition:
                 if not isinstance(condition['item'],str): raise ValueError('item must be an exact ID or explicit tag')
                 condition['item'] = item_predicates.validate(dict(items=condition['item']))['items']

@@ -153,14 +153,16 @@ export async function digForCollection(bot: Bot, block: Block, signal: AbortSign
   }
 }
 
-export async function clearCollectionObstructions(game: MineflayerGame, target: Vec3, name: string, signal: AbortSignal, warnings: CollectionWarnings) {
+export async function clearCollectionObstructions(game: MineflayerGame, target: Vec3, name: string, signal: AbortSignal, warnings: CollectionWarnings, leavesOnly = false) {
   const bot = game.bot
   for (let remaining = maxClearance; remaining > 0; remaining--) {
     signal.throwIfAborted()
     if (bot.blockAt(target)?.name !== name) throw new ActionError('nothing_to_dig', 'Collection target changed')
     const hazard = digHazard(bot, target, warnings)
     if (hazard) throw new ActionError('unsafe_dig', hazard)
-    const next = collectionPlan(bot, target, remaining, warnings)?.[0]
+    const plan = collectionPlan(bot, target, remaining, warnings)
+    if (leavesOnly && plan?.some(point => !bot.blockAt(point)?.name.endsWith('_leaves'))) return
+    const next = plan?.[0]
     if (!next) return
     const block = bot.blockAt(next)!
     const tool = bot.pathfinder.bestHarvestTool(block)

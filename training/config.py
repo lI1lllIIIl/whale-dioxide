@@ -106,7 +106,12 @@ def read_algorithm(value, group_size, split='train'):
 
 def read_policy(value):
     p = json.loads(local_path(value).read_text()) if isinstance(value, str) else dict(value)
-    object_keys(p, 'model revision model_dir family max_context_tokens max_new_tokens history_turns quantization lora_r lora_alpha temperature top_p top_k', 'policy')
+    object_keys(p, 'model revision model_dir family max_context_tokens max_new_tokens history_turns quantization lora_r lora_alpha temperature top_p top_k' +
+                (' offload_frozen_mlp' if 'offload_frozen_mlp' in p else ''), 'policy')
+    if 'offload_frozen_mlp' in p and type(p['offload_frozen_mlp']) is not bool:
+        raise ValueError('offload_frozen_mlp must be a boolean')
+    if p.get('offload_frozen_mlp') and p['quantization'] != 'none':
+        raise ValueError('Frozen MLP offload requires unquantized linear weights')
     if (p['model'], p['family']) not in [('Qwen/Qwen3.5-0.8B', 'qwen35'),
                                        ('Qwen/Qwen3.5-2B', 'qwen35'),
                                        ('Qwen/Qwen3.5-4B', 'qwen35'),

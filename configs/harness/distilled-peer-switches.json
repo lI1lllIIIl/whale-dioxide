@@ -1,0 +1,58 @@
+{
+  "task": {
+    "name": "switch_mode",
+    "description": "Switch to another execution mode.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "thinking",
+            "interrupt"
+          ]
+        },
+        "payload": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Structured task handoff object (thinking->task) or null (returning to thinking)."
+        }
+      },
+      "required": [
+        "mode",
+        "payload"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "interrupt": {
+    "name": "switch_mode",
+    "description": "Switch to another execution mode.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "thinking",
+            "task"
+          ]
+        },
+        "payload": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Structured task handoff object (thinking->task) or null (returning to thinking)."
+        }
+      },
+      "required": [
+        "mode",
+        "payload"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

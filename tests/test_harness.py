@@ -53,6 +53,80 @@ TOOL = {'name': 'local_tool', 'description': 'Test-only local tool', 'parameters
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_collection_feedback_fits_with_previous_tool_turn(self):
+        from harness.game_tools import BY_NAME
+        from harness.model_coordinates import model_request
+
+        position = {'x': 12, 'y': 65, 'z': -4}
+        warnings = [{'message': 'Lava can flow into the dig site.', 'position': position}]
+        partial = {'dug': 'stone', 'gained': {}, 'incomplete_stage': 'pickup'}
+        # Route diagnostics are attached separately to each failed candidate.
+        candidates = [{'position': {**position, 'x': x}, 'code': 'path_not_found',
+                       'message': 'Path ended outside the goal',
+                       'details': {'navigation': {'terrain': 'x' * 3500},
+                                   **(partial if x == 0 else {})}}
+                      for x in range(20)]
+        collection = {'blocks_dug': 2, 'gained': {'cobblestone': 1}, 'warnings': warnings,
+                      'candidate_failures': candidates}
+
+        for succeeded in (True, False):
+            with self.subTest(succeeded=succeeded):
+                result = {'call_id': 'collect', 'tool': 'collect_blocks',
+                          'status': 'succeeded' if succeeded else 'failed'}
+                if succeeded:
+                    result['data'] = {'result': {'block': 'stone', **collection}}
+                else:
+                    result['error'] = {'code': 'insufficient_drops', 'message': 'Candidate budget exhausted',
+                                       'details': collection}
+                events, requests = [], []
+
+                async def model(messages, tools):
+                    _, public = model_request(messages, log=lambda *_: None, mode='task', turn=len(requests))
+                    requests.append(public)
+                    if len(requests) == 1:
+                        return reply(call('scan', 'find_blocks', {'block': 'stone', 'radius': 4, 'limit': 1}))
+                    if len(requests) == 2:
+                        return reply(call('collect', 'collect_blocks',
+                                          {'block': 'stone', 'count': 1 if succeeded else 2, 'radius': 4}))
+                    return reply()
+
+                async def execute(tool_call, _):
+                    if tool_call['id'] == 'collect':
+                        return copy.deepcopy(result)
+                    return {'call_id': 'scan', 'tool': 'find_blocks', 'status': 'succeeded',
+                            'data': {'result': [{'name': 'stone', 'position': position}]}}
+
+                async def observe():
+                    return {'dimension': 'overworld', 'position': position}
+
+                config = options(task=ModelDouble(model))
+                config.max_context_chars = 60_000
+                config.history_turns = 2
+                config.log = lambda kind, data: events.append((kind, data))
+                config.modes[Mode.TASK].tools = [BY_NAME[name] for name in ('find_blocks', 'collect_blocks')]
+                config.modes[Mode.TASK].execute = execute
+                config.modes[Mode.TASK].observe = observe
+                self.assertGreater(len(json.dumps(result)), config.max_context_chars)
+                await run_harness(config)
+
+                retained = [m for m in requests[-1] if m['role'] == 'tool']
+                calls = [c for m in requests[-1] for c in m.get('tool_calls', [])]
+                self.assertEqual([c['function']['name'] for c in calls], ['find_blocks', 'collect_blocks'])
+                self.assertEqual([m['tool_call_id'] for m in retained], [c['id'] for c in calls])
+                visible = json.loads(retained[-1]['content'])
+                if succeeded:
+                    visible = visible['data']['result']
+                else:
+                    self.assertEqual(visible['error']['code'], 'insufficient_drops')
+                    visible = visible['error']['details']
+                self.assertEqual(visible['blocks_dug'], 2)
+                self.assertEqual(visible['gained'], {'cobblestone': 1})
+                self.assertEqual(visible['warnings'], warnings)
+                expected = [{k: v for k, v in candidate.items() if k != 'details'} for candidate in candidates]
+                expected[0]['details'] = partial
+                self.assertEqual(visible['candidate_failures'], expected)
+                self.assertIn(('harness_tool_result', {'mode': 'task', 'turn': 1, 'result': result}), events)
+
     async def test_tool_programming_errors_propagate_without_model_feedback(self):
         async def model(*_):return reply(call('broken','local_tool',{}))
         async def execute(*_):raise KeyError('missing_internal_state')
@@ -309,7 +383,7 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(outcome=outcome, evict=evict):
                     game = GameClient(None,None,None,'http://localhost')
                     unsafe = HarnessError('unsafe_dig','Adjacent lava')
-                    unsafe.details = dict(warnings=[warning], diagnostic='x' * (12000 if evict else 0))
+                    unsafe.details = dict(warnings=[warning])
                     last = dict(dug='iron_ore',gained={'raw_iron':1},warnings=[warning])
                     if outcome == 'exhausted': last = unsafe
                     if outcome == 'interrupted':
@@ -320,7 +394,11 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
                     async def execute(call_, arguments):
                         return feedback(await game._step(call_['id'],'collect_blocks',arguments), True)
                     async def model(messages, _):
-                        if len(task_model.requests) == 1: return reply(call('mine','collect_blocks',args))
+                        if len(task_model.requests) == 1:
+                            response = reply(call('mine','collect_blocks',args))
+                            if evict:
+                                response['message']['reasoning_content'] = 'x' * 12000
+                            return response
                         tools = [json.loads(m['content']) for m in messages if m['role']=='tool']
                         if evict:
                             self.assertFalse(tools)
@@ -536,6 +614,111 @@ class HttpModelTests(unittest.IsolatedAsyncioTestCase):
                 await model.complete([], [])
         self.assertEqual(count, 1)
 
+
+class BugfixRegressionTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(importlib.util.find_spec('httpx'), 'HTTP client tests require httpx')
+    async def test_recorded_model_accepts_each_admitted_response_once(self):
+        import httpx
+        requests = []
+        async def respond(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json=dict(id=f'r{len(requests)}', prompt_token_ids=[4, 5],
+                choices=[dict(message=reply()['message'], finish_reason='stop', token_ids=[7],
+                              logprobs=dict(content=[dict(token='token_id:7', logprob=-0.4)]))]))
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory)/'task'
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                model = ChatModel(dict(endpoint_env='E', model_env='M', api_key_env='K', timeout_ms=500,
+                                       max_completion_tokens=64), {'E':'http://test/completions', 'M':'test'}, client)
+                model.ppo_trace = trace
+                await model.complete([], [])
+                model.discard()
+                await model.complete([], [])
+                model.accept()
+                model.accept()
+            self.assertTrue(all(body['return_token_ids'] and body['logprobs'] for body in requests))
+            behavior = [json.loads(line) for line in trace.with_suffix('.behavior.jsonl').read_text().splitlines()]
+            self.assertEqual([row['response_id'] for row in behavior], ['r1', 'r2'])
+            self.assertEqual(behavior[1]['behavior_logprobs'], [-0.4])
+            self.assertEqual(json.loads(trace.with_suffix('.accepted.jsonl').read_text())['response_id'], 'r2')
+
+    @unittest.skipUnless(importlib.util.find_spec('httpx'), 'HTTP client tests require httpx')
+    async def test_transient_retries_recovers_while_default_still_fails(self):
+        import httpx
+        attempts = 0
+        async def flaky(_):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ConnectError('reset')
+            if attempts == 2:
+                return httpx.Response(503, json={'error': 'busy'})
+            return httpx.Response(200, json={'choices': [{'message': reply()['message'], 'finish_reason': 'stop'}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(flaky)) as client:
+            no_retry = ChatModel(dict(endpoint_env='E', model_env='M', api_key_env='K', timeout_ms=500, max_completion_tokens=64),
+                                 {'E': 'http://test/chat/completions', 'M': 'test'}, client)
+            with self.assertRaises(HarnessError):
+                await no_retry.complete([], [])
+            attempts = 0
+            with_retry = ChatModel(dict(endpoint_env='E', model_env='M', api_key_env='K', timeout_ms=500, max_completion_tokens=64,
+                                        transient_retries=2, retry_backoff_ms=0),
+                                   {'E': 'http://test/chat/completions', 'M': 'test'}, client)
+            out = await with_retry.complete([], [])
+            self.assertEqual(attempts, 3)
+            self.assertEqual(out['finish_reason'], 'stop')
+
+    async def test_runner_trims_tool_name_and_lists_allowed_tools_on_unknown(self):
+        seen = []
+        turns = 0
+        async def thinking(messages, _):
+            nonlocal turns
+            turns += 1
+            if turns == 1:
+                return reply(call('c1', 'navigate', {'position': {'x': 1, 'y': 64, 'z': 1}}))
+            seen.append(messages[-1]['content'])
+            return switch('s1', 'task', 'go')
+        task_calls = 0
+        async def task(messages, _):
+            nonlocal task_calls
+            task_calls += 1
+            if task_calls == 1:
+                return reply(call('c2', ' observe ', {}))
+            return reply()
+        opts = options(task=ModelDouble(task), thinking=ModelDouble(thinking))
+        opts.initial_mode = Mode.THINKING
+        opts.modes[Mode.TASK].tools = [{'name': 'observe'}]
+        executed = []
+        async def execute(c, args):
+            executed.append(c['function']['name'])
+            return {'tool': 'observe', 'status': 'succeeded', 'data': {}}
+        opts.modes[Mode.TASK].execute = execute
+        res = await run_harness(opts)
+        self.assertEqual(res['reason'], 'model_finished')
+        self.assertEqual(executed, ['observe'])
+        self.assertTrue(any('Available tools:' in item and 'switch_mode' in item for item in seen))
+
+    @unittest.skipUnless(importlib.util.find_spec('httpx'), 'HTTP client tests require httpx')
+    async def test_openai_enable_thinking_passes_chat_template_kwargs(self):
+        import httpx
+        seen_bodies = []
+        async def handler(request):
+            seen_bodies.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={'choices': [{'message': reply()['message'], 'finish_reason': 'stop'}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            m = ChatModel(dict(endpoint_env='E', model_env='M', api_key_env='K', timeout_ms=500,
+                               max_completion_tokens=256, enable_thinking=False),
+                          {'E': 'http://test/chat/completions', 'M': 'test'}, client)
+            await m.complete([], [])
+        self.assertEqual(seen_bodies[0].get('chat_template_kwargs'), {'enable_thinking': False})
+
+    def test_reenter_session_caps_historical_mode_entries(self):
+        from harness.runner import Session, reenter_session, default_entry
+        sess = Session(default_entry(Entry(None, Mode.THINKING, 'init')), entry_payload='init')
+        sess.history.append([{'role': 'user', 'content': 'obs'}, {'role': 'assistant', 'content': 'ok'}])
+        for i in range(6):
+            reenter_session(sess, default_entry(Entry(Mode.INTERRUPT, Mode.THINKING, f'p{i}')), f'p{i}')
+        hist_entries = [m for m in sess.history[-1] if 'historical_mode_entry' in str(m.get('content', ''))]
+        self.assertEqual([json.loads(m["content"])["payload"] for m in hist_entries], ["p4", "p3", "p2"])
 
 class ConfigTests(unittest.TestCase):
     def test_example_is_offline_and_resolves_all_mode_prompts(self):

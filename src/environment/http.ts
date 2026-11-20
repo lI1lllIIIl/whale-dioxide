@@ -1,3 +1,4 @@
+import { tickController } from '../../scripts/experiments/tick_interrupt/embedded.mjs'
 import { createServer, type IncomingMessage } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
@@ -91,6 +92,7 @@ function findBlocks({ bot }: MineflayerGame, body: Body) {
 }
 
 export function createAgentHttpServer(config: Config, log: Log, connect = MineflayerGame.connect) {
+  let nativeTicks: ReturnType<typeof tickController> | undefined
   let game: MineflayerGame | undefined
   let connecting: AbortController | undefined
   let scheduler: Scheduler | undefined
@@ -103,6 +105,8 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
   function disconnect() {
     connecting?.abort(new ActionError('interrupted', 'Connection was cancelled'))
     scheduler?.cancel(new ActionError('interrupted', 'Bot was disconnected'))
+    nativeTicks?.stop()
+    nativeTicks = undefined
     game?.disconnect()
     game = undefined
     actions = undefined
@@ -110,6 +114,7 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
   }
 
   const routes: Record<string, 'GET' | 'POST' | 'BOTH'> = {
+    '/ticks/start': 'POST', '/ticks/stop': 'POST', '/ticks/status': 'POST',
     '/connect': 'POST', '/disconnect': 'POST', '/status': 'GET', '/inventory': 'GET',
     '/find_blocks': 'POST', '/get_block': 'POST', '/get_entities': 'POST', '/events': 'BOTH', '/advancements': 'POST',
     '/move_to': 'POST', '/dig': 'POST', '/place': 'POST', '/interact': 'POST', '/use_item': 'POST',
@@ -147,6 +152,14 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
     if (path === '/events') return events.read(body)
     const session = game, operations = actions
     if (!session || session.signal.aborted || !scheduler || !operations) throw new ActionError('not_connected', 'Bot is not connected')
+    if (path.startsWith('/ticks/')) {
+      nativeTicks ??= tickController(session.bot)
+      if (path === '/ticks/start') {
+        if (typeof body.seed !== 'number' || !Number.isSafeInteger(body.seed)) throw badArgs('seed must be an integer')
+        return await nativeTicks.start(body.seed)
+      }
+      return path === '/ticks/stop' ? nativeTicks.stop() : nativeTicks.status()
+    }
     if (path === '/status') {
       const { bot } = session
       const items = inventory(session)

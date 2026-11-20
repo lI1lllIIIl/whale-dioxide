@@ -99,6 +99,19 @@ class OfflineAlgorithmTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('torch'), 'PyTorch required for real CPU optimizer tests')
 class CpuAlgorithmTests(unittest.TestCase):
+    def test_frozen_projection_matches_linear_input_gradient(self):
+        import torch
+        from training.frozen_mlp import _FrozenProjection
+        weight = torch.randn(5, 3, dtype=torch.float64)
+        bias = torch.randn(5, dtype=torch.float64)
+        inputs = torch.randn(4, 2, 3, dtype=torch.float64).transpose(0, 1).requires_grad_()
+        gradient = torch.randn(4, 2, 5, dtype=torch.float64).transpose(0, 1)
+        reference = torch.nn.functional.linear(inputs, weight, bias)
+        streamed = _FrozenProjection.apply(inputs, weight, bias)
+        torch.testing.assert_close(streamed, reference)
+        torch.testing.assert_close(torch.autograd.grad(streamed, inputs, gradient)[0],
+                                   torch.autograd.grad(reference, inputs, gradient)[0])
+
     def setUp(self):
         import torch
         from training.objective import completion_statistics

@@ -64,6 +64,18 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.exit(Mode.TASK, 'done', dict(dimension='overworld'))[0], Mode.THINKING)
 
 
+    def test_exit_allows_thinking_after_death_and_redirects_task_to_thinking(self):
+        now = [10.0]
+        m = combat_manager(quiet_seconds=2, clock=lambda: now[0])
+        m.feed(dict(seq=1, type='damage_source', t=1000))
+        m.enter(Mode.TASK, dict(dimension='overworld', last_death=None), phase='dispatch')
+        now[0] = 10.2  # Within quiet_seconds, but death happened after pre-death hit (t=1500 >= 1000).
+        obs = dict(dimension='overworld', connected=True, alive=True, health=20, last_death=dict(t=1500))
+        target, payload = m.exit(Mode.TASK, 'respawned', obs)
+        self.assertEqual(target, Mode.THINKING)
+        self.assertEqual(json.loads(payload)['reason'], 'suspended_task_invalid')
+
+
 class HarnessIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_repeated_interrupts_keep_the_original_contract_without_wrapping_it_again(self):
         m = manager(); requests = asyncio.Queue(); n = 0; exits = 0

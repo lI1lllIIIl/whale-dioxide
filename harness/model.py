@@ -1,6 +1,9 @@
 """Independent, stateless async Chat Completions clients; no local model loading."""
 import asyncio
 import copy
+import json
+import math
+import time
 import os
 import uuid
 from pathlib import Path
@@ -74,6 +77,35 @@ class ChatModel:
         self.client = client
         self.owned = client is None
         self.control_origin = None
+        self.ppo_trace = None
+        self._pending_response_id = None
+
+    def _write_trace(self, suffix, row):
+        with self.ppo_trace.with_suffix(suffix).open('a', encoding='utf-8') as stream:
+            print(json.dumps(row), file=stream)
+
+    def _record_behavior(self, body):
+        choice = body['choices'][0]
+        prompt, completion = body['prompt_token_ids'], choice['token_ids']
+        entries = choice['logprobs']['content']
+        if not prompt or not completion or len(entries) != len(completion) or any(
+            entry['token'] != f'token_id:{token}' or not math.isfinite(entry['logprob'])
+            for token, entry in zip(completion, entries)
+        ):
+            raise ValueError('Returned token IDs and behavior log probabilities do not match')
+        self._write_trace('.behavior.jsonl', dict(response_id=body['id'], policy_version=0,
+            prompt_ids=prompt, completion_ids=completion, behavior_logprobs=[entry['logprob'] for entry in entries],
+            finish_reason=choice['finish_reason']))
+        self._pending_response_id = body['id']
+
+    def accept(self):
+        if self._pending_response_id is not None:
+            self._write_trace('.accepted.jsonl', dict(response_id=self._pending_response_id,
+                                                      accepted_at_unix_ms=time.time_ns()/1e6))
+            self.discard()
+
+    def discard(self):
+        self._pending_response_id = None
 
     def _client(self):
         import httpx
@@ -166,6 +198,10 @@ class ChatModel:
                 'max_completion_tokens': self.options['max_completion_tokens']}
             if 'enable_thinking' in self.options:
                 body['chat_template_kwargs'] = {'enable_thinking': self.options['enable_thinking']}
+        if self.ppo_trace is not None:
+            self.discard()
+            body.update(return_token_ids=True, return_tokens_as_token_ids=True, logprobs=True,
+                        top_logprobs=0, temperature=1.0, top_p=1.0, top_k=-1, repetition_penalty=1.0)
         retries = self.options.get('transient_retries', 0)
         backoff_s = self.options.get('retry_backoff_ms', 500) / 1000.0
         async def post():
@@ -200,6 +236,8 @@ class ChatModel:
             body = response.json()
             message = body['choices'][0]['message']
             validate_message(message)
+            if self.ppo_trace is not None:
+                self._record_behavior(body)
             if body.get('usage') is not None and not isinstance(body['usage'], dict):
                 raise ValueError('Invalid usage object')
         except (ValueError, TypeError, KeyError, IndexError) as error:

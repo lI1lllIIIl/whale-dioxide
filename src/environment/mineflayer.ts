@@ -9,7 +9,7 @@ import { Vec3 } from 'vec3'
 import type { GamePort, Inventory, Log, Position, WorldState } from '../contracts.ts'
 import { ActionError } from '../runtime/errors.ts'
 import { meleeAttack, attackableCategory } from './combat.ts'
-import { arrowSolution, crossbowState, rangedVolley, type RangedWeapon } from './ranged.ts'
+import { aimProjectile, crossbowState, rangedVolley, type RangedWeapon } from './ranged.ts'
 import type { Config } from '../config.ts'
 import { itemKey, itemView, slotViews, moveSlots, swapSlots, transferTargets, storeCraftCursor, type SlotPort } from './inventory.ts'
 import { findDryShore } from './recovery.ts'
@@ -906,20 +906,10 @@ export class MineflayerGame implements GamePort {
           }
         },
         aim: async () => {
-          const eye = bot.entity.position.offset(0, (bot.entity as typeof bot.entity & { eyeHeight?: number }).eyeHeight ?? 1.62, 0)
-          const origin = eye.offset(0, -.1, 0)
-          const point = target.position.offset(0, Math.min(target.height*.55, 1), 0)
-          const solution = arrowSolution(plain(origin), plain(point), plain(target.velocity), weapon === 'bow' ? 3 : 3.15)
-          for (let i=1; i<solution.path.length; i++) {
-            const from = vec(solution.path[i-1]), to = vec(solution.path[i]), delta = to.minus(from), length = delta.norm()
-            const block = bot.blockAt(to)
-            if (!block) throw new ActionError('unknown_trajectory', 'Projectile arc enters unloaded terrain')
-            if (['water', 'lava', 'bubble_column'].includes(block.name)) throw new ActionError('unsupported_medium', 'Air-only trajectory crosses liquid')
-            if (length && bot.world.raycast(from, delta.scaled(1/length), length)) throw new ActionError('trajectory_blocked', 'Predicted projectile arc is blocked')
-          }
+          const { origin, point, solution, lookAt } = aimProjectile(bot, target, weapon === 'bow' ? 3 : 3.15)
           this.log('ranged_aim', { target_id: id, origin: plain(origin), target_position: plain(point),
             target_velocity: plain(target.velocity), flight_ticks: solution.flightTicks, launch: solution.launch })
-          await bot.lookAt(eye.plus(vec(solution.launch).scaled(4)), true)
+          await bot.lookAt(lookAt, true)
           return solution.flightTicks
         },
         fire: () => {
