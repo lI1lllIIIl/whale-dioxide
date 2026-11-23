@@ -11,6 +11,7 @@ from .config import read_config
 from .game import GameClient, ROOT
 from .hybrid_skills import HYBRID_BY_NAME, HybridSkillExecutor
 from .model import ChatModel
+from .poi import TOOL_NAMES as POI_TOOLS, PointsOfInterest
 from .runner import ControllerTransition, HarnessError, HarnessOptions, HarnessState, Mode, ModeOptions, SWITCH_PAYLOAD_MAX_CHARS, run_harness
 from .interrupts import configured_manager
 from .local_map import LOCAL_MAP_VERSION
@@ -101,11 +102,14 @@ def manage_cli_tasks(options, runtime, goal):
         if tasks.pending_death:
             await tasks.observe(await options.modes[Mode.TASK].observe())
     options.before_task_return = before_return
+    options.task_time_expired = tasks.time_expired
     if options.interrupts: options.interrupts.context = tasks.interrupt_context
     return tasks
 
 
-async def run(config_path, payload, output, *, native_interrupt=False, record_role=None):
+async def run(config_path, payload, output, *, native_interrupt=False, record_role=None, observe_objective=None, pois=None):
+    class ObjectiveReached(Exception):
+        pass
     config, environment_path, environment, prompts, specs = read_config(config_path)
     hybrid = config.get('distilled_hybrid', False)
     if hybrid:
@@ -154,6 +158,7 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
                 await game.rpc('connect')
                 runtime = HarnessState()
                 modes = {}
+                locations = pois if pois is not None else PointsOfInterest()
                 if hybrid: controller = TaskBudgetController()
                 for mode in Mode:
                     profile = config['modes'][mode.value]
@@ -170,6 +175,8 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
                     tools = [spec for spec in specs if spec['name'] in profile['tools']]
                     if (hybrid and mode != Mode.THINKING) or any(spec['name'] in HYBRID_BY_NAME for spec in tools):
                         execute = HybridSkillExecutor(game, execute, log=log, chunk_navigation=hybrid)
+                    if any(spec['name'] in POI_TOOLS for spec in tools):
+                        execute = locations.wrap(game, execute)
                     if native_interrupt and mode == Mode.INTERRUPT:
                         modes[mode] = ModeOptions(model=None, prompt=prompts[mode], observe=game.observe)
                         continue
@@ -180,6 +187,7 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
                     if hybrid and mode == Mode.TASK: model = TaskBudgetModel(model, controller)
                     if hybrid and mode == Mode.INTERRUPT: model = InterruptGuardModel(model)
                     modes[mode] = ModeOptions(model=model, prompt=prompts[mode], tools=tools, execute=execute,
+                        history_turns=profile.get('history_turns'),
                         switch_schema=peer_switches.get(mode.value) if hybrid else None,
                         observe=game.observe if profile['observe'] else None)
                 options = HarnessOptions(modes=modes, initial_mode=Mode(config['initial_mode']),
@@ -195,6 +203,7 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
                     options.native_interrupt = tick_interrupt
                 if hybrid:
                     options.prepare_entry = controller.prepare_entry
+                    options.task_time_expired = controller.time_expired
                 else:
                     controller = manage_cli_tasks(options, runtime, payload)
                 if record_role is not None:
@@ -222,7 +231,30 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
                             log('ppo_task_boundary', dict(turn=turn, source=source.value, target=target.value,
                                                          observation=await game.observe(), progress=progress))
                         options.task_boundary = record_boundary
-                ending = await run_harness(options, payload, state=runtime)
+                objective = None
+
+                async def check_objective(turn):
+                    nonlocal objective
+                    objective = await observe_objective(game, turn)
+                    result['objective'] = objective
+                    log('rollout_objective', {**objective, 'turn': turn})
+                    if objective['complete']:
+                        raise ObjectiveReached
+
+                if observe_objective:
+                    async def settled_objective(state):
+                        await check_objective(state.turns - 1)
+
+                    options.settled_action = settled_objective
+                try:
+                    if observe_objective:
+                        await check_objective(None)
+                    ending = await run_harness(options, payload, state=runtime)
+                except ObjectiveReached:
+                    ending = dict(reason='world_completed', mode=(runtime.mode or options.initial_mode).value,
+                                  turns=runtime.turns, switches=runtime.switches, text=None)
+                if objective is not None:
+                    ending['objective'] = objective
                 final_progress = await game.progress(finalize=True)
                 if final_progress.get('reward') or final_progress.get('events'):
                     log('global_reward', final_progress)
@@ -270,7 +302,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['validate', 'run'])
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('--record-role', choices=[mode.value for mode in Mode], help='Record behavior token IDs and log probabilities for this role.')
+    parser.add_argument('--record-role', choices=[mode.value for mode in Mode],
+        help='Record behavior tokens and log probabilities for this role. Set BEHAVIOR_VERSION to its checkpoint policy_version.')
     parser.add_argument('--native-interrupt', action='store_true', help='Use the native per-tick Interrupt service.')
     parser.add_argument('--input')
     parser.add_argument('--output', type=Path)

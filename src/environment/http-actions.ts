@@ -212,10 +212,13 @@ export class AgentActions {
       .filter(({ point }) => bot.blockAt(point)?.boundingBox === 'block')
       .sort((a, b) => a.point.distanceTo(vector(bot.entity.position)) - b.point.distanceTo(vector(bot.entity.position)))
     if (!supports.length) throw new ActionError('no_support', 'No solid neighbor can support the placement')
-    let support: typeof supports[number] | undefined
-    for (const candidate of supports) {
-      try { await this.approachBlock(candidate.point, signal); support = candidate; break }
-      catch (error) { this.check(signal); if (!(error instanceof ActionError) || !['path_not_found', 'out_of_reach'].includes(error.code)) throw error }
+    // Use a support visible from this stance before pathfinding to a nearer, hidden one.
+    let support = supports.find(candidate => GoalVisibleBlock.forBot(bot, candidate.point).visibleFrom(bot.entity.position))
+    if (!support) {
+      for (const candidate of supports) {
+        try { await this.approachBlock(candidate.point, signal); support = candidate; break }
+        catch (error) { this.check(signal); if (!(error instanceof ActionError) || !['path_not_found', 'out_of_reach'].includes(error.code)) throw error }
+      }
     }
     if (!support) throw new ActionError('path_not_found', 'No supporting face could be reached')
     const { point, face } = support

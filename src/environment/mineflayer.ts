@@ -479,8 +479,8 @@ export class MineflayerGame implements GamePort {
   }
 
   async digAt(position: Position, collect: boolean, signal: AbortSignal,
-    approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>, collectionTarget?: string) {
-    if (collectionTarget) {
+    approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>, collectionTarget?: string, clearPath = false) {
+    if (collectionTarget || clearPath) {
       const warnings = new CollectionWarnings()
       return warnings.report(() => this.digTarget(position, collect, signal, approach, { name: collectionTarget, warnings }))
     }
@@ -488,20 +488,24 @@ export class MineflayerGame implements GamePort {
   }
 
   private async digTarget(position: Position, collect: boolean, signal: AbortSignal,
-    approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>, collection?: { name: string; warnings: CollectionWarnings }) {
+    approach?: (target: Vec3, signal: AbortSignal) => Promise<unknown>, collection?: { name?: string; warnings: CollectionWarnings }) {
     this.check(signal)
     const bot = this.bot
     const target = vec(position).floored()
+    let expectedName = collection?.name
     const readTarget = () => {
       const block = bot.blockAt(target)
       if (!block) throw new ActionError('not_loaded', 'The target chunk is not loaded')
       if (['air', 'cave_air', 'void_air'].includes(block.name)) throw new ActionError('nothing_to_dig', 'Target is air')
       if (!block.diggable) throw new ActionError('undiggable', 'Target cannot be dug')
-      if (collection && block.name !== collection.name) throw new ActionError('nothing_to_dig', 'Collection target changed')
+      if (expectedName && block.name !== expectedName) throw new ActionError('nothing_to_dig', 'Collection target changed')
       return block
     }
     let block = readTarget()
-    if (collection) await clearCollectionObstructions(this, target, collection.name, signal, collection.warnings)
+    if (collection) {
+      expectedName ??= block.name
+      await clearCollectionObstructions(this, target, expectedName, signal, collection.warnings)
+    }
     if (approach || !bot.canDigBlock(block)) {
       try {
         if (approach) await approach(target, signal)
@@ -535,10 +539,15 @@ export class MineflayerGame implements GamePort {
       return bot.registry.items[typeof drop === 'number' ? drop : drop.id]?.name
     }).filter((name): name is string => Boolean(name))
     const initial = this.inventory()
+    // Dig returns on locally predicted air. The previous use can still be in flight,
+    // so synchronize the penultimate and final uses before selecting the next tool.
+    const heldStack = bot.heldItem
+    const nearBreak = heldStack?.maxDurability && (heldStack.durabilityUsed ?? 0) >= heldStack.maxDurability - 2
     const started = Date.now()
     if (collection) await digForCollection(bot, block, signal, collection.warnings)
     else await bot.dig(block)
     const digMs = Date.now() - started
+    if (nearBreak) await this.confirmInventory(signal)
     const changed = bot.blockAt(target)
     if (!changed) throw new ActionError('not_loaded', 'The target chunk unloaded before the dig could be verified')
     if (changed.type === block.type) throw new ActionError('effect_unconfirmed', 'Target block was not changed')

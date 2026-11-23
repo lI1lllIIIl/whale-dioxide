@@ -4,7 +4,7 @@
   "initial_mode": "thinking",
   "max_turns": 1000,
   "history_turns": 3,
-  "max_context_chars": 42000,
+  "max_context_chars": null,
   "local_map": {
     "radius": 4,
     "y_offsets": [
@@ -15,6 +15,7 @@
   },
   "modes": {
     "task": {
+      "history_turns": 8,
       "model": {
         "endpoint_env": "AIMC_TASK_ENDPOINT",
         "model_env": "AIMC_TASK_MODEL",
@@ -37,6 +38,8 @@
         "navigate",
         "collect_blocks",
         "dig_block",
+        "dig_staircase",
+        "dig_tunnel",
         "query_recipe",
         "craft",
         "place_block",
@@ -53,6 +56,7 @@
         "skill_escape_and_heal",
         "skill_gather_wood_and_tools",
         "skill_stone_age",
+        "skill_hunt_food",
         "skill_smelt_iron_gear",
         "skill_safe_camp"
       ]
@@ -72,6 +76,7 @@
       "prompt_file": "prompts/distilled-v2/thinking.txt",
       "observe": true,
       "tools": [
+        "read_skill",
         "query_recipe"
       ]
     },

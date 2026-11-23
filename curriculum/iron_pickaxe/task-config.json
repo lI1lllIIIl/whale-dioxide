@@ -1,0 +1,15 @@
+{
+  "algorithm": {"name": "ppo", "minibatch_decisions": 512, "microbatch_decisions": 1, "gamma": 1.0, "gae_lambda": 0.95, "value_coefficient": 0.5, "value_clip_range": 0.2, "normalize_advantages": true},
+  "optimizer": {"learning_rate": 8e-06, "clip_range": 0.2, "kl_beta": 0.04, "epochs_per_group": 1, "max_grad_norm": 1.0, "completion_chunk_tokens": 1024},
+  "thinking_reward_source": "minecraft_advancements",
+  "task_reward_accounting": {"allocated_budget_per_minute": 0.01, "unused_budget_per_minute": 0, "process_pool_fraction": 0.5, "invalid_decision_penalty": 0.1},
+  "progress_rewards": {"advancement_reward": 1.0, "milestone_rewards": {"crafting_table": 1.0, "cobblestone": 1.0, "stone_pickaxe": 1.0, "iron_pickaxe": 2.0, "iron_armor": 1.5, "diamond_armor": 2.0, "enter_nether": 1.0, "find_fortress": 1.0, "blaze_rod": 1.0, "find_stronghold": 1.0, "kill_dragon": 1.0}, "pearl_reward": 5.0},
+  "role": "survival-task",
+  "split": "train",
+  "policy": {"model": "Qwen/Qwen3.5-9B", "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a", "model_dir": "training-bases/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a", "family": "qwen35", "max_context_tokens": 16384, "max_new_tokens": 512, "history_turns": 3, "quantization": "none", "lora_r": 8, "lora_alpha": 16, "temperature": 1.0, "top_p": 1.0, "top_k": 0},
+  "goal": "Survive in this natural world and progress through wood, stone, and iron tools.",
+  "episode_seconds": 600,
+  "max_groups": 1,
+  "seed": 20261122,
+  "reward_source": "harness/game_progress.py"
+}

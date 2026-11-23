@@ -30,7 +30,6 @@ class GameClient:
         self.connected = False
         self.tracker = GameProgress()
         self.active_scope = None
-        self._skip_local_map = False
         self.local_map = map_settings(local_map)
 
     @classmethod
@@ -86,8 +85,6 @@ class GameClient:
             return payload['result']
         error = payload.get('error') if isinstance(payload, dict) else None
         if isinstance(error, dict) and isinstance(error.get('code'), str):
-            if error['code'] == 'unknown_api' and path == '/query_recipe':
-                raise HarnessError('unsupported_tool', 'query_recipe is unavailable on this API version; call skill_* or craft directly')
             fatal = response.status_code in (401, 403, 404) or error['code'] in (
                 'not_connected', 'session_invalid', 'unknown_api', 'unauthorized', 'forbidden',
             )
@@ -128,7 +125,7 @@ class GameClient:
         scan = await self._post('/get_entities', radius=32)
         entities = scan['entities']
         blocks = await self._post('/find_blocks', radius=NEARBY_BLOCKS_RADIUS)
-        local_map = None if getattr(self, '_skip_local_map', False) else await self._read_local_map(status['pos'])
+        local_map = await self._read_local_map(status['pos'])
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
                 'inventory_items': inventory['items'],
@@ -206,7 +203,7 @@ class GameClient:
             advancements_ready = result.get('ready', True)
             advancements = result['advancements'] if advancements_ready else []
         except HarnessError as error:
-            if error.code not in ('not_ready', 'wrong_server', 'dead'):
+            if error.code != 'not_ready':
                 raise
             advancements = []
             advancements_ready = False
@@ -286,6 +283,12 @@ class GameClient:
             return {'observation': await self._observe()}
         if method == 'observe':
             return await self._observe()
+        if method == 'inventory':
+            return await self._request('GET', '/inventory')
+        if method == 'location':
+            status = await self._request('GET', '/status')
+            return dict(position=point(status['pos']), dimension=status['dimension'],
+                        on_ground=status['on_ground'], alive=status['alive'])
         if method == 'progress':
             return await self._progress(**arguments)
         if method == 'step':
@@ -304,7 +307,7 @@ class GameClient:
                 try:
                     return await self._dispatch(method, arguments)
                 except TransportError as error:
-                    if error.code != 'not_connected' or not self.connected or method not in ('observe', 'progress', 'step'):
+                    if error.code != 'not_connected' or not self.connected or method not in ('observe', 'inventory', 'location', 'progress', 'step'):
                         raise
                     # The HTTP event stream survives a Minecraft disconnect.
                     # Reconnect once without resetting advancement/death credit.
@@ -319,7 +322,7 @@ class GameClient:
                             started_at=stamped(), elapsed_ms=0)
                     return await self._dispatch(method, arguments)
             except BaseException as error:
-                if isinstance(error, asyncio.CancelledError) and method in ('observe', 'progress', 'spec'):
+                if isinstance(error, asyncio.CancelledError) and method in ('observe', 'inventory', 'location', 'progress', 'spec'):
                     # Cancelling a read at a rollout deadline must not destroy
                     # the service needed for final observation/progress polls.
                     raise

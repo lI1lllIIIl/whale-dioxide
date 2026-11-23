@@ -17,7 +17,7 @@
             "object",
             "null"
           ],
-          "description": "Structured task handoff object (thinking->task) or null (returning to thinking)."
+          "description": "For a delegated kill, pass an object with kill_entity_ids containing observed entity IDs. For a return to Thinking, pass an object with a brief factual note when the task learned something missing from the current observation, or null. Use null for defense without a kill goal."
         }
       },
       "required": [

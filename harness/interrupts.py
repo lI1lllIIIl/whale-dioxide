@@ -66,8 +66,7 @@ class InterruptManager:
         matching = [t for t in self.triggers if t.matches(event)]
         if not matching: return False
         trigger = max(matching, key=lambda t: t.priority)
-        normalized = _normalize_combat_event(event)
-        item = dict(trigger=trigger.name, priority=trigger.priority, event=normalized, count=1)
+        item = dict(trigger=trigger.name, priority=trigger.priority, event=copy.deepcopy(event), count=1)
         self.last_event = self.clock()
         target = self.frame['events'] if self.frame else self.pending
         for index, previous in enumerate(target):
@@ -218,6 +217,22 @@ class InterruptManager:
             'max_decisions', 'max_seconds', 'started_game_seconds', 'decisions', 'budget_expired') if key in task})
 
     def enter(self, source, observation, *, phase, result=None, payload=None, fallback_context=None):
+        target_ids = []
+        if payload is not None:
+            try:
+                request = json.loads(payload)
+            except ValueError:
+                request = None
+            if isinstance(request, dict) and 'kill_entity_ids' in request:
+                ids = request['kill_entity_ids']
+                if not isinstance(ids, list) or any(type(value) is not int or value < 1 for value in ids):
+                    raise HarnessError('invalid_arguments', 'kill_entity_ids must contain positive integer entity IDs')
+                target_ids = list(dict.fromkeys(ids))
+                nearby = {item['id'] for item in observation.get('nearby_entities', [])
+                          if item.get('type') in ('hostile', 'animal') and item.get('health') != 0
+                          and item.get('line_of_sight') is True}
+                if any(identity not in nearby for identity in target_ids):
+                    raise HarnessError('target_not_visible', 'Requested kill target is absent from the current encounter')
         if self.frame: raise HarnessError('interrupt_nested', 'An interrupt is already active')
         self.epoch += 1
         events = sorted(self.pending, key=lambda item: -item['priority'])
@@ -226,6 +241,7 @@ class InterruptManager:
         self.entered_at = self.last_event = self.clock()
         self.frame = dict(id=self.epoch, source=Mode(source).value, phase=phase,
             task=self.task_summary(self.context() or fallback_context), events=events, request=payload,
+            kill_entity_ids=target_ids,
             interrupted_result=copy.deepcopy(result), entry_observation=copy.deepcopy(observation))
         self.log('interrupt_entered', copy.deepcopy(self.frame))
         return json.dumps(clean(without_local_map(dict(kind='interrupt_entry', **self.frame))), ensure_ascii=False)
@@ -233,9 +249,9 @@ class InterruptManager:
     def active_context(self):
         if not self.frame: return None
         return copy.deepcopy(dict(id=self.frame['id'], source=self.frame['source'], events=self.frame['events'],
-            task_id=(self.frame['task'] or {}).get('task_id')))
+            kill_entity_ids=self.frame.get('kill_entity_ids', []), task_id=(self.frame['task'] or {}).get('task_id')))
 
-    def exit(self, target, report, observation):
+    def exit(self, target, report, observation, *, native_reason=None):
         if not self.frame: raise HarnessError('interrupt_missing_context', 'No suspended interrupt context')
         if self.failure: raise self.failure
         entry_death = (self.frame.get('entry_observation') or {}).get('last_death')
@@ -248,12 +264,12 @@ class InterruptManager:
         ) if isinstance(death_t, (int, float)) else True
         quiet_bypass = (died_since_entry and not post_death_event and isinstance(observation, dict)
                         and observation.get('alive') is not False and observation.get('health', 1) > 0)
-        if self.clock()-self.last_event < self.quiet_seconds and not quiet_bypass:
+        if self.clock()-self.last_event < self.quiet_seconds and not (quiet_bypass or native_reason):
             raise HarnessError('interrupt_not_quiet', 'Recent combat events: remain in interrupt and observe or act')
         target = Mode(target)
         if target not in (Mode.TASK, Mode.THINKING): raise HarnessError('invalid_arguments', 'Return to task or thinking')
         task = self.context()
-        reason = 'requested_return'
+        reason = native_reason or 'requested_return'
         if target == Mode.TASK:
             invalid = (self.frame['source'] != 'task' or not observation.get('connected', True)
                 or observation.get('alive') is False or observation.get('health', 1) <= 0
@@ -322,108 +338,13 @@ def configured_manager(game, value, **kwargs):
         quiet_seconds=value['quiet_ms']/1000, triggers=value['triggers'], **kwargs)
 
 
-COMBAT_DAMAGE_SOURCES = frozenset({
-    'mob_attack',
-    'mob_attack_no_aggro',
-    'mob_projectile',
-    'arrow',
-    'trident',
-    'player_attack',
-    'player_explosion',
-    'explosion',
-    'fireball',
-    'unattributed_fireball',
-    'wither_skull',
-    'sonic_boom',
-    'indirect_magic',
-    'magic',
-    'thorns',
-    'sting',
-    'spit',
-    'wind_charge',
-})
-
-NON_COMBAT_DAMAGE_SOURCES = frozenset({
-    'fall',
-    'starve',
-    'drown',
-    'in_wall',
-    'cramming',
-    'cactus',
-    'sweet_berry_bush',
-    'freeze',
-    'hot_floor',
-    'on_fire',
-    'in_fire',
-    'lava',
-    'dry_out',
-    'fly_into_wall',
-    'stalagmite',
-    'falling_block',
-    'falling_anvil',
-    'falling_stalactite',
-    'out_of_world',
-    'generic',
-})
-
-
-def _event_source(event):
-    src = event.get('source')
-    if not isinstance(src, str):
-        return ''
-    return src.strip().lower().removeprefix('minecraft:')
-
-
-def _is_entity_damage_event(event):
-    etype = event.get('type')
-    if etype == 'damage_source' and event.get('responsible_entity_id') is not None:
-        return True
-    if etype == 'hurt':
-        src_ent = event.get('source_entity')
-        if isinstance(src_ent, dict) and src_ent.get('id') is not None:
-            return True
-        if _event_source(event) in COMBAT_DAMAGE_SOURCES:
-            return True
-    return False
-
-
-def _is_hostile_hurt_event(event):
-    if event.get('type') != 'hurt':
-        return False
-    if event.get('monster_damage') is True:
-        return True
-    attacker = event.get('likely_attacker')
-    if isinstance(attacker, dict) and attacker.get('name'):
-        if _event_source(event) not in NON_COMBAT_DAMAGE_SOURCES:
-            return True
-    return False
-
-
-def _normalize_combat_event(event):
-    out = copy.deepcopy(event)
-    if out.get('type') == 'hurt':
-        src_ent = out.get('source_entity')
-        if isinstance(src_ent, dict):
-            if src_ent.get('id') is not None and out.get('responsible_entity_id') is None:
-                out['responsible_entity_id'] = src_ent['id']
-            if src_ent.get('name') and not out.get('attacker_name'):
-                out['attacker_name'] = src_ent['name']
-        attacker = out.get('likely_attacker')
-        if isinstance(attacker, dict):
-            if attacker.get('name') and not out.get('attacker_name'):
-                out['attacker_name'] = attacker['name']
-            if attacker.get('id') is not None and out.get('responsible_entity_id') is None:
-                out['responsible_entity_id'] = attacker['id']
-            if attacker.get('dist') is not None and out.get('attacker_distance') is None:
-                out['attacker_distance'] = attacker['dist']
-    return out
-
-
 def combat_manager(*, triggers=None, **kwargs):
     manager = InterruptManager(**kwargs)
     selected = ['entity_damage', 'hostile_hurt'] if triggers is None else triggers
     if 'entity_damage' in selected:
-        manager.register('entity_damage', _is_entity_damage_event, priority=100)
+        manager.register('entity_damage', lambda event: event['type'] == 'damage_source'
+            and event.get('responsible_entity_id') is not None, priority=100)
     if 'hostile_hurt' in selected:
-        manager.register('hostile_hurt', _is_hostile_hurt_event, priority=90)
+        manager.register('hostile_hurt', lambda event: event['type'] == 'hurt'
+            and event.get('monster_damage') is True, priority=90)
     return manager

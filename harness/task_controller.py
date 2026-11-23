@@ -7,7 +7,7 @@ import time
 from .context import clean
 from .local_map import without_local_map
 from .runner import ControllerTransition, Entry, Mode
-from .task_conditions import UNKNOWN, assess_conditions
+from .task_conditions import UNKNOWN, assess_conditions, task_return_note
 
 
 class TaskBudgetController:
@@ -51,6 +51,10 @@ class TaskBudgetController:
         }
         return self.current
 
+    def time_expired(self):
+        task = self.current
+        return task is not None and time.monotonic() - task['started_at'] >= task['max_seconds']
+
     def assess(self, state=None):
         obs = state if isinstance(state, dict) else self.latest_state
         task = self.current
@@ -77,6 +81,9 @@ class TaskBudgetController:
                 'end_reason': reason,
                 'condition_state': assessment.get('state', UNKNOWN),
             }
+            note = task_return_note(entry.payload) if reason != 'task_death' else None
+            if note:
+                report['note'] = note
             self.current = None
             return Entry(entry.source, entry.target, json.dumps(report, ensure_ascii=False, separators=(',', ':')))
         if entry.target == Mode.THINKING:
@@ -132,6 +139,17 @@ class TaskBudgetModel(_ModelWrapper):
     def __init__(self, inner, controller):
         super().__init__(inner)
         self.controller = controller
+        self.candidate = None
+
+    def accept(self):
+        self.candidate = None
+        super().accept()
+
+    def discard(self):
+        if self.candidate is not None:
+            self.candidate['decisions'] -= 1
+            self.candidate = None
+        super().discard()
 
     async def complete(self, messages, tools):
         task = self.controller.current
@@ -162,6 +180,7 @@ class TaskBudgetModel(_ModelWrapper):
                 updated[idx]['content'] = json.dumps(obs_copy, ensure_ascii=False, separators=(',', ':'))
                 messages = updated
             task['decisions'] += 1
+            self.candidate = task
         return await self.inner.complete(messages, tools)
 
 

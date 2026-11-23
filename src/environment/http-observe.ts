@@ -1,4 +1,5 @@
 import { componentView } from './item-components.ts'
+import { entityInSight } from './sight.ts'
 import type { Bot } from 'mineflayer'
 import type { MineflayerGame } from './mineflayer.ts'
 import { ActionError } from '../runtime/errors.ts'
@@ -75,7 +76,8 @@ export function getEntities({ bot }: MineflayerGame, body: Body) {
   const types = body.types
   if (types !== undefined && (!Array.isArray(types) || types.some(value => typeof value !== 'string'))) throw badArgs('types must be an array of entity names or categories')
   return { origin: [bot.entity.position.x, bot.entity.position.y, bot.entity.position.z],
-    radius, entities: entities(bot, radius, types) }
+    radius, entities: entities(bot, radius, types).map(row => row.type === 'animal' || row.type === 'hostile'
+      ? { ...row, line_of_sight: entityInSight(bot, bot.entities[row.id]) } : row) }
 }
 
 export function effects(bot: Bot) {

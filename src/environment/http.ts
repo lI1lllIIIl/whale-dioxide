@@ -225,11 +225,12 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
       switch (path) {
         case '/move_to': return operations.move(body, signal)
         case '/dig': {
-          const { collect = true } = body
+          const { collect = true, clear_path = false } = body
           if (typeof collect !== 'boolean') throw badArgs('collect must be a boolean')
+          if (typeof clear_path !== 'boolean') throw badArgs('clear_path must be a boolean')
           const { x, y, z } = position(body)
           return session.digAt({ x, y, z }, collect, signal, (target, active) => operations.approachBlock(target, active),
-            body.collection_target === undefined ? undefined : registryName(name(body.collection_target, 'collection_target')))
+            body.collection_target === undefined ? undefined : registryName(name(body.collection_target, 'collection_target')), clear_path)
         }
         case '/place': return operations.place(body, signal)
         case '/interact': return operations.interact(body, signal)

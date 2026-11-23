@@ -16,7 +16,7 @@ from .program_task_rewards import CONTINUATION_VERSION, score_world
 from .rollout import validate_group
 
 ROLLOUT_VERSION = 'frozen-task-ppo-rollout-v1'
-COMPLETE_WORLD_REASONS = frozenset(('kill_dragon', 'world_time_budget', 'world_turn_budget'))
+COMPLETE_WORLD_REASONS = frozenset(('kill_dragon', 'world_completed', 'world_time_budget', 'world_turn_budget'))
 TASK_REWARDS = dict(
     task_success_reward=1., model_error_penalty=.05, successful_tool_reward=.005, task_death_penalty=.05,
     successful_tool_scope=['recover_drops', 'navigate', 'collect_blocks', 'dig_block', 'craft',
@@ -78,7 +78,9 @@ def advancement_ids(progress):
     return set(progress['completed_advancements'])
 
 
-def prepare_world(record, identity):
+def prepare_world(record, identity, *, task_credit='with-continuation'):
+    if task_credit not in ('with-continuation', 'task-local'):
+        raise ValueError('Unknown Task credit mode: '+task_credit)
     if record.get('version') != ROLLOUT_VERSION:
         raise ValueError('Rollout lacks replay evidence. Record a new world with --record-task-ppo.')
     if record['behavior'] != identity:
@@ -129,7 +131,9 @@ def prepare_world(record, identity):
     for episode in episodes:
         continuation = episode['continuation']
         ids = set(continuation['advancement_ids']) - owned_advancements[episode['task_id']]
-        continuation.update(advancement_ids=sorted(ids), reward=len(ids))
+        continuation.update(advancement_ids=sorted(ids), reward=len(ids) if task_credit == 'with-continuation' else 0)
+        if task_credit == 'task-local':
+            continuation['credit_mode'] = task_credit
     return episodes
 
 

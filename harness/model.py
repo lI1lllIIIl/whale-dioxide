@@ -8,6 +8,7 @@ import os
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+from .thinking_gate import reasoning_enabled
 from .runner import HarnessError, validate_message
 
 
@@ -77,8 +78,21 @@ class ChatModel:
         self.client = client
         self.owned = client is None
         self.control_origin = None
-        self.ppo_trace = None
+        self._ppo_trace = None
+        self._behavior_version = env.get('BEHAVIOR_VERSION')
         self._pending_response_id = None
+
+    @property
+    def ppo_trace(self):
+        return self._ppo_trace
+
+    @ppo_trace.setter
+    def ppo_trace(self, path):
+        if path is not None:
+            if self._behavior_version is None:
+                raise ValueError('Set BEHAVIOR_VERSION to the checkpoint policy_version of the recorded role')
+            self._behavior_version = int(self._behavior_version)
+        self._ppo_trace = path
 
     def _write_trace(self, suffix, row):
         with self.ppo_trace.with_suffix(suffix).open('a', encoding='utf-8') as stream:
@@ -93,7 +107,7 @@ class ChatModel:
             for token, entry in zip(completion, entries)
         ):
             raise ValueError('Returned token IDs and behavior log probabilities do not match')
-        self._write_trace('.behavior.jsonl', dict(response_id=body['id'], policy_version=int(os.environ.get('BEHAVIOR_VERSION', 0)),
+        self._write_trace('.behavior.jsonl', dict(response_id=body['id'], policy_version=self._behavior_version,
             prompt_ids=prompt, completion_ids=completion, behavior_logprobs=[entry['logprob'] for entry in entries],
             finish_reason=choice['finish_reason']))
         self._pending_response_id = body['id']
@@ -177,6 +191,7 @@ class ChatModel:
         import httpx  # Offline config/runner imports need no HTTP dependency.
         self._client()
         timeout = self.options['timeout_ms'] / 1000
+        enabled = reasoning_enabled(self.options.get('enable_thinking'))
         if self.provider == 'deepseek':
             # DeepSeek strict tools require the beta endpoint and a restricted
             # schema. Ordinary tools keep optional arguments and local checks.
@@ -187,6 +202,10 @@ class ChatModel:
             for key in ('thinking', 'reasoning_effort'):
                 if key in self.options:
                     body[key] = {'type': self.options[key]} if key == 'thinking' else self.options[key]
+            if enabled is not None:
+                body['thinking'] = {'type': 'enabled' if enabled else 'disabled'}
+                if not enabled or body.get('reasoning_effort') == {'type': 'none'}:
+                    body.pop('reasoning_effort', None)
         else:
             body = {'model': self.model, 'messages': messages,
                 # Optional Agent API controls use ordinary JSON Schema;
@@ -196,8 +215,8 @@ class ChatModel:
                     for tool in tools],
                 'tool_choice': 'auto', 'parallel_tool_calls': False,
                 'max_completion_tokens': self.options['max_completion_tokens']}
-            if 'enable_thinking' in self.options:
-                body['chat_template_kwargs'] = {'enable_thinking': self.options['enable_thinking']}
+            if enabled is not None:
+                body['chat_template_kwargs'] = {'enable_thinking': enabled}
         if self.ppo_trace is not None:
             self.discard()
             body.update(return_token_ids=True, return_tokens_as_token_ids=True, logprobs=True,

@@ -5,6 +5,8 @@ import subprocess
 from .assistance import assisted
 from .game import ROOT
 from .game_tools import TOOLS
+from .poi import TOOLS as POI_TOOLS
+from .game_skills import GAME_SKILL_TOOLS
 from .hybrid_skills import HYBRID_TOOLS
 from .runner import Mode
 from .interrupts import settings
@@ -46,19 +48,24 @@ def read_config(path):
     Mode(config['initial_mode'])
     integer(config['max_turns'], 1, 1000, 'max_turns')
     integer(config['history_turns'], 1, 50, 'history_turns')
-    integer(config['max_context_chars'], 1, 1000000, 'max_context_chars')
+    if config['max_context_chars'] is not None:
+        integer(config['max_context_chars'], 1, 1000000, 'max_context_chars')
     text(config['environment'], 'environment')
     environment_path = (path.parent/config['environment']).resolve()
     subprocess.run(['node', str(ROOT/'src/cli.ts'), 'validate', '--config', str(environment_path)],
                    cwd=ROOT, capture_output=True, text=True, check=True)
     environment = json.loads(environment_path.read_text())
-    tools = [*TOOLS, *HYBRID_TOOLS]
+    tools = [*TOOLS, *HYBRID_TOOLS, *GAME_SKILL_TOOLS, *POI_TOOLS]
     names = {tool['name'] for tool in tools}
     exact(config['modes'], 'task thinking interrupt', 'modes')
     prompts = {}
     for mode in Mode:
         entry = config['modes'][mode.value]
-        exact(entry, 'model prompt_file tools observe', mode.value)
+        fields = 'model prompt_file tools observe'
+        if 'history_turns' in entry:
+            fields += ' history_turns'
+            integer(entry['history_turns'], 1, 50, 'mode history_turns')
+        exact(entry, fields, mode.value)
         validate_model_options(entry['model'])
         for name in ['endpoint_env', 'model_env', 'api_key_env', 'api_key_file']:
             if name in entry['model']:

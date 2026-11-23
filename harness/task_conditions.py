@@ -50,6 +50,8 @@ TASK_HANDOFF_SCHEMA = dict(type='object', additionalProperties=False,
         budget=dict(type=['object', 'null'], additionalProperties=False, properties={
             key: dict(type=['integer', 'null'], minimum=1) for key in ('max_decisions', 'max_seconds')},
             description='Omitted or empty limits use controller defaults; supplied limits are clamped.'),
+        skill_refs=dict(type=['array', 'null'], items=dict(type='string'),
+            description='Game guide names assigned by Thinking for this subgoal. Omit or pass [] for none.'),
         hint_ids=dict(type=['array', 'null'], maxItems=3, uniqueItems=True, items=dict(type='string'))))
 
 
@@ -141,6 +143,16 @@ def validate_condition_registry(conditions, observation):
             if 'item' in condition:item_predicates.validate_registry(dict(items=condition['item']),observation)
 
 
+def normalize_skill_refs(contract):
+    if 'skill_refs' in contract:
+        refs = contract['skill_refs']
+        if refs is None:
+            refs = []
+        if not isinstance(refs, list) or any(not isinstance(name, str) for name in refs):
+            raise ValueError('skill_refs must be a list of game guide names or null')
+        contract['skill_refs'] = list(dict.fromkeys(refs))
+
+
 def validate_task_handoff(contract, *, dimension=None):
     """Normalize empty optional fields without inventing goals or success evidence."""
     fields = set(TASK_HANDOFF_SCHEMA['properties'])
@@ -158,6 +170,7 @@ def validate_task_handoff(contract, *, dimension=None):
         contract['dimension'] = dimension
     if contract['target_position'] == {}:
         contract['target_position'] = None
+    normalize_skill_refs(contract)
     if 'hint_ids' in contract:
         from .runtime_hints import validate_ids
         if contract['hint_ids'] is None:
@@ -193,6 +206,16 @@ def validate_task_handoff(contract, *, dimension=None):
     return contract
 
 
+def task_return_note(payload):
+    try:
+        value = json.loads(payload)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(value, dict) and isinstance(value.get('note'), str):
+        return value['note'].strip() or None
+    return None
+
+
 def payload_conditions(payload):
     """Read conditions from a payload already normalized at the entry boundary."""
     try:
@@ -212,6 +235,7 @@ def normalize_task_payload(payload, *, structured=False, dimension=None, observa
         contract=validate_task_handoff(contract,dimension=dimension)
     elif isinstance(contract,dict):
         contract=copy.deepcopy(contract)
+        normalize_skill_refs(contract)
         if 'hint_ids' in contract:
             from .runtime_hints import validate_ids
             validate_ids(contract['hint_ids'])

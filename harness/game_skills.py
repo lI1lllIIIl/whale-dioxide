@@ -1,0 +1,209 @@
+"""On-demand game guides and bounded excavation over the standard Agent API."""
+import asyncio
+import math
+from pathlib import Path
+
+from .game_tools import FACES, POSITION, choices, integer, point, tool, validate
+from .local_map import SOIL, STONE
+from .runner import HarnessError, TransportError
+
+GUIDES = Path(__file__).resolve().parents[1] / 'configs/harness/skills'
+MINING_GUIDE_ALIASES = {'iron_mining', 'mining_survey', 'cave_passage'}
+AIR = {'air', 'cave_air', 'void_air'}
+FLOOR = STONE | (SOIL - {'mud', 'farmland', 'dirt_path'}) | {
+    'bedrock', 'sandstone', 'red_sandstone', 'dripstone_block', 'gravel', 'sand', 'red_sand'}
+ORES = ('iron_ore', 'deepslate_iron_ore')
+DIRECTIONS = choices('north', 'east', 'south', 'west')
+CUTS = {
+    'dig_staircase': tool('dig_staircase', 'Excavate a walkable descending stair in the chosen direction. Advance one block forward and one down per step. Stops at an opening, hazard or iron ore.',
+                          direction=DIRECTIONS, steps=integer(1, 8)),
+    'dig_tunnel': tool('dig_tunnel', 'Excavate and advance through one level section up to four blocks long, one block wide and two blocks high. Stops at an opening, hazard or iron ore.',
+                       direction=DIRECTIONS, steps=integer(1, 4)),
+}
+
+
+def guides():
+    return {path.stem: path for path in sorted(GUIDES.glob('*.md'))}
+
+
+def canonical_guide(name):
+    return 'mining' if name in MINING_GUIDE_ALIASES else name
+
+
+def read_guide(name, files):
+    name = canonical_guide(name)
+    if name not in files:
+        raise HarnessError('unknown_guide', f'Available guides: {", ".join(files)}')
+    return files[name].read_text().strip()
+
+
+READ_SKILL = tool('read_skill', 'Read a game guide by its catalog name. Omit guide to list the available guides.',
+                  required=[], guide={'type': 'string'})
+
+
+DESCEND = tool('descend_to_y', 'Descend a walkable, protected staircase to the requested feet-block Y and stop there. Optional initial heading.',
+               required=['target_y'], target_y=POSITION['properties']['y'], direction=DIRECTIONS)
+MINE_IRON = tool('mine_iron', 'Search both iron ores, descend to the working Y, then excavate a level gallery and collect raw iron. Defaults: Y=16, 16 new raw iron, 128 steps. Returns confirmed pickups and stopping reason.',
+                 required=[], target_y=POSITION['properties']['y'], count=integer(1, 64),
+                 max_steps=integer(1, 512), direction=DIRECTIONS)
+
+GAME_SKILL_TOOLS = [READ_SKILL, *CUTS.values(), DESCEND, MINE_IRON]
+
+
+async def check_cut_liquids(game, pos):
+    x, y, z = pos
+    for dx, dy, dz in FACES.values():
+        at = [x+dx, y+dy, z+dz]
+        adjacent = await game._post('/get_block', pos=at)
+        if adjacent['name'] in ('water', 'lava') or adjacent.get('properties', {}).get('waterlogged') is True:
+            error = HarnessError('liquid_at_cut', f"liquid_at_cut at {at}: {adjacent['name']}")
+            error.details = dict(position=point(at), block=adjacent['name'])
+            raise error
+
+
+async def execute_game_skill(game, name, args):
+    if name == 'read_skill':
+        validate(READ_SKILL['parameters'], args)
+        files = guides()
+        guide = args.get('guide')
+        if guide is None:
+            return {'guides': list(files)}
+        return {'guide': guide, 'text': read_guide(guide, files)}
+
+    if name == DESCEND['name']:
+        from .descend_to_y import descend_to_y
+        validate(DESCEND['parameters'], args)
+        return await descend_to_y(game, args)
+    if name == MINE_IRON['name']:
+        from .mine_iron import mine_iron
+        validate(MINE_IRON['parameters'], args)
+        return await mine_iron(game, args)
+    if name not in CUTS:
+        raise HarnessError('unknown_tool', f'Unknown game tool {name}')
+    validate(CUTS[name]['parameters'], args)
+    return await excavate(game, name, args)
+
+
+async def confirm_landing(game, y):
+    # The movement receipt can arrive one physics tick before the player settles.
+    for _ in range(12):
+        status = await game._request('GET', '/status')
+        pos = tuple(map(math.floor, status['pos']))
+        if status['on_ground'] and pos[1] == y:
+            return pos
+        if pos[1] < y:
+            break
+        await asyncio.sleep(0.05)
+    raise HarnessError('unsupported_landing', f'Could not confirm a grounded landing at Y={y}.')
+
+
+async def cut_block(game, pos, block, *, clear_falling, landing_y):
+    async def dig(at, name):
+        await check_cut_liquids(game, at)
+        await game._post('/dig', pos=at, collection_target=name, collect=False)
+
+    try:
+        await dig(pos, block)
+        return 1
+    except TransportError:
+        raise
+    except HarnessError as error:
+        warnings = getattr(error, 'details', {}).get('warnings', ())
+        x, y, z = pos
+        if not (clear_falling and error.code == 'unsafe_dig' and any(
+            w.get('position') == point((x, y + 1, z)) and 'fall if its support is mined' in w['message']
+            for w in warnings
+        )):
+            raise
+        # Only remove a stack whose top we can reach from the stair, top first.
+        falling = []
+        for h in range(y + 1, landing_y + 6):
+            at = [x, h, z]
+            name = (await game._post('/get_block', pos=at))['name']
+            if name not in ('sand', 'red_sand', 'gravel'):
+                break
+            if h > landing_y + 4:
+                raise
+            falling.append((at, name))
+        if not falling:
+            raise
+    for at, name in reversed(falling):
+        await dig(at, name)
+    await dig(pos, block)
+    return len(falling) + 1
+
+
+async def excavate(game, name, args, *, protect=None):
+    status = await game._request('GET', '/status')
+    x, y, z = map(math.floor, status['pos'])
+    dx, _, dz = FACES[args['direction']]
+    descent = int(name == 'dig_staircase')
+    completed = 0
+    dug = 0
+
+    def stop(reason, where, block):
+        error = HarnessError(reason, f'{reason} at {where}: {block}')
+        error.details = dict(position=point(where), block=block)
+        raise error
+
+    # Check support and both ends of the clearance before opening this column.
+    # Descending needs one extra block of clearance at the previous head height.
+    try:
+        for _ in range(args['steps']):
+            nx, ny, nz = x + dx, y - descent, z + dz
+            column = {}
+            for h in range(ny - 1, y + 2):
+                column[h] = (await game._post('/get_block', pos=[nx, h, nz]))['name']
+            floor = column[ny - 1]
+            needs_floor = floor in AIR and protect is not None
+            if not needs_floor and floor not in FLOOR and not floor.endswith('_ore'):
+                stop('unsupported_floor', [nx, ny - 1, nz], floor)
+            if not protect and all(column[h] in AIR for h in (ny, ny + 1)):
+                stop('open_passage', [nx, ny, nz], column[ny])
+
+            async def seal():
+                await protect(game, nx, ny, nz, args['direction'], bool(descent), column)
+                if needs_floor:
+                    actual = (await game._post('/get_block', pos=[nx, ny - 1, nz]))['name']
+                    if actual not in FLOOR and not actual.endswith('_ore'):
+                        stop('unsupported_floor', [nx, ny - 1, nz], actual)
+
+            # Clear the line of sight first. Support a solid toe over a void before digging it.
+            seal_before_toe = needs_floor and column[ny] not in AIR
+            for h in range(y + 1, ny - 1, -1):
+                pos = [nx, h, nz]
+                block = column[h]
+                if block in ORES:
+                    # The pickup can move the bot to the ore before we resume this cut.
+                    if protect:
+                        await seal()
+                    result = dict(stopped='iron_exposed', ore=block, ore_position=point(pos),
+                                  steps_completed=completed, blocks_dug=dug, last_completed_position=point([x, y, z]))
+                    if protect:
+                        result['protected_landing'] = point((nx, ny, nz))
+                    return result
+                if block in AIR:
+                    continue
+                if block in ('water', 'lava', 'bedrock'):
+                    stop('blocked_cut', pos, block)
+                if seal_before_toe and h == ny:
+                    await seal()
+                dug += await cut_block(game, pos, block, clear_falling=protect is not None, landing_y=y)
+            if protect and not seal_before_toe:
+                await seal()
+            dest = [nx, ny, nz]
+            move = await game._post('/move_to', pos=dest, range=0)
+            if move['distance_to_target'] != 0:
+                stop('step_incomplete', dest, 'destination not reached')
+            if protect and await confirm_landing(game, ny) != (nx, ny, nz):
+                stop('step_incomplete', dest, 'grounded feet outside the destination')
+            completed += 1
+            x, y, z = nx, ny, nz
+    except TransportError:
+        raise
+    except HarnessError as error:
+        error.details = {**(getattr(error, 'details', {}) or {}),
+                         'steps_completed': completed, 'blocks_dug': dug,
+                         'last_completed_position': point([x, y, z])}
+        raise
+    return dict(steps_completed=completed, blocks_dug=dug, position=point([x, y, z]))
