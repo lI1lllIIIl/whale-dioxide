@@ -1,10 +1,6 @@
 {
   "name": "default-survival-progression",
-  "description": "End-to-end multi-scenario curriculum chaining iron_pickaxe -> food -> iron_armor -> navigation -> diamond with automatic parent checkpoint handoff.",
-  "initial_parents": {
-    "thinking": "/workspace/aimc/runs/iron-ppo-v8-zero-relapse-20261123/work/runs/iron/24-thinking/checkpoint",
-    "task": "/workspace/aimc/runs/iron-ppo-v8-zero-relapse-20261123/work/runs/iron/25-task/checkpoint"
-  },
+  "description": "Portable multi-scenario curriculum chaining iron_pickaxe -> food -> iron_armor -> navigation -> diamond. Pass --thinking-parent and --task-parent (or set initial_parents in a local copy) at launch.",
   "steps": [
     {"id": "01-iron_pickaxe", "course": "iron_pickaxe"},
     {"id": "02-food", "course": "food"},

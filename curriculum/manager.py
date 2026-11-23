@@ -27,14 +27,26 @@ def _write_json(path: Path, payload: dict) -> None:
     tmp.replace(path)
 
 
-def plan_course(course_name: str, run_dir: Path, stages: tuple[str, ...] = DEFAULT_STAGES) -> dict:
+def _resolve_backend(course_name: str):
+    if course_name.startswith('mix:'):
+        from .mix import parse_mix_spec
+        for sub, _ in parse_mix_spec(course_name):
+            sub_spec = get_spec(sub)
+            if sub_spec.backend != 'cycle':
+                raise ValueError(f'Mix course only supports cycle courses, got {sub!r} ({sub_spec.backend})')
+        return 'cycle', ('thinking', 'task'), None
     spec = get_spec(course_name)
-    if spec.backend != 'cycle':
+    return spec.backend, spec.roles, spec.default_config
+
+
+def plan_course(course_name: str, run_dir: Path, stages: tuple[str, ...] = DEFAULT_STAGES) -> dict:
+    backend, roles, default_cfg = _resolve_backend(course_name)
+    if backend != 'cycle':
         return {
             'course': course_name,
-            'backend': spec.backend,
-            'roles': list(spec.roles),
-            'default_config': spec.default_config,
+            'backend': backend,
+            'roles': list(roles),
+            'default_config': default_cfg,
             'stages': {},
         }
     course = load_course(course_name, run_dir)
@@ -45,8 +57,8 @@ def plan_course(course_name: str, run_dir: Path, stages: tuple[str, ...] = DEFAU
         planned[stage] = worlds
     return {
         'course': course_name,
-        'backend': spec.backend,
-        'roles': list(spec.roles),
+        'backend': backend,
+        'roles': list(roles),
         'metric': course.metric,
         'goal': course.goal,
         'stages': planned,
@@ -97,20 +109,26 @@ def build_run_command(
     *,
     eula: Path | None = None,
     config: Path | None = None,
+    runtime: Path | None = None,
+    stages: tuple[str, ...] | None = None,
 ) -> list[str]:
-    spec = get_spec(course_name)
-    if spec.backend == 'cycle':
-        cmd = [sys.executable, '-u', '-m', 'curriculum.iron_pickaxe.cycle', str(run_dir), '--course', course_name]
+    backend, _, default_cfg = _resolve_backend(course_name)
+    if backend == 'cycle':
+        cmd = [sys.executable, '-u', '-m', 'curriculum.engine.cycle', str(run_dir), '--course', course_name]
         if eula is not None:
             cmd.extend(['--eula', str(eula)])
+        if runtime is not None:
+            cmd.extend(['--runtime', str(runtime)])
+        if stages:
+            cmd.extend(['--stages', ','.join(stages)])
         return cmd
-    if spec.backend == 'interrupt_grpo':
-        cfg = config or (ROOT / spec.default_config)
+    if backend == 'interrupt_grpo':
+        cfg = config or (ROOT / default_cfg)
         return [sys.executable, '-u', '-m', 'training.interrupt_grpo', '--config', str(cfg), '--run-dir', str(run_dir)]
-    if spec.backend == 'alternating':
-        cfg = config or (ROOT / spec.default_config)
+    if backend == 'alternating':
+        cfg = config or (ROOT / default_cfg)
         return [sys.executable, '-u', '-m', 'training.alternating', '--config', str(cfg), '--run-dir', str(run_dir)]
-    raise ValueError(f'Unsupported curriculum backend: {spec.backend}')
+    raise ValueError(f'Unsupported curriculum backend: {backend}')
 
 
 def run_course(
@@ -119,15 +137,23 @@ def run_course(
     *,
     eula: Path | None = None,
     config: Path | None = None,
+    runtime: Path | None = None,
+    stages: tuple[str, ...] | None = None,
     dry_run: bool = False,
 ) -> dict:
-    spec = get_spec(course_name)
+    backend, _, _ = _resolve_backend(course_name)
     run_dir = run_dir.resolve()
-    plan_info = plan_course(course_name, run_dir) if spec.backend == 'cycle' else None
-    cmd = build_run_command(course_name, run_dir, eula=eula.resolve() if eula else None, config=config.resolve() if config else None)
+    plan_info = plan_course(course_name, run_dir, stages=stages or DEFAULT_STAGES) if backend == 'cycle' else None
+    cmd = build_run_command(
+        course_name, run_dir,
+        eula=eula.resolve() if eula else None,
+        config=config.resolve() if config else None,
+        runtime=runtime.resolve() if runtime else None,
+        stages=stages,
+    )
     summary = {
         'course': course_name,
-        'backend': spec.backend,
+        'backend': backend,
         'run_dir': str(run_dir),
         'command': cmd,
         'dry_run': dry_run,
@@ -139,7 +165,7 @@ def run_course(
     run_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(cmd, cwd=ROOT, check=True)
     summary['status'] = 'completed'
-    if spec.backend == 'cycle':
+    if backend == 'cycle':
         outputs = resolve_stage_outputs(run_dir)
         summary['output_checkpoints'] = {k: str(v) for k, v in outputs.items()}
     return summary
@@ -152,7 +178,7 @@ def load_schedule(path: Path) -> dict:
     for idx, step in enumerate(data['steps']):
         if not isinstance(step, dict) or 'course' not in step:
             raise ValueError(f'Schedule step {idx} missing "course"')
-        get_spec(step['course'])
+        _resolve_backend(step['course'])
     return data
 
 
@@ -161,6 +187,9 @@ def run_pipeline(
     workspace_dir: Path,
     *,
     eula: Path | None = None,
+    runtime: Path | None = None,
+    thinking_parent: Path | None = None,
+    task_parent: Path | None = None,
     dry_run: bool = False,
 ) -> dict:
     """Execute or validate a multi-scenario curriculum schedule with automatic checkpoint handoff."""
@@ -174,18 +203,24 @@ def run_pipeline(
     }
 
     init_parents = schedule.get('initial_parents') or {}
-    current_thinking = Path(init_parents['thinking']).resolve() if init_parents.get('thinking') else None
-    current_task = Path(init_parents['task']).resolve() if init_parents.get('task') else None
+    current_thinking = (
+        thinking_parent.resolve() if thinking_parent else
+        (Path(init_parents['thinking']).resolve() if init_parents.get('thinking') else None)
+    )
+    current_task = (
+        task_parent.resolve() if task_parent else
+        (Path(init_parents['task']).resolve() if init_parents.get('task') else None)
+    )
 
     results = []
     for idx, step in enumerate(schedule['steps']):
         course_name = step['course']
-        spec = get_spec(course_name)
+        backend, _, _ = _resolve_backend(course_name)
         step_id = step.get('id') or f'{idx + 1:02d}-{course_name}'
         step_dir = workspace_dir / step_id
         prev_state = state['steps'].get(step_id) or {}
         if prev_state.get('status') == 'completed' and not dry_run:
-            if spec.backend == 'cycle':
+            if backend == 'cycle':
                 outs = resolve_stage_outputs(step_dir)
                 current_thinking = outs.get('thinking', current_thinking)
                 current_task = outs.get('task', current_task)
@@ -200,7 +235,7 @@ def run_pipeline(
             step_dir.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src_starts, step_dir / 'starts.json')
 
-        if spec.backend == 'cycle' and not dry_run:
+        if backend == 'cycle' and not dry_run:
             if current_thinking and current_task and not (step_dir / 'parents/task/checkpoint.json').is_file():
                 seed_parents(step_dir, current_thinking, current_task)
 
@@ -208,9 +243,10 @@ def run_pipeline(
         if cfg_path and not cfg_path.is_absolute():
             cfg_path = (ROOT / cfg_path).resolve()
 
-        res = run_course(course_name, step_dir, eula=eula, config=cfg_path, dry_run=dry_run)
+        step_stages = tuple(step['stages']) if step.get('stages') else None
+        res = run_course(course_name, step_dir, eula=eula, config=cfg_path, runtime=runtime, stages=step_stages, dry_run=dry_run)
         res['step_id'] = step_id
-        if spec.backend == 'cycle':
+        if backend == 'cycle':
             res['parent_handoff'] = {
                 'thinking': str(current_thinking) if current_thinking else None,
                 'task': str(current_task) if current_task else None,
@@ -227,7 +263,7 @@ def run_pipeline(
         if not dry_run:
             state['steps'][step_id] = {
                 'course': course_name,
-                'backend': spec.backend,
+                'backend': backend,
                 'status': 'completed',
                 'completed_at': time.time(),
                 'output_checkpoints': res.get('output_checkpoints', {}),
@@ -251,23 +287,28 @@ def main(argv: list[str] | None = None) -> int:
     p_list.add_argument('--json', action='store_true')
 
     p_plan = sub.add_parser('plan', help='Inspect world rollout plans and verify blind-seed isolation')
-    p_plan.add_argument('course', choices=COURSE_NAMES)
+    p_plan.add_argument('course', help='Course name or mix:a=3,b=1')
     p_plan.add_argument('--stage', default='22-thinking')
     p_plan.add_argument('--all-stages', action='store_true')
     p_plan.add_argument('--run-dir', type=Path, default=Path('/tmp/curriculum-plan-preview'))
     p_plan.add_argument('--json', action='store_true')
 
     p_run = sub.add_parser('run', help='Run one scenario course')
-    p_run.add_argument('course', choices=ALL_SCENARIO_NAMES)
+    p_run.add_argument('course', help='Scenario name or mix:a=3,b=1')
     p_run.add_argument('run_dir', type=Path)
     p_run.add_argument('--eula', type=Path, default=None)
     p_run.add_argument('--config', type=Path, default=None)
+    p_run.add_argument('--runtime', type=Path, default=None)
+    p_run.add_argument('--stages', default=None)
     p_run.add_argument('--dry-run', action='store_true')
 
     p_pipe = sub.add_parser('pipeline', help='Run or validate a multi-scenario curriculum schedule')
     p_pipe.add_argument('schedule', type=Path)
     p_pipe.add_argument('workspace_dir', type=Path)
     p_pipe.add_argument('--eula', type=Path, default=None)
+    p_pipe.add_argument('--runtime', type=Path, default=None)
+    p_pipe.add_argument('--thinking-parent', type=Path, default=None)
+    p_pipe.add_argument('--task-parent', type=Path, default=None)
     p_pipe.add_argument('--dry-run', action='store_true')
 
     args = parser.parse_args(argv)
@@ -295,12 +336,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == 'run':
-        out = run_course(args.course, args.run_dir, eula=args.eula, config=args.config, dry_run=args.dry_run)
+        stages = tuple(s.strip() for s in args.stages.split(',') if s.strip()) if args.stages else None
+        out = run_course(args.course, args.run_dir, eula=args.eula, config=args.config, runtime=args.runtime, stages=stages, dry_run=args.dry_run)
         print(json.dumps(out, indent=2))
         return 0
 
     if args.command == 'pipeline':
-        out = run_pipeline(args.schedule, args.workspace_dir, eula=args.eula, dry_run=args.dry_run)
+        out = run_pipeline(args.schedule, args.workspace_dir, eula=args.eula, runtime=args.runtime, thinking_parent=args.thinking_parent, task_parent=args.task_parent, dry_run=args.dry_run)
         print(json.dumps(out, indent=2))
         return 0
 

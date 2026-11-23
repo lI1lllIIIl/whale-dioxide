@@ -143,3 +143,24 @@ python -m curriculum run iron_armor runs/iron-armor-run --eula /path/to/eula.txt
 # Run or validate a multi-scenario progression schedule with automatic checkpoint handoff
 python -m curriculum pipeline curriculum/schedules/default-survival-progression.json runs/curriculum-prog --dry-run
 ```
+
+## Shared Engine & Runtime Config
+
+All rollout collection, episode replay preparation, and PPO updates live in the
+course-agnostic `curriculum/engine/` package (`cycle.py`, `collect.py`,
+`learn.py`, `runtime.py`). Machine-specific paths, model directories, vLLM
+ports, GPU memory fractions, and stage lists are configured via
+`RuntimeConfig` (`--runtime <file.json>` or `AIMC_*` environment variables,
+see `curriculum/engine/runtime.example.json`) instead of being hardcoded in
+scenario scripts.
+
+## Mixed-Course Anti-Forgetting Training (`mix:...`)
+
+Any combination of cycle courses can be mixed in one PPO stage so new skills
+can be trained alongside regression worlds from earlier mastered courses:
+
+```bash
+# 3 iron_armor worlds + 1 iron_pickaxe regression world per stage
+python -m curriculum plan mix:iron_armor=3,iron_pickaxe=1 --stage 22-thinking
+python -m curriculum run mix:iron_armor=3,iron_pickaxe=1 runs/armor-mix --eula /path/to/eula.txt --runtime curriculum/engine/runtime.example.json
+```

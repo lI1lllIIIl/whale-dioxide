@@ -127,13 +127,83 @@ class CurriculumManagerTests(unittest.TestCase):
 
     def test_build_run_command_for_all_backends(self):
         cmd_cycle = build_run_command('food', Path('/tmp/r1'))
-        self.assertIn('curriculum.iron_pickaxe.cycle', cmd_cycle)
+        self.assertIn('curriculum.engine.cycle', cmd_cycle)
         self.assertIn('food', cmd_cycle)
         cmd_int = build_run_command('interrupt_combat', Path('/tmp/r2'))
         self.assertIn('training.interrupt_grpo', cmd_int)
         cmd_alt = build_run_command('survival_alternating', Path('/tmp/r3'))
         self.assertIn('training.alternating', cmd_alt)
 
+
+
+    def test_runtime_config_env_and_json_overrides_and_engine_is_course_agnostic(self):
+        import os
+        from curriculum.engine.runtime import RuntimeConfig
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / 'rt.json'
+            cfg_file.write_text(json.dumps({
+                'port_9b': 29611,
+                'port_4b': 29612,
+                'stages': ['22-thinking', '23-task'],
+                'kl_beta': 0.02,
+            }))
+            old_env = os.environ.get('AIMC_PORT_9B')
+            os.environ['AIMC_PORT_9B'] = '39611'
+            try:
+                rt = RuntimeConfig.load(cfg_file)
+            finally:
+                if old_env is None:
+                    os.environ.pop('AIMC_PORT_9B', None)
+                else:
+                    os.environ['AIMC_PORT_9B'] = old_env
+            self.assertEqual(rt.port_9b, 39611)  # env overrides JSON
+            self.assertEqual(rt.port_4b, 29612)  # JSON overrides default
+            self.assertEqual(rt.stages, ('22-thinking', '23-task'))
+            self.assertAlmostEqual(rt.kl_beta, 0.02)
+            self.assertIn(':39611/', rt.endpoint_env()['AIMC_TASK_ENDPOINT'])
+
+        # Guardrail: shared engine collect.py & learn.py must NOT contain course-specific hardcoding
+        root = Path(__file__).resolve().parents[1]
+        for fname in ('collect.py', 'learn.py', 'cycle.py'):
+            src = (root / 'curriculum/engine' / fname).read_text()
+            self.assertNotIn('is_iron_pickaxe', src)
+            self.assertNotIn('AIMC_NEW_RAW_IRON', src)
+            self.assertNotIn('c202236235762e1c871ad0ccb60c8ee5ba337b9a', src)
+
+
+    def test_mix_course_combines_worlds_with_unique_ports_and_subcourse_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            info = plan_course('mix:iron_armor=3,food=1', root, stages=('22-thinking',))
+            self.assertEqual(info['metric'], 'mixed')
+            worlds = info['stages']['22-thinking']
+            self.assertEqual(len(worlds), 4)
+            self.assertEqual([w['_subcourse'] for w in worlds], ['iron_armor', 'iron_armor', 'iron_armor', 'food'])
+            self.assertEqual(len({w['port'] for w in worlds}), 4)
+            self.assertEqual(len({w['tag'] for w in worlds}), 4)
+            validate_no_blind_seed_leak(worlds)
+
+            # Mix course also works inside pipeline schedules
+            sched = root / 'mix_sched.json'
+            sched.write_text(json.dumps({
+                'name': 'anti-forgetting',
+                'steps': [
+                    {'id': '01-food', 'course': 'food'},
+                    {'id': '02-armor-mix', 'course': 'mix:iron_armor=3,food=1'},
+                ],
+            }))
+            out = run_pipeline(sched, root / 'ws', dry_run=True)
+            self.assertEqual(out['steps'][1]['stage_world_counts']['22-thinking'], 4)
+            self.assertTrue(out['steps'][1]['parent_handoff']['task'].endswith('01-food/25-task/checkpoint'))
+
+    def test_scenario_folders_do_not_duplicate_training_engine_boilerplate(self):
+        root = Path(__file__).resolve().parents[1]
+        for scene in ('food', 'iron_armor', 'diamond', 'navigation'):
+            for py_file in (root / 'curriculum' / scene).glob('*.py'):
+                text = py_file.read_text()
+                self.assertNotIn('HFPolicy', text, f'{py_file} should not duplicate learner engine')
+                self.assertNotIn('update_group(', text, f'{py_file} should not duplicate PPO update loop')
+                self.assertNotIn('vllm-rocm721', text, f'{py_file} should not hardcode host vLLM path')
 
 if __name__ == '__main__':
     unittest.main()
