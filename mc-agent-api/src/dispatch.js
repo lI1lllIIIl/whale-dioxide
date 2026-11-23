@@ -5,7 +5,7 @@ const { api, READONLY, ApiError, fmt } = require('./session')
 
 // 这些观察接口要用到世界 / 实体；重连途中 bot 对象已建好但世界还没装上，以前会报
 // internal "Cannot read properties of undefined (reading 'getBlock' / 'position')"
-const NEED_WORLD = new Set(['get_block', 'find_blocks', 'get_entities', 'inventory'])
+const NEED_WORLD = new Set(['get_block', 'find_blocks', 'get_entities', 'inventory', 'query_recipe'])
 const PROXY_WORLD_ENDPOINTS = new Set([...NEED_WORLD, 'advancements', 'posture', 'look'])
 
 function readinessError (session) {

@@ -2467,6 +2467,78 @@ const api = {
     const lastSeq = events.length ? events[events.length - 1].seq : s.seq
     return { since, last_seq: lastSeq, total: all.length, has_more: all.length > events.length, events }
   },
+  async query_recipe(s, { item, count = 1, limit = 8, offset = 0 } = {}) {
+    if (!s.bot) fail('not_connected', 'bot not connected')
+    if (typeof item !== 'string' || !item.trim()) fail('bad_args', 'item must be a non-empty string')
+    const nCount = Number(count), nLimit = Number(limit), nOffset = Number(offset)
+    if (!Number.isInteger(nCount) || nCount < 1 || nCount > 64) fail('bad_args', 'count must be an integer between 1 and 64')
+    if (!Number.isInteger(nLimit) || nLimit < 1 || nLimit > 32) fail('bad_args', 'limit must be an integer between 1 and 32')
+    if (!Number.isInteger(nOffset) || nOffset < 0) fail('bad_args', 'offset must be a non-negative integer')
+    const itemName = item.trim().replace(/^minecraft:/, '')
+    const mcData = s.mcData || s.bot.registry
+    const target = mcData?.itemsByName?.[itemName]
+    if (!target) fail('unknown_item', `Unknown item: ${itemName}`)
+
+    const recipeInputs = (recipe) => {
+      const inputs = new Map()
+      const raw = (recipe.inShape ? recipe.inShape.flat() : recipe.ingredients) || []
+      for (const ing of raw) {
+        if (!ing || ing.id < 0) continue
+        const metadata = ing.metadata ?? null
+        const key = `${ing.id}:${metadata}`
+        const cur = inputs.get(key) || { id: ing.id, metadata, per_recipe: 0 }
+        cur.per_recipe += Math.abs(ing.count || 1)
+        inputs.set(key, cur)
+      }
+      return [...inputs.values()].sort((a, b) => a.id - b.id || (a.metadata ?? -1) - (b.metadata ?? -1))
+    }
+
+    const all = typeof s.bot.recipesAll === 'function' ? s.bot.recipesAll(target.id, null, true) : []
+    const variants = []
+    for (const recipe of all) {
+      if (!recipe || !recipe.result) continue
+      const inputs = recipeInputs(recipe)
+      const resCount = Math.max(1, recipe.result.count || 1)
+      const reused = inputs.filter(i => i.id === target.id).reduce((acc, i) => acc + i.per_recipe, 0)
+      const netOutput = resCount - reused
+      if (netOutput <= 0) continue
+      const repetitions = Math.ceil(nCount / netOutput)
+      const outFlat = recipe.outShape ? recipe.outShape.flat().filter(Boolean) : []
+      const ingredients = inputs.map(inp => {
+        const returned = outFlat
+          .filter(o => o.id === inp.id && (inp.metadata === null || o.metadata === inp.metadata))
+          .reduce((acc, o) => acc + Math.abs(o.count || 1), 0) + (inp.id === recipe.result.id ? resCount : 0)
+        const required = inp.per_recipe + Math.max(0, inp.per_recipe - returned) * (repetitions - 1)
+        const available = typeof s.bot.inventory?.count === 'function' ? s.bot.inventory.count(inp.id, inp.metadata) : 0
+        const ingName = mcData?.items?.[inp.id]?.name || String(inp.id)
+        return {
+          item: ingName, metadata: inp.metadata,
+          per_recipe: inp.per_recipe, required, available, missing: Math.max(0, required - available),
+        }
+      })
+      variants.push({
+        output_count: resCount, net_output_count: netOutput,
+        repetitions, total_output: repetitions * resCount, total_net_output: repetitions * netOutput,
+        requires_table: Boolean(recipe.requiresTable), ingredients,
+        materials_sufficient: ingredients.every(i => i.missing === 0),
+      })
+    }
+    const unique = [...new Map(variants.map(v => [JSON.stringify(v), v])).values()]
+    const missSum = (r) => r.ingredients.reduce((acc, i) => acc + i.missing, 0)
+    unique.sort((a, b) => missSum(a) - missSum(b) || Number(a.requires_table) - Number(b.requires_table))
+    const recipes = unique.slice(nOffset, nOffset + nLimit)
+    return {
+      item: itemName,
+      requested_count: nCount,
+      count_semantics: 'new_output_items',
+      source: 'client_crafting_registry',
+      minecraft_version: s.bot.version || null,
+      total_recipes: unique.length,
+      offset: nOffset,
+      next_offset: nOffset + recipes.length < unique.length ? nOffset + recipes.length : null,
+      recipes,
+    }
+  },
   async advancements(s, { status = 'all', include_recipes = false, namespace, ids, include_criteria = true } = {}) {
     if (!s.bot) fail('not_connected', 'bot not connected')
     if (!s.isReady()) fail('wrong_server', 'bot is not ready on the target server')
@@ -3596,6 +3668,6 @@ function patchBrokenPickaxeMaterials(reg) {
 }
 
 // window_view 会走路并打开界面，要占动作锁，所以不放进只读集合
-const READONLY = new Set(['status', 'inventory', 'find_blocks', 'get_entities', 'events', 'advancements', 'get_block', 'stop', 'connect', 'disconnect', 'posture', 'look'])
+const READONLY = new Set(['status', 'inventory', 'find_blocks', 'get_entities', 'events', 'advancements', 'get_block', 'query_recipe', 'stop', 'connect', 'disconnect', 'posture', 'look'])
 
 module.exports = { configure, Session, sessions, api, READONLY, ApiError, fail, fmt, log, sleep, patchBrokenPickaxeMaterials, scanExposed, createSafeGoto, createMovements }

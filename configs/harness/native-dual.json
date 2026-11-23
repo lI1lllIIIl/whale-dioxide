@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "environment": "distilled-survival-environment.json",
+  "initial_mode": "thinking",
+  "max_turns": 1000,
+  "history_turns": 3,
+  "max_context_chars": null,
+  "local_map": {
+    "radius": 4,
+    "y_offsets": [
+      -1,
+      0,
+      1
+    ]
+  },
+  "modes": {
+    "task": {
+      "history_turns": 8,
+      "model": {
+        "endpoint_env": "AIMC_TASK_ENDPOINT",
+        "model_env": "AIMC_TASK_MODEL",
+        "api_key_env": "AIMC_TASK_API_KEY",
+        "timeout_ms": 120000,
+        "max_completion_tokens": 512,
+        "cancellation": "client",
+        "transient_retries": 3,
+        "retry_backoff_ms": 1000,
+        "enable_thinking": false
+      },
+      "prompt_file": "prompts/native-v1/task.txt",
+      "observe": true,
+      "tools": [
+        "observe",
+        "inspect_inventory",
+        "recover_drops",
+        "inspect_block",
+        "find_blocks",
+        "navigate",
+        "collect_blocks",
+        "dig_block",
+        "dig_staircase",
+        "dig_tunnel",
+        "query_recipe",
+        "craft",
+        "place_block",
+        "place_nearby",
+        "equip",
+        "use_item",
+        "interact",
+        "inspect_container",
+        "transfer_container_item",
+        "smelt",
+        "attack_entity",
+        "ranged_attack",
+        "ranged_attack_at"
+      ]
+    },
+    "thinking": {
+      "model": {
+        "endpoint_env": "AIMC_THINKING_ENDPOINT",
+        "model_env": "AIMC_THINKING_MODEL",
+        "api_key_env": "AIMC_THINKING_API_KEY",
+        "timeout_ms": 120000,
+        "max_completion_tokens": 768,
+        "cancellation": "client",
+        "transient_retries": 3,
+        "retry_backoff_ms": 1000,
+        "enable_thinking": false
+      },
+      "prompt_file": "prompts/distilled-v2/thinking.txt",
+      "observe": true,
+      "tools": [
+        "read_skill",
+        "query_recipe"
+      ]
+    },
+    "interrupt": {
+      "model": {
+        "endpoint_env": "AIMC_INTERRUPT_ENDPOINT",
+        "model_env": "AIMC_INTERRUPT_MODEL",
+        "api_key_env": "AIMC_INTERRUPT_API_KEY",
+        "timeout_ms": 120000,
+        "max_completion_tokens": 256,
+        "cancellation": "client",
+        "transient_retries": 3,
+        "retry_backoff_ms": 1000,
+        "enable_thinking": false
+      },
+      "prompt_file": "prompts/distilled-v2/interrupt.txt",
+      "observe": true,
+      "tools": [
+        "observe",
+        "navigate",
+        "equip",
+        "use_item",
+        "attack_entity",
+        "ranged_attack"
+      ]
+    }
+  },
+  "interrupts": {
+    "enabled": true,
+    "poll_ms": 200,
+    "drain_ms": 5000,
+    "quiet_ms": 2000,
+    "triggers": [
+      "entity_damage",
+      "hostile_hurt"
+    ]
+  },
+  "distilled_hybrid": true,
+  "controller_assistance": false
+}
