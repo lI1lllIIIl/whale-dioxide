@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
-import math
 from pathlib import Path
 import random
 
@@ -20,8 +19,9 @@ from curriculum import BLIND_SEEDS
 from harness.game_skills import GAME_SKILL_TOOLS
 from harness.game_tools import TOOLS as GAME_TOOLS
 from harness.runner import Mode, switch_tool
+from harness.task_conditions import assess_conditions
 
-ROOT = Path('/workspace/aimc')
+ROOT = Path(__file__).resolve().parents[2]
 
 LOG_TYPES = ('oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log')
 PLANK_TYPES = ('oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks')
@@ -92,12 +92,6 @@ def _make_sample(system_prompt: str, contract_payload: str, obs: dict, tool_name
     }
 
 
-def _heading_from_delta(dx: float, dz: float) -> str:
-    if abs(dx) >= abs(dz):
-        return 'east' if dx >= 0 else 'west'
-    return 'south' if dz >= 0 else 'north'
-
-
 def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[str]) -> list[dict]:
     samples: list[dict] = []
     worlds = sorted(v8_root.glob('2*-*/*-*/events.jsonl'))
@@ -106,35 +100,103 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
         stage_dir = wdir.parent
         # Check worlds.json for blind seed safety
         wjson = stage_dir / 'worlds.json'
-        if wjson.is_file():
-            wmap = {w['tag']: w for w in json.loads(wjson.read_text())}
-            wspec = wmap.get(wdir.name) or {}
-            if wspec.get('seed') is not None and int(wspec['seed']) in BLIND_SEEDS:
-                continue
+        wmap = {w['tag']: w for w in json.loads(wjson.read_text())} if wjson.is_file() else {}
+        seed = wmap.get(wdir.name, {}).get('seed')
+        if seed is not None and int(seed) in BLIND_SEEDS:
+            continue
 
-        contract = json.dumps({
+        world = f'{stage_dir.name}/{wdir.name}'
+
+        default_contract = json.dumps({
             'overall_goal': 'Survive in this natural world and progress through wood, stone, and iron tools.',
             'subgoal': 'Progress through wood, stone, and iron tools using native Minecraft tools.',
             'dimension': 'overworld',
         }, separators=(',', ':'))
+        contract = default_contract
         last_obs = None
         last_furnace_pos = None
         last_inspected_ore = None
-        last_stair_y = None
-        last_stair_pos = None
+        actual_contract = None
+        task_observation = None
+        dig_calls = {}
+        return_call = None
         seq = 0
 
-        for line in ev_path.read_text().splitlines():
+        for event_line, line in enumerate(ev_path.read_text().splitlines(), 1):
             e = json.loads(line)
             et = e.get('type')
             d = e.get('data') or {}
-            if et == 'harness_transition' and d.get('from') == 'thinking' and d.get('to') == 'task':
-                p = d.get('payload')
-                if isinstance(p, str) and p.strip():
-                    # Clean any mention of skill_* from historical contract text
-                    if 'skill_' not in p:
-                        contract = p
+            if et == 'harness_transition':
+                if (d.get('from'), d.get('to')) == ('thinking', 'task'):
+                    actual_contract = d.get('payload')
+                    contract = default_contract
+                    if isinstance(actual_contract, str) and actual_contract.strip() and 'skill_' not in actual_contract:
+                        contract = actual_contract
+                elif d.get('to') == 'thinking':
+                    actual_contract = None
+                    return_call = None
                 continue
+            if et == 'harness_model_request_world' and d.get('mode') == 'task':
+                task_observation = None
+                dig_calls = {}
+                for message in reversed(d['messages']):
+                    if message['role'] != 'user':
+                        continue
+                    try:
+                        observation = json.loads(message['content'])
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(observation, dict) and observation.get('kind') == 'observation':
+                        task_observation = observation['state']
+                        break
+            elif et == 'harness_model_response_world' and d.get('mode') == 'task':
+                for call in d['reply']['message'].get('tool_calls') or []:
+                    function = call['function']
+                    if function['name'] in ('dig_staircase', 'dig_tunnel') and function['name'] in allowed_tools:
+                        args = function['arguments']
+                        try:
+                            dig_calls[call['id']] = json.loads(args) if isinstance(args, str) else args
+                        except ValueError:
+                            continue
+            elif et == 'harness_tool_result' and d.get('mode') == 'task':
+                result = d['result']
+                tool = result['tool']
+                if result['status'] != 'succeeded':
+                    continue
+                if tool == 'switch_mode' and result.get('data', {}).get('to') == 'thinking':
+                    return_call = (d['turn'], result['call_id'])
+                if tool in ('dig_staircase', 'dig_tunnel') and result['call_id'] in dig_calls and task_observation:
+                    receipt = result.get('data', {}).get('result') or {}
+                    if receipt.get('blocks_dug', 0) > 0:
+                        seq += 1
+                        samples.append(_make_sample(
+                            system_prompt, contract, task_observation, tool, dig_calls[result['call_id']],
+                            '',
+                            dict(source='v8_unfold', world=world, world_seed=seed, seq=seq, tool=tool,
+                                 event_line=event_line, teacher_call_id=result['call_id']),
+                        ))
+            elif (et == 'ppo_task_boundary' and (d.get('source'), d.get('target')) == ('task', 'thinking')
+                  and return_call is not None and return_call[0] == d['turn'] and 'switch_mode' in allowed_tools):
+                call_id = return_call[1]
+                return_call = None
+                if not isinstance(actual_contract, str) or 'skill_' in actual_contract:
+                    continue
+                try:
+                    assignment = json.loads(actual_contract)
+                except ValueError:
+                    continue
+                if not isinstance(assignment, dict):
+                    continue
+                observation = d['observation']
+                conditions = assignment.get('success_conditions')
+                if assess_conditions(conditions, observation)['state'] == 'satisfied':
+                    seq += 1
+                    samples.append(_make_sample(
+                        system_prompt, actual_contract, observation, 'switch_mode', {'mode': 'thinking', 'payload': None},
+                        'The assigned success conditions are satisfied. Return to Thinking.',
+                        dict(source='v8_unfold', world=world, world_seed=seed, seq=seq, tool='switch_mode',
+                             event_line=event_line, teacher_call_id=call_id),
+                    ))
             if et != 'game_tool_result':
                 continue
             tool = d.get('tool', '')
@@ -144,49 +206,7 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
                 continue
 
             if tool == 'observe' and isinstance(res, dict):
-                prev_obs = last_obs
                 last_obs = res
-                # Track cumulative underground descent / horizontal gallery across 1-step observes!
-                pos = res.get('pos')
-                if isinstance(pos, list) and len(pos) == 3:
-                    cx, cy, cz = float(pos[0]), float(pos[1]), float(pos[2])
-                    if last_stair_y is None:
-                        last_stair_y = (cx, cy, cz, res)
-                    else:
-                        sx, sy, sz, s_obs = last_stair_y
-                        dy = cy - sy
-                        dx, dz = cx - sx, cz - sz
-                        if dy <= -3.0 and 16.0 < sy <= 66.0 and 'dig_staircase' in allowed_tools:
-                            steps_n = max(3, min(6, int(round(-dy))))
-                            heading = _heading_from_delta(dx, dz)
-                            seq += 1
-                            samples.append(_make_sample(
-                                system_prompt, contract, s_obs,
-                                'dig_staircase', {'direction': heading, 'steps': steps_n},
-                                f'Descending safely toward iron mining level Y=16 via a {steps_n}-step {heading} staircase.',
-                                {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'dig_staircase'},
-                            ))
-                            last_stair_y = (cx, cy, cz, res)
-                        elif dy > 2.0:
-                            last_stair_y = (cx, cy, cz, res)
-                    if cy <= 22.0:
-                        if last_stair_pos is None:
-                            last_stair_pos = (cx, cy, cz, res)
-                        else:
-                            tx, ty, tz, t_obs = last_stair_pos
-                            dx, dz = cx - tx, cz - tz
-                            if abs(cy - ty) <= 1.0 and math.hypot(dx, dz) >= 3.5 and 'dig_tunnel' in allowed_tools:
-                                heading = _heading_from_delta(dx, dz)
-                                seq += 1
-                                samples.append(_make_sample(
-                                    system_prompt, contract, t_obs,
-                                    'dig_tunnel', {'direction': heading, 'steps': 4},
-                                    f'Branch mining horizontally {heading} at Y={int(round(ty))} to expose iron ore.',
-                                    {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'dig_tunnel'},
-                                ))
-                                last_stair_pos = (cx, cy, cz, res)
-                            elif abs(cy - ty) > 2.0:
-                                last_stair_pos = (cx, cy, cz, res)
                 continue
 
             if tool == 'inspect_block' and isinstance(res, dict):
@@ -208,7 +228,7 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
                         system_prompt, contract, last_obs,
                         'collect_blocks', {'block': blk, 'count': cnt, 'radius': 32},
                         f'Collecting {cnt} {blk} using native collect_blocks to gather required materials.',
-                        {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'collect_blocks'},
+                        {'source': 'v8_unfold', 'world': world, 'world_seed': seed, 'seq': seq, 'tool': 'collect_blocks'},
                     ))
 
             elif tool == 'craft' and isinstance(res, dict) and 'craft' in allowed_tools:
@@ -221,18 +241,8 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
                         system_prompt, contract, last_obs,
                         'craft', {'item': item, 'count': cnt},
                         f'Crafting {cnt} {item} from current inventory materials.',
-                        {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'craft'},
+                        {'source': 'v8_unfold', 'world': world, 'world_seed': seed, 'seq': seq, 'tool': 'craft'},
                     ))
-                    if item in ('wooden_pickaxe', 'stone_pickaxe', 'furnace', 'iron_pickaxe') and 'switch_mode' in allowed_tools:
-                        post_inv = dict(res.get('inventory')) if isinstance(res.get('inventory'), dict) else {**(last_obs.get('inventory') or {}), item: 1}
-                        post_obs = {**last_obs, 'inventory': post_inv}
-                        seq += 1
-                        samples.append(_make_sample(
-                            system_prompt, contract, post_obs,
-                            'switch_mode', {'mode': 'thinking', 'payload': None},
-                            f'Crafted {item}; subgoal milestone complete, returning to thinking mode for the next step.',
-                            {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'switch_mode'},
-                        ))
 
             elif tool == 'place_nearby' and isinstance(res, dict) and 'place_nearby' in allowed_tools:
                 placed = str(res.get('placed', '')).removeprefix('minecraft:')
@@ -244,7 +254,7 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
                         system_prompt, contract, last_obs,
                         'place_nearby', {'item': placed},
                         f'Placing {placed} nearby for local crafting or smelting.',
-                        {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'place_nearby'},
+                        {'source': 'v8_unfold', 'world': world, 'world_seed': seed, 'seq': seq, 'tool': 'place_nearby'},
                     ))
 
             elif tool == 'find_blocks' and isinstance(res, list) and res:
@@ -261,7 +271,7 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
                         system_prompt, contract, last_obs,
                         'dig_block', {'position': {'x': px, 'y': py, 'z': pz}, 'collect': True},
                         f'Mining exposed {dug} at [{px}, {py}, {pz}] and collecting drops.',
-                        {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'dig_block'},
+                        {'source': 'v8_unfold', 'world': world, 'world_seed': seed, 'seq': seq, 'tool': 'dig_block'},
                     ))
                     last_inspected_ore = None
 
@@ -280,7 +290,7 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
                             'furnace_position': dict(last_furnace_pos), 'fuel_count': fuel_cnt,
                         },
                         f'Smelting {batch} raw_iron with {fuel} in the nearby furnace to produce iron_ingot.',
-                        {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'smelt'},
+                        {'source': 'v8_unfold', 'world': world, 'world_seed': seed, 'seq': seq, 'tool': 'smelt'},
                     ))
 
             elif tool == 'equip' and isinstance(res, dict) and 'equip' in allowed_tools:
@@ -292,7 +302,7 @@ def unfold_teacher_worlds(v8_root: Path, system_prompt: str, allowed_tools: set[
                         system_prompt, contract, last_obs,
                         'equip', {'item': iname, 'slot': 'hand'},
                         f'Equipping {iname} in hand before mining or combat.',
-                        {'source': 'v8_unfold', 'world': f'{stage_dir.name}/{wdir.name}', 'seq': seq, 'tool': 'equip'},
+                        {'source': 'v8_unfold', 'world': world, 'world_seed': seed, 'seq': seq, 'tool': 'equip'},
                     ))
 
     return samples
@@ -333,27 +343,49 @@ def load_clean_native_task_v2(jsonl_path: Path, system_prompt: str, allowed_tool
     return out
 
 
-def balance_and_split(samples: list[dict], *, max_per_tool: int = 240, valid_ratio: float = 0.12, seed: int = 20261123):
+def _world_group(sample):
+    meta = sample['meta']
+    seed = meta.get('world_seed')
+    return ('seed', int(seed)) if seed is not None else ('trajectory', meta['world'])
+
+
+def _input_key(sample):
+    return json.dumps(sample['messages'][:-1], sort_keys=True, ensure_ascii=False)
+
+
+def balance_and_split(teacher, *, legacy_train=(), legacy_valid=(), max_per_tool=240, valid_ratio=0.12, seed=20261123):
     rng = random.Random(seed)
-    by_tool: dict[str, list[dict]] = {}
-    for s in samples:
-        t = (s.get('meta') or {}).get('tool', 'other')
-        by_tool.setdefault(t, []).append(s)
+    worlds = sorted({_world_group(sample) for sample in teacher})
+    rng.shuffle(worlds)
+    valid_count = min(len(worlds) - 1, max(1, round(len(worlds) * valid_ratio))) if worlds else 0
+    valid_worlds = set(worlds[:valid_count])
+    train, valid = list(legacy_train), list(legacy_valid)
+    for sample in teacher:
+        (valid if _world_group(sample) in valid_worlds else train).append(sample)
 
-    balanced: list[dict] = []
-    for t, items in sorted(by_tool.items()):
-        rng.shuffle(items)
-        cap = max_per_tool if t != 'switch_mode' else min(160, max_per_tool)
-        balanced.extend(items[:cap])
+    train_episodes = {row['meta'].get('episode_id') for row in legacy_train} - {None}
+    train_inputs = {_input_key(sample) for sample in train}
+    valid = [sample for sample in valid if sample['meta'].get('episode_id') not in train_episodes
+             and _input_key(sample) not in train_inputs]
 
-    rng.shuffle(balanced)
-    n_valid = max(60, int(len(balanced) * valid_ratio))
-    return balanced[n_valid:], balanced[:n_valid]
+    def balance(samples):
+        by_tool = {}
+        for sample in samples:
+            by_tool.setdefault(sample['meta']['tool'], []).append(sample)
+        balanced = []
+        for tool, items in sorted(by_tool.items()):
+            rng.shuffle(items)
+            cap = min(160, max_per_tool) if tool == 'switch_mode' else max_per_tool
+            balanced.extend(items[:cap])
+        rng.shuffle(balanced)
+        return balanced
+
+    return balance(train), balance(valid)
 
 
 def main():
     parser = argparse.ArgumentParser(description='Build pure-native Task SFT dataset (0 skill_* tools).')
-    parser.add_argument('--out-dir', type=Path, default=ROOT / 'datasets/native_task_v1_20261123')
+    parser.add_argument('--out-dir', type=Path, default=ROOT / 'datasets/native_task_v2_20261123')
     parser.add_argument('--v8-root', type=Path, default=ROOT / 'runs/iron-ppo-v8-zero-relapse-20261123/work/runs/iron')
     parser.add_argument('--max-per-tool', type=int, default=220)
     args = parser.parse_args()
@@ -368,7 +400,7 @@ def main():
     s_v8 = unfold_teacher_worlds(args.v8_root, system_prompt, allowed_tools)
     print(f'Extracted: task_v2_native={len(s_v2_train)+len(s_v2_valid)}, v8_unfolded={len(s_v8)}')
 
-    train, valid = balance_and_split([*s_v2_train, *s_v2_valid, *s_v8], max_per_tool=args.max_per_tool)
+    train, valid = balance_and_split(s_v8, legacy_train=s_v2_train, legacy_valid=s_v2_valid, max_per_tool=args.max_per_tool)
     (out_dir / 'train.jsonl').write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in train) + '\n')
     (out_dir / 'valid.jsonl').write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in valid) + '\n')
 

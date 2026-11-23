@@ -40,14 +40,21 @@ def build_mixed_course(spec: str, run_dir: Path):
 
     def plan(stage_name: str) -> list[dict]:
         combined: list[dict] = []
+        stage = int(stage_name.split('-', 1)[0])
+        # Consecutive Thinking/Task stages share a rotation. Each role covers
+        # the next slice on its next stage, beginning at the default stage 22.
+        rotation = (stage - 22) // 2
         for name, count in entries:
-            sub = subcourses[name]
-            picked = sub.plan(stage_name)[:count]
+            worlds = subcourses[name].plan(stage_name)
+            if count > len(worlds):
+                raise ValueError(f'{name} has {len(worlds)} worlds in {stage_name}, requested {count}')
+            start = (rotation * count) % len(worlds)
+            picked = (worlds[start:] + worlds[:start])[:count]
             validate_no_blind_seed_leak(picked)
-            for idx, w in enumerate(picked):
+            for w in picked:
                 item = dict(w)
                 item['_subcourse'] = name
-                item.setdefault('goal', sub.goal)
+                item.setdefault('goal', subcourses[name].goal)
                 item['tag'] = f'{name[:6]}-{w["tag"]}'
                 combined.append(item)
         # Re-assign clean non-overlapping batch/slot/port indices (max 4 parallel worlds per batch).

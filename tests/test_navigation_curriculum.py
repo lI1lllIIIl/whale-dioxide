@@ -110,7 +110,9 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
                      for turn in range(1, len(timeline))]
             episode = dict(steps=steps)
             self.course.reward(world, [episode], 'task', None)
-            self.assertEqual([s['transition']['reward'] for s in steps], [.25, 0., .25, 1., 0.])
+            evidence = json.loads((world / 'navigation-reward.json').read_text())
+            self.assertEqual([(row['turn'], row['reward']) for row in evidence], [(1, .25), (3, .25), (4, 1.)])
+            self.assertEqual([s['transition']['reward'] for s in steps], [.005] * len(steps))
 
     async def test_waits_for_landing_on_the_last_stair(self):
         world = self.course.plan('24-task')[3]

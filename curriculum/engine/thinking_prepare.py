@@ -119,8 +119,9 @@ def prepare(world, interface, cfg, seed):
                 startwall=datetime.fromisoformat(e['timestamp']).timestamp();break
         assert startwall is not None
         reason = outcome['reason']
-        if reason in ('world_completed', 'model_finished'):
-            close_task(t, t['started_at'] + max(0., end_wall - startwall), reason, 'world_completed')
+        if reason in ('world_completed', 'model_finished', 'iron_goal'):
+            end = 'world_completed' if reason == 'iron_goal' else reason
+            close_task(t, t['started_at'] + max(0., end_wall - startwall), reason, end)
         else:
             close_task(t, t['started_at'] + max(0., end_wall - startwall), 'run_budget', 'world_truncated')
     ep=dict(role='survival-thinking', task_id=cfg['goal'],fixture_id=world.name,fixture_sha256=hashlib.sha256(str(seed).encode()).hexdigest(),

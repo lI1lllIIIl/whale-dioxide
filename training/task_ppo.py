@@ -16,7 +16,7 @@ from .program_task_rewards import CONTINUATION_VERSION, score_world
 from .rollout import validate_group
 
 ROLLOUT_VERSION = 'frozen-task-ppo-rollout-v1'
-COMPLETE_WORLD_REASONS = frozenset(('kill_dragon', 'world_completed', 'world_time_budget', 'world_turn_budget'))
+COMPLETE_WORLD_REASONS = frozenset(('kill_dragon', 'world_completed', 'model_finished', 'world_time_budget', 'world_turn_budget'))
 TASK_REWARDS = dict(
     task_success_reward=1., model_error_penalty=.05, successful_tool_reward=.005, task_death_penalty=.05,
     successful_tool_scope=['recover_drops', 'navigate', 'collect_blocks', 'dig_block', 'craft',
@@ -78,7 +78,7 @@ def advancement_ids(progress):
     return set(progress['completed_advancements'])
 
 
-def prepare_world(record, identity, *, task_credit='with-continuation'):
+def prepare_world(record, identity, *, task_credit='with-continuation', conditions_only=False):
     if task_credit not in ('with-continuation', 'task-local'):
         raise ValueError('Unknown Task credit mode: '+task_credit)
     if record.get('version') != ROLLOUT_VERSION:
@@ -102,7 +102,7 @@ def prepare_world(record, identity, *, task_credit='with-continuation'):
         if task['assigned_by_turn'] < capture_start:
             task = dict(task, initial_observation=steps[0]['observation_before'])
         kind = task['end_kind']
-        world_end = kind in ('world_completed', 'world_truncated')
+        world_end = kind in ('world_completed', 'model_finished', 'world_truncated')
         if kind == 'world_truncated' and task['end_reason'] != record['reason']:
             raise ValueError('Task truncation is not the recorded world end')
         episode = dict(role='survival-task', task_id=task['task_id'], logical_task_id=task['task_id'],
@@ -121,7 +121,7 @@ def prepare_world(record, identity, *, task_credit='with-continuation'):
     if by_task:
         raise ValueError('Accepted Task decisions have no logical Task record')
     episodes, milestones = score_world(episodes, record['progress_events'], record['deaths'],
-                                       TASK_REWARDS, record['progress_rewards'])
+                                       TASK_REWARDS, record['progress_rewards'], conditions_only=conditions_only)
     aliases = {name: identifier for identifier, name in ADVANCEMENT_ALIASES.items()}
     owned_advancements = defaultdict(set)
     for milestone in milestones:

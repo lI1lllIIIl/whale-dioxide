@@ -8,7 +8,7 @@ REWARD_VERSION = 'program-task-outcome-max-milestones-v1'
 CONTINUATION_VERSION = 'task-post-handoff-advancements-v1'
 
 
-def score_world(episodes, events, deaths, settings, progress_rewards):
+def score_world(episodes, events, deaths, settings, progress_rewards, *, conditions_only=False):
     """Reuse native conditions and first-progress events, retaining action ownership."""
     result = copy.deepcopy(episodes)
     steps = {step['harness_turn']: (episode, step) for episode in result for step in episode['steps']}
@@ -36,7 +36,7 @@ def score_world(episodes, events, deaths, settings, progress_rewards):
         final = assess_conditions(task['success_conditions'], task['final_observation'])
         success = settings['task_success_reward']*float(
             initial['state'] == 'unsatisfied' and final['state'] == 'satisfied')
-        owned = [m for m in milestones if m['task_id'] == episode['task_id']]
+        owned = [] if conditions_only else [m for m in milestones if m['task_id'] == episode['task_id']]
         for milestone in owned:
             identifier = milestone['progress']['id']
             milestone['reward'] = (progress_rewards['pearl_reward'] if identifier == 'ender_pearl'
@@ -47,7 +47,7 @@ def score_world(episodes, events, deaths, settings, progress_rewards):
         for index, step in enumerate(episode['steps']):
             terminal = index == len(episode['steps'])-1
             eligible = [r for r in step['environment_results'] if r['status'] == 'succeeded'
-                        and r['tool'] in settings['successful_tool_scope']]
+                        and r['tool'] in settings['successful_tool_scope'] and not conditions_only]
             errors = sorted(set(step['invalid_reasons']) & set(settings['model_error_codes']))
             progress = [m for m in owned if m['decision_id'] == step['decision_id']]
             components = dict(milestone=sum(m['reward'] for m in progress),

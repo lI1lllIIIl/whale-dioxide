@@ -75,10 +75,18 @@ class CurriculumManagerTests(unittest.TestCase):
                 {'decision_id': 'd2', 'harness_turn': 2, 'transition': {'reward': 0.0, 'components': {}}},
             ]}]
             apply_food(world, episodes, 'task', cutoff=None)
-            self.assertGreater(episodes[0]['steps'][0]['transition']['components']['food_objective'], 0.0)
-            self.assertGreater(episodes[0]['steps'][1]['transition']['components']['food_objective'], 1.0)
-            self.assertNotIn('successful_tool', episodes[0]['steps'][0]['transition']['components'])
-            self.assertTrue((world / 'food-reward.json').is_file())
+            evidence = json.loads((world / 'food-reward.json').read_text())
+            self.assertGreater(evidence[0]['reward'], 0.)
+            self.assertGreater(evidence[1]['reward'], 1.)
+            self.assertEqual(episodes[0]['steps'][0]['transition']['reward'], 0.1)
+            self.assertEqual(episodes[0]['steps'][1]['transition']['reward'], 0.)
+
+            timeline = (20, 12, 16, 12, 16)
+            (world / 'events.jsonl').write_text(''.join(
+                json.dumps(dict(type='rollout_objective', data=dict(turn=turn or None, raw_meat=0,
+                    ready_food=0, food_level=level, complete=False))) + '\n' for turn, level in enumerate(timeline)))
+            apply_food(world, episodes, 'task', cutoff=None)
+            self.assertEqual(json.loads((world / 'food-reward.json').read_text()), [])
 
     def test_all_cycle_courses_plan_cleanly_without_blind_seeds(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,6 +178,18 @@ class CurriculumManagerTests(unittest.TestCase):
             self.assertNotIn('AIMC_NEW_RAW_IRON', src)
             self.assertNotIn('c202236235762e1c871ad0ccb60c8ee5ba337b9a', src)
 
+
+    def test_mixed_default_stages_cover_surface_and_underground_as_well_as_mining(self):
+        course = load_course('mix:iron_armor=2,diamond=2,navigation=2', Path('.'))
+        early, late = (course.plan(stage) for stage in ('23-task', '25-task'))
+        self.assertEqual([w['ckpt_kind'] for w in early if w['_subcourse'] == 'navigation'],
+                         ['surface_round_trip', 'surface_named'])
+        self.assertEqual([w['ckpt_kind'] for w in late if w['_subcourse'] == 'navigation'],
+                         ['underground_named', 'underground_round_trip'])
+        self.assertTrue({'mine_smelt_and_craft', 'mine_and_craft'} <= {w['ckpt_kind'] for w in late})
+        self.assertEqual([w['batch'] for w in late], [0, 0, 0, 0, 1, 1])
+        with self.assertRaisesRegex(ValueError, 'requested 5'):
+            load_course('mix:navigation=5', Path('.')).plan('25-task')
 
     def test_mix_course_combines_worlds_with_unique_ports_and_subcourse_tags(self):
         with tempfile.TemporaryDirectory() as tmp:
