@@ -89,7 +89,27 @@ def compute_interface_hash(course_name: str, course, run_dir: Path) -> str:
     return hashlib.sha256(':'.join(parts).encode()).hexdigest()
 
 
+def _ensure_runtime_env() -> None:
+    os.environ.setdefault('VLLM_PLUGINS', '')
+    os.environ.setdefault('VLLM_NO_USAGE_STATS', '1')
+    os.environ.setdefault('HF_HUB_OFFLINE', '1')
+    os.environ.setdefault('TRANSFORMERS_OFFLINE', '1')
+    os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
+    os.environ.setdefault('OMP_NUM_THREADS', '1')
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+    os.environ.setdefault('JAVA_TOOL_OPTIONS', '-XX:ActiveProcessorCount=2 -Xlog:os+container=off')
+    if Path('/opt/rocm').exists():
+        os.environ.setdefault('HIP_VISIBLE_DEVICES', '0')
+    extra_bins = [str(p) for p in (ROOT / '.runtime/node/bin', ROOT / '.runtime/java21/bin') if p.is_dir()]
+    if extra_bins:
+        cur_path = os.environ.get('PATH', '')
+        missing = [b for b in extra_bins if b not in cur_path.split(':')]
+        if missing:
+            os.environ['PATH'] = ':'.join(missing + ([cur_path] if cur_path else []))
+
+
 def run(run_dir: Path, course_name: str = 'iron_pickaxe', eula: Path | None = None, runtime_path: Path | None = None, stages=None):
+    _ensure_runtime_env()
     course = load_course(course_name, run_dir)
     rt = RuntimeConfig.load(runtime_path, stages=tuple(stages) if stages else None)
     Path(rt.lock_file).parent.mkdir(parents=True, exist_ok=True)

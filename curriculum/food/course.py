@@ -151,7 +151,7 @@ def apply(world, episodes, role, cutoff=None):
 def objective_for(world, pois):
     async def observe(game, turn):
         inventory = await game.rpc('inventory')
-        status = await game.rpc('status')
+        status = await game._request('GET', '/status')
         starter = world.get('starter_inventory') if turn is None else None
         if starter:
             deadline = time.monotonic() + 5

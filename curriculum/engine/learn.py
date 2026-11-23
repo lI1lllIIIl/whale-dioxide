@@ -14,7 +14,7 @@ from training.policy import HFPolicy
 from training.rollout import validate_group
 
 from . import thinking_prepare as old
-from .runtime import RuntimeConfig
+from .runtime import ROOT, RuntimeConfig
 from .task_prepare import completed_world, task_world
 
 ENGINE_CONFIG_DIR = Path(__file__).resolve().parent / 'configs'
@@ -102,6 +102,8 @@ def main(argv=None):
     cfg = read(ENGINE_CONFIG_DIR / f'{role}-config.json')
     if runtime.training_base_9b:
         cfg['policy'] = {**cfg['policy'], 'model_dir': runtime.training_base_9b}
+    elif not (ROOT / cfg['policy']['model_dir']).is_dir() and Path(runtime.model_9b).is_dir():
+        cfg['policy'] = {**cfg['policy'], 'model_dir': str(Path(runtime.model_9b).resolve().relative_to(ROOT))}
     worlds = read(stage / 'worlds.json')
     stage_num = int(stage.name.split('-')[0]) if stage.name.split('-')[0].isdigit() else 0
     cfg.update(

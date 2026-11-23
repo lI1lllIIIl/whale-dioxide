@@ -64,8 +64,7 @@ def serve_world(stage: Path, w: dict, course_name: str, course, eula: Path, runt
         'level-name': 'world', 'view-distance': 5, 'simulation-distance': 4, 'max-players': 2,
     }
     props.update(w.get('server_properties', {}))
-    (server / 'server.properties').write_text(''.join(f'{k}={v}
-' for k, v in props.items()))
+    (server / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
 
     env = read_json(ROOT / 'configs/harness/distilled-survival-environment.json')
     env['server'].update(port=w['port'], username=w['username'])
@@ -79,9 +78,7 @@ def serve_world(stage: Path, w: dict, course_name: str, course, eula: Path, runt
         base_prompt = ROOT / 'configs/harness' / spec['prompt_file']
         if course.prompt and role in ('task', 'thinking'):
             prompt = stage / f'{tag}-{role}-prompt.txt'
-            prompt.write_text(base_prompt.read_text().rstrip() + '
-
-' + course.prompt.read_text())
+            prompt.write_text(base_prompt.read_text().rstrip() + '\n\n' + course.prompt.read_text())
         else:
             prompt = base_prompt
         spec['prompt_file'] = os.path.relpath(prompt, stage)
@@ -117,8 +114,7 @@ def serve_world(stage: Path, w: dict, course_name: str, course, eula: Path, runt
                     if awaiting_starter and f'{w["username"]} joined the game' in line:
                         awaiting_starter = False
                         for command in starter:
-                            p.stdin.write(command + '
-')
+                            p.stdin.write(command + '\n')
                         p.stdin.flush()
                     if course.parse_console_line is not None:
                         parsed = course.parse_console_line(line)
@@ -147,8 +143,7 @@ def serve_world(stage: Path, w: dict, course_name: str, course, eula: Path, runt
         finally:
             if p.poll() is None:
                 try:
-                    p.stdin.write('stop
-')
+                    p.stdin.write('stop\n')
                     p.stdin.flush()
                 except Exception:
                     pass
@@ -158,6 +153,8 @@ def serve_world(stage: Path, w: dict, course_name: str, course, eula: Path, runt
                     p.kill()
                     p.wait()
             t.join(5)
+            if dest.exists() and (server / 'console.log').is_file():
+                shutil.copyfile(server / 'console.log', dest / 'minecraft.log')
             shutil.rmtree(server, ignore_errors=True)
 
     result = read_json(dest / 'result.json')
@@ -181,17 +178,19 @@ async def worker(stage: Path, tag: str, course_name: str, runtime_path: Path | N
     runtime = RuntimeConfig.load(runtime_path)
     worlds = {w['tag']: w for w in read_json(stage / 'worlds.json')}
     w = worlds[tag]
+    role = stage.name.split('-')[1]
     os.environ.update(runtime.endpoint_env())
     for k in ('AIMC_TASK_API_KEY', 'AIMC_THINKING_API_KEY', 'AIMC_INTERRUPT_API_KEY'):
         os.environ.pop(k, None)
-    pois = PointsOfInterest(w.get('initial_pois'))
+    pois = PointsOfInterest(w.get('pois'))
     observe_objective = course.objective(w, pois) if course.objective else None
     with official_backend(stage, tag, w['port'], w['username'], w['slot']):
         result = await run(
             stage / f'{tag}.json', w.get('goal', course.goal), stage / tag,
-            objective=observe_objective, pois=pois,
+            native_interrupt=False, record_role=role,
+            observe_objective=observe_objective, pois=pois,
         )
-    print(f'[WORLD {tag}] done reason={result.get("reason")} turns={result.get("turns")}', flush=True)
+    print(f'[WORLD {tag}] done reason={result.get("reason")} error={result.get("error")} turns={result.get("turns")}', flush=True)
 
 
 def main():
@@ -240,8 +239,7 @@ def main():
             print(f'{prefix} mixed_complete={completed}/{len(batch_metrics)} deaths={sum(m["deaths"] for m in batch_metrics)}', flush=True)
         else:
             print(f'{prefix} worlds={len(batch_metrics)} deaths={sum(m["deaths"] for m in batch_metrics)}', flush=True)
-    (stage / 'collected').write_text('ok
-')
+    (stage / 'collected').write_text('ok\n')
 
 
 if __name__ == '__main__':
