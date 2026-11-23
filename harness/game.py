@@ -30,6 +30,7 @@ class GameClient:
         self.connected = False
         self.tracker = GameProgress()
         self.active_scope = None
+        self._skip_local_map = False
         self.local_map = map_settings(local_map)
 
     @classmethod
@@ -85,6 +86,8 @@ class GameClient:
             return payload['result']
         error = payload.get('error') if isinstance(payload, dict) else None
         if isinstance(error, dict) and isinstance(error.get('code'), str):
+            if error['code'] == 'unknown_api' and path == '/query_recipe':
+                raise HarnessError('unsupported_tool', 'query_recipe is unavailable on this API version; call skill_* or craft directly')
             fatal = response.status_code in (401, 403, 404) or error['code'] in (
                 'not_connected', 'session_invalid', 'unknown_api', 'unauthorized', 'forbidden',
             )
@@ -125,7 +128,7 @@ class GameClient:
         scan = await self._post('/get_entities', radius=32)
         entities = scan['entities']
         blocks = await self._post('/find_blocks', radius=NEARBY_BLOCKS_RADIUS)
-        local_map = await self._read_local_map(status['pos'])
+        local_map = None if getattr(self, '_skip_local_map', False) else await self._read_local_map(status['pos'])
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
                 'inventory_items': inventory['items'],
@@ -203,7 +206,7 @@ class GameClient:
             advancements_ready = result.get('ready', True)
             advancements = result['advancements'] if advancements_ready else []
         except HarnessError as error:
-            if error.code != 'not_ready':
+            if error.code not in ('not_ready', 'wrong_server', 'dead'):
                 raise
             advancements = []
             advancements_ready = False

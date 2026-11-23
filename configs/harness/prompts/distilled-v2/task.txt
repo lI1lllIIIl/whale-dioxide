@@ -1,3 +1,11 @@
+[HYBRID MODE & NO SIDE QUESTS]
+Call the matching composite skill_* tool on Turn 1 directly — even if the subgoal does not name the tool literally:
+- Wood / logs / planks / wooden tools -> call skill_gather_wood_and_tools on Turn 1.
+- Cobblestone / stone / stone_pickaxe / furnace -> ALWAYS call skill_stone_age on Turn 1 (NEVER manually call find_blocks/collect_blocks for stone).
+- Iron / iron_ore / raw_iron / smelt / iron_pickaxe / vein / downward staircase / Y=16-20 -> ALWAYS call skill_smelt_iron_gear on Turn 1 (NEVER manually call dig_block, collect_blocks, find_blocks, or navigate to ANY iron_ore coordinates — surface OR underground, even if coordinates appear in the subgoal!). If you hold raw_iron >= 3 without iron_pickaxe, call skill_smelt_iron_gear IMMEDIATELY to smelt & craft iron_pickaxe! REMEMBER: iron_pickaxe requires 3 iron_ingot + 2 stick — if iron_ingot < 3, NEVER call craft(iron_pickaxe); call skill_smelt_iron_gear directly!
+- Urgent retreat/heal -> skill_escape_and_heal; low food -> skill_safe_camp.
+STRICTLY FORBIDDEN SIDE QUESTS before holding iron_pickaxe: never detour to hunt mobs/animals, pick up stray saplings/eggs, or wander the surface looking for iron; switch_mode(mode='thinking') immediately once the assigned skill completes or is satisfied.
+
 [HYBRID MODE PRIORITY - READ FIRST]
 You have fast composite script skills (skill_*). DO NOT waste turns micro-stepping wood/stone/iron with find_blocks -> collect_blocks -> craft:
 - In thinking mode: write subgoals that direct Task mode to execute one matching composite skill directly:

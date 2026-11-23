@@ -250,6 +250,39 @@ DROP_ITEMS = {
 }
 
 
+MINING_AIR = {
+    'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'large_fern',
+    'snow', 'moss_carpet', 'leaf_litter', 'dead_bush', 'torch', 'wall_torch', 'dandelion', 'poppy',
+}
+MINING_FLUIDS = {'water', 'lava', 'flowing_water', 'flowing_lava', 'bubble_column',
+                 'kelp', 'kelp_plant', 'seagrass', 'tall_seagrass', 'powder_snow'}
+MINING_FALLING = {'sand', 'red_sand', 'gravel'}
+MINING_FACES = ((0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0))
+DRY_COLLECT_STONE_BLOCKS = {'stone', 'cobblestone', 'deepslate', 'cobbled_deepslate'}
+
+
+def unsafe_mining_block(block):
+    return (not block or not block.get('name') or block['name'] in MINING_FLUIDS
+            or (block.get('properties') or {}).get('waterlogged') in (True, 'true'))
+
+
+async def dry_mining_face(inspect, position, *, require_air=True, check_above_two=True, forbid_falling_above=False):
+    x, y, z = position
+    exposed = False
+    for dx, dy, dz in MINING_FACES:
+        block = await inspect((x + dx, y + dy, z + dz))
+        if unsafe_mining_block(block):
+            return False
+        if forbid_falling_above and dy > 0 and block['name'] in MINING_FALLING:
+            return False
+        exposed |= block['name'] in MINING_AIR
+    if check_above_two:
+        above2 = await inspect((x, y + 2, z))
+        if above2 is not None and unsafe_mining_block(above2):
+            return False
+    return exposed or not require_air
+
+
 async def collect(post, args):
     block = args['block'].removeprefix('minecraft:')
     drops = DROP_ITEMS.get(block, (block,))
@@ -287,8 +320,21 @@ async def collect(post, args):
                 yield candidate
         yield from deferred
 
+    async def inspect(position):
+        try:
+            return await post('/get_block', pos=list(position))
+        except HarnessError as error:
+            if error.code == 'not_loaded':
+                return None
+            raise
+
     for candidate in candidates():
         cpos = candidate['pos']
+        if block in DRY_COLLECT_STONE_BLOCKS:
+            if (candidate.get('properties') or {}).get('waterlogged') in (True, 'true'):
+                continue
+            if not await dry_mining_face(inspect, cpos, require_air=True, check_above_two=True):
+                continue
         try:
             result = await post('/dig', pos=cpos, collect=True, collection_target=block)
         except HarnessError as error:
@@ -306,6 +352,7 @@ async def collect(post, args):
             recoverable = error.code in {
                 'path_not_found', 'out_of_reach', 'target_too_far', 'goal_not_reached',
                 'nothing_to_dig', 'undiggable', 'not_loaded', 'unsafe_dig',
+                'dig_unconfirmed', 'protected_region',
             } or search_timeout or (error.code == 'effect_unconfirmed' and partial.get('incomplete_stage') == 'pickup')
             if isinstance(error, TransportError) or partial.get('interrupted_by') or not recoverable:
                 error.details = {**partial, **progress()}

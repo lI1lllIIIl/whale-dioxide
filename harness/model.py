@@ -93,7 +93,7 @@ class ChatModel:
             for token, entry in zip(completion, entries)
         ):
             raise ValueError('Returned token IDs and behavior log probabilities do not match')
-        self._write_trace('.behavior.jsonl', dict(response_id=body['id'], policy_version=0,
+        self._write_trace('.behavior.jsonl', dict(response_id=body['id'], policy_version=int(os.environ.get('BEHAVIOR_VERSION', 0)),
             prompt_ids=prompt, completion_ids=completion, behavior_logprobs=[entry['logprob'] for entry in entries],
             finish_reason=choice['finish_reason']))
         self._pending_response_id = body['id']

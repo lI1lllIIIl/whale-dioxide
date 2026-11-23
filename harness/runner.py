@@ -414,6 +414,37 @@ async def _run(options, payload, runtime, handoffs):
                 retained = retained[1:]
             if fitted: break
         if not fitted:
+            # Graceful fallback: trim oversized pending tool outputs and non-essential observation bulk before failing.
+            budget = options.max_context_chars - context_reserve
+            trimmed_pending = []
+            for msg in session.pending:
+                m = copy.deepcopy(msg)
+                content = m.get('content')
+                if isinstance(content, str) and len(content) > 1800:
+                    m['content'] = content[:1600] + '...[truncated]'
+                trimmed_pending.append(m)
+            obs_slim = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
+            if isinstance(obs_slim.get('state'), dict):
+                st_slim = dict(obs_slim['state'])
+                st_slim.pop('local_map', None)
+                st_slim.pop('nearby_blocks', None)
+                if isinstance(st_slim.get('nearby_entities'), list):
+                    st_slim['nearby_entities'] = st_slim['nearby_entities'][:8]
+                obs_slim['state'] = st_slim
+            if handoffs and handoffs.frame:
+                obs_slim['interrupt'] = clean(handoffs.active_context())
+            if global_progress is not None:
+                obs_slim['global_progress'] = clean(global_progress)
+            fresh_slim = [] if not obs_slim else [{'role': 'user', 'content': json.dumps(obs_slim, ensure_ascii=False, separators=(',', ':'))}]
+            messages = [{'role': 'system', 'content': config.prompt}, *session.initial, *trimmed_pending, *fresh_slim]
+            if len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False)) <= budget:
+                fitted = True
+            else:
+                # Last resort: keep only the last pending message (trimmed) and minimal observation.
+                messages = [{'role': 'system', 'content': config.prompt}, *session.initial, *trimmed_pending[-2:], *fresh_slim]
+                if len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False)) <= budget:
+                    fitted = True
+        if not fitted:
             raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
         if saved:
             messages, tools = copy.deepcopy(saved['messages']), copy.deepcopy(saved['tools'])
