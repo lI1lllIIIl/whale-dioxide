@@ -1,0 +1,1 @@
+Course objective: secure a reliable supply of cooked or ready-to-eat food (at least 6 items) and keep your hunger bar at 16 or above. Use skill_hunt_food to hunt nearby animals, cook raw meat in a furnace with smelt or skill_safe_camp, and eat ready food when hungry.

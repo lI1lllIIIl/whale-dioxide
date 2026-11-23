@@ -16,6 +16,20 @@ MELEE_SWORDS = ('netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword',
 MELEE_AXES = ('netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe')
 MELEE_WEAPONS = MELEE_SWORDS + MELEE_AXES
 PICKAXES = ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe', 'wooden_pickaxe')
+AXES = ('netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe')
+VALUABLE_DROP_ITEMS = frozenset((
+    'raw_iron', 'iron_ingot', 'diamond', 'coal', 'charcoal', 'crafting_table', 'furnace',
+    'beef', 'porkchop', 'mutton', 'chicken', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken',
+))
+JUNK_DROP_PRIORITY = (
+    'rotten_flesh', 'wheat_seeds', 'melon_seeds', 'pumpkin_seeds', 'beetroot_seeds',
+    'short_grass', 'tall_grass', 'fern', 'large_fern', 'dandelion', 'poppy', 'azure_bluet',
+    'oxeye_daisy', 'spider_eye', 'bone', 'string', 'gravel', 'flint', 'diorite', 'granite',
+    'andesite', 'tuff', 'dirt', 'cobbled_deepslate', 'raw_copper',
+)
+BASIC_2X2_ITEMS = frozenset((*PLANK_TYPES, 'stick', 'crafting_table', 'torch'))
+COAL_TARGET_SURFACE = 10
+COAL_TARGET_UNDERGROUND = 12
 
 READY_FOODS = (
     'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken',
@@ -379,14 +393,180 @@ class HybridSkillExecutor:
                 have_planks = _count_matching(inv, PLANK_TYPES)
         return _count_matching(ctx.inventory(), PLANK_TYPES)
 
+    def _nearest_hostile_dist(self, ctx):
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        return min(
+            (_dist3d(pos, e.get('position') or e.get('pos'))
+             for e in _iter_entities(ctx.obs.get('nearby_entities'))
+             if e.get('type') == 'hostile'),
+            default=float('inf'),
+        )
+
+    async def _pickup_valuable_drops(self, ctx, *, max_dist=5.0, targets=VALUABLE_DROP_ITEMS):
+        if self._nearest_hostile_dist(ctx) <= 5.5:
+            return 0
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        drops = []
+        for e in _iter_entities(ctx.obs.get('nearby_entities')):
+            if e.get('type') not in ('item', 'object', 'drop'):
+                continue
+            item_name = str(e.get('item') or e.get('item_name') or e.get('name') or '').removeprefix('minecraft:')
+            if targets and item_name not in targets:
+                continue
+            d = _dist3d(pos, e.get('position') or e.get('pos'))
+            if d <= max_dist and e.get('id') is not None:
+                drops.append((d, e['id']))
+        picked = 0
+        for _, eid in sorted(drops)[:4]:
+            if self._nearest_hostile_dist(ctx) <= 5.5:
+                break
+            ok, _, _ = await self._substep(ctx, 'navigate_1321', {'entity_id': int(eid), 'range': 0.5, 'timeout': 2500}, record_step=False)
+            if ok:
+                picked += 1
+                await self._refresh_obs(ctx)
+        return picked
+
+    async def _drop_junk_if_full(self, ctx, *, min_empty_slots=4, max_drops=3):
+        inv = ctx.inventory()
+        empty = ctx.obs.get('empty_slots')
+        if empty is None:
+            occupied = sum(max(1, (int(cnt) + 63) // 64) for cnt in inv.values() if int(cnt) > 0)
+            empty = max(0, 36 - occupied)
+        if int(empty) >= min_empty_slots:
+            return 0
+        dropped = 0
+        for item in JUNK_DROP_PRIORITY:
+            if dropped >= max_drops or int(empty) >= min_empty_slots:
+                break
+            cnt = int(ctx.inventory().get(item, 0))
+            if cnt <= 0:
+                continue
+            ok, _, _ = await self._substep(ctx, 'drop_item', {'item': item, 'all': True}, record_step=False)
+            if ok:
+                dropped += 1
+                empty += max(1, (cnt + 63) // 64)
+                await self._refresh_obs(ctx)
+        return dropped
+
+    async def _reclaim_nearby_crafting_table(self, ctx, *, max_dist=4.5):
+        # Never risk reclaiming a crafting table under hostile pressure or low HP.
+        if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
+            return False
+        if int(ctx.inventory().get('crafting_table', 0)) > 0:
+            return True
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': int(math.ceil(max_dist)), 'limit': 4}, record_step=False)
+        if not (ok and isinstance(found, list)):
+            return False
+        for entry in found:
+            pos = entry.get('position') if isinstance(entry, dict) else None
+            if not isinstance(pos, dict):
+                continue
+            if abs(float(pos.get('y', cur_y)) - cur_y) > 2.0 or _dist3d(cur, pos) > max_dist:
+                continue
+            if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
+                return False
+            axe = _has_any(ctx.inventory(), ctx.obs.get('held_item'), AXES)
+            if axe and ctx.obs.get('held_item') != axe:
+                await self._substep(ctx, 'equip', {'item': axe, 'slot': 'hand'}, record_step=False)
+            d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {k: int(pos[k]) for k in ('x', 'y', 'z')}, 'collect': True})
+            await self._refresh_obs(ctx)
+            if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                await self._pickup_valuable_drops(ctx, max_dist=4.5, targets=frozenset(('crafting_table',)))
+            return int(ctx.inventory().get('crafting_table', 0)) > 0
+        return False
+
+    async def _collect_dry_ore(self, ctx, block_names, radius, remaining_fn, *, surface=False):
+        if remaining_fn() <= 0:
+            return 0
+        pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
+        if not pick:
+            return 0
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+        hazard = {'water', 'lava', 'flowing_water', 'flowing_lava'}
+        mined = 0
+        for bname in block_names:
+            if remaining_fn() <= 0 or self._nearest_hostile_dist(ctx) <= 6.5:
+                break
+            ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': bname, 'radius': radius, 'limit': 12}, record_step=False)
+            if not (ok and isinstance(found, list)):
+                continue
+            for entry in found:
+                if remaining_fn() <= 0 or mined >= 10 or self._nearest_hostile_dist(ctx) <= 6.5:
+                    break
+                pos = entry.get('position') if isinstance(entry, dict) else None
+                if not isinstance(pos, dict):
+                    continue
+                px, py, pz = int(pos['x']), int(pos['y']), int(pos['z'])
+                if surface and not (cur_y - 6.0 <= py <= cur_y + 10.0):
+                    continue
+                if (entry.get('properties') or {}).get('waterlogged') in (True, 'true'):
+                    continue
+                safe = True
+                for dx, dy, dz in ((0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
+                    i_ok, info, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': px + dx, 'y': py + dy, 'z': pz + dz}}, record_step=False)
+                    if i_ok and isinstance(info, dict) and str(info.get('name', '')) in hazard:
+                        safe = False
+                        break
+                if not safe:
+                    continue
+                if ctx.obs.get('held_item') != pick:
+                    await self._substep(ctx, 'equip', {'item': pick, 'slot': 'hand'}, record_step=False)
+                d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': px, 'y': py, 'z': pz}, 'collect': True})
+                await self._refresh_obs(ctx)
+                if d_ok:
+                    mined += 1
+        if mined > 0:
+            await self._pickup_valuable_drops(ctx, max_dist=5.0, targets=frozenset(('coal', 'raw_iron', 'diamond')))
+        return mined
+
+    async def _maintain_and_place_torch(self, ctx, *, min_spacing=9, place_pos=None):
+        inv = ctx.inventory()
+        # Craft 4 torches in 2x2 inventory grid while always preserving >=1 coal and >=2 sticks.
+        if int(inv.get('torch', 0)) < 4 and int(inv.get('coal', 0)) >= 2 and int(inv.get('stick', 0)) >= 3:
+            await self._substep(ctx, 'craft', {'item': 'torch', 'count': 4})
+            await self._refresh_obs(ctx)
+            inv = ctx.inventory()
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = int(math.floor(float(cur.get('y', 64))))
+        if int(inv.get('torch', 0)) <= 0 or cur_y >= 56 or self._nearest_hostile_dist(ctx) <= 6.0:
+            return False
+        for tname in ('torch', 'wall_torch'):
+            ok_t, found_t, _ = await self._substep(ctx, 'find_blocks', {'block': tname, 'radius': min_spacing, 'limit': 1}, record_step=False)
+            if ok_t and isinstance(found_t, list) and found_t:
+                return False
+        if place_pos is None:
+            px, py, pz = int(math.floor(float(cur['x']))), cur_y, int(math.floor(float(cur['z'])))
+            place_pos = (px, py, pz)
+        tx, ty, tz = place_pos
+        ok_air, info_air, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
+        if not (ok_air and isinstance(info_air, dict) and str(info_air.get('name', '')) in ('air', 'cave_air', 'void_air')):
+            return False
+        ok_floor, info_floor, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
+        if not (ok_floor and isinstance(info_floor, dict) and str(info_floor.get('name', '')) not in ('air', 'cave_air', 'void_air', 'water', 'lava', 'flowing_water', 'flowing_lava')):
+            return False
+        p_ok, _, _ = await self._substep(ctx, 'place_block', {
+            'item': 'torch',
+            'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
+            'face': 'up',
+        })
+        if p_ok:
+            await self._refresh_obs(ctx)
+        return p_ok
+
     async def _ensure_crafting_table(self, ctx, *, force_local=False):
         if not force_local:
-            cur_y = float((ctx.obs.get('position') or {}).get('y', 64))
+            cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+            cur_y = float(cur.get('y', 64))
+            has_pocket = int(ctx.inventory().get('crafting_table', 0)) > 0
+            max_horiz = 5.0 if has_pocket else 12.0
             ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': 12, 'limit': 4}, record_step=False)
             if ok and isinstance(found, list):
                 for entry in found:
                     pos = entry.get('position') if isinstance(entry, dict) else None
-                    if isinstance(pos, dict) and abs(float(pos.get('y', cur_y)) - cur_y) <= 3.0:
+                    if isinstance(pos, dict) and abs(float(pos.get('y', cur_y)) - cur_y) <= 3.0 and _dist3d(cur, pos) <= max_horiz:
                         return True
         if int(ctx.inventory().get('crafting_table', 0)) <= 0:
             await self._ensure_planks(ctx, 4)
@@ -396,9 +576,14 @@ class HybridSkillExecutor:
             if not c_ok:
                 return False
         p_ok, _, _ = await self._substep(ctx, 'place_nearby', {'item': 'crafting_table'})
+        if p_ok:
+            await self._refresh_obs(ctx)
         return p_ok
 
     async def _safe_craft(self, ctx, item, count=1):
+        # If carrying a pocket table and crafting a 3x3 recipe, place it right here so /craft never runs back to surface.
+        if item not in BASIC_2X2_ITEMS and int(ctx.inventory().get('crafting_table', 0)) > 0:
+            await self._ensure_crafting_table(ctx)
         ok, res, _ = await self._substep(ctx, 'craft', {'item': item, 'count': count})
         if ok:
             return True, res
@@ -447,9 +632,21 @@ class HybridSkillExecutor:
         ate = False
         if nearest > 5.0:
             ate = await self._eat_if_needed(ctx, max_health=16, force_if_hungry=True)
+        weapon = _has_any(ctx.inventory(), ctx.obs.get('held_item'), MELEE_WEAPONS)
+        close_non_creeper = [
+            h for h in hostiles
+            if h.get('name') != 'creeper' and _dist3d(pos, h.get('position') or h.get('pos')) <= 3.2 and h.get('id') is not None
+        ]
+        if weapon and close_non_creeper and float(ctx.obs.get('health', 20)) >= 8.0:
+            await self._substep(ctx, 'attack_1321', {
+                'entity_id': int(close_non_creeper[0]['id']), 'max_hits': 2, 'chase': False, 'feedback': True, 'timeout': 1500,
+            })
+            await self._refresh_obs(ctx)
         ux, uz = _repulsion_direction(pos, hostiles)
         escape_pos = {'x': int(round(float(pos['x']) + ux * safe_dist)), 'z': int(round(float(pos['z']) + uz * safe_dist))}
-        retreated = await self._stepwise_move(ctx, escape_pos, max_hop=10.0, arrival_dist=2.0)
+        retreated, _, _ = await self._substep(ctx, 'navigate_1321', {'position': escape_pos, 'allow_partial': True, 'timeout': 8000})
+        if not retreated:
+            retreated = await self._stepwise_move(ctx, escape_pos, max_hop=10.0, arrival_dist=2.0)
         await self._refresh_obs(ctx)
         if not ate:
             ate = await self._eat_if_needed(ctx, max_health=18, force_if_hungry=True)
@@ -543,6 +740,7 @@ class HybridSkillExecutor:
                 if c_ok:
                     crafted.append(item_name)
                     await self._refresh_obs(ctx)
+        await self._reclaim_nearby_crafting_table(ctx)
         await self._equip_best_weapon(ctx)
         ok = bool(crafted or _count_matching(ctx.inventory(), WOOD_LOGS) > 0 or _count_matching(ctx.inventory(), PLANK_TYPES) > 0)
         return ok, {'crafted_tools': crafted}
@@ -632,8 +830,8 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
                     if not d_ok:
                         break
-        # Walk back up the staircase to the surface entry point so nearby stations remain reachable.
-        if last_step >= 1:
+        # Walk back up to surface only if we do not have a portable crafting table in inventory.
+        if last_step >= 1 and int(ctx.inventory().get('crafting_table', 0)) <= 0:
             await self._stepwise_move(ctx, {'x': bx, 'y': by, 'z': bz}, max_hop=12.0, arrival_dist=2.0)
             await self._refresh_obs(ctx)
         return exposed_stone
@@ -693,6 +891,14 @@ class HybridSkillExecutor:
                 if c_ok:
                     crafted.append(item_name)
                     await self._refresh_obs(ctx)
+        await self._drop_junk_if_full(ctx, min_empty_slots=4, max_drops=3)
+        if int(ctx.inventory().get('coal', 0)) + int(ctx.inventory().get('charcoal', 0)) < COAL_TARGET_SURFACE and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+            await self._collect_dry_ore(
+                ctx, ('coal_ore', 'deepslate_coal_ore'), 14,
+                lambda: max(0, COAL_TARGET_SURFACE - int(ctx.inventory().get('coal', 0)) - int(ctx.inventory().get('charcoal', 0))),
+                surface=True,
+            )
+        await self._reclaim_nearby_crafting_table(ctx)
         await self._equip_best_weapon(ctx)
         return int(ctx.inventory().get('cobblestone', 0)) > 0 or bool(crafted), {'crafted': crafted}
 
@@ -709,7 +915,12 @@ class HybridSkillExecutor:
             await self._refresh_obs(ctx)
             gained = _inv_delta(ctx.initial_inv, ctx.inventory())
             meat = {item: gained[item] for item in HUNT_MEAT[target['name']] if item in gained}
-            if meat or not attacked or time.monotonic() >= deadline:
+            if not meat and attacked and time.monotonic() >= deadline:
+                await self._pickup_valuable_drops(ctx, max_dist=5.0, targets=frozenset(HUNT_MEAT[target['name']]))
+                gained = _inv_delta(ctx.initial_inv, ctx.inventory())
+                meat = {item: gained[item] for item in HUNT_MEAT[target['name']] if item in gained}
+                return bool(meat), {'animal': target['name'], 'entity_id': target['id'], 'meat_gained': meat}
+            if meat or not attacked:
                 return bool(meat), {'animal': target['name'], 'entity_id': target['id'], 'meat_gained': meat}
             await asyncio.sleep(0.1)
 
@@ -720,13 +931,41 @@ class HybridSkillExecutor:
         if not (raw_iron or ingots):
             return False, {'reason': 'need_raw_iron_or_ingots'}
         smelted = 0
+        await self._drop_junk_if_full(ctx, min_empty_slots=4, max_drops=3)
+        if int(ctx.inventory().get('coal', 0)) + int(ctx.inventory().get('charcoal', 0)) < COAL_TARGET_UNDERGROUND and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+            await self._collect_dry_ore(
+                ctx, ('coal_ore', 'deepslate_coal_ore'), 10,
+                lambda: max(0, COAL_TARGET_UNDERGROUND - int(ctx.inventory().get('coal', 0)) - int(ctx.inventory().get('charcoal', 0))),
+            )
         if raw_iron > 0 and ingots < target_ingots:
-            fuel = _best_item(ctx.inventory(), ('coal', 'charcoal') + PLANK_TYPES)
+            def _pick_fuel(need_raw):
+                inv_cur = ctx.inventory()
+                for cf in ('coal', 'charcoal'):
+                    cnt = int(inv_cur.get(cf, 0))
+                    if cnt > 0:
+                        b = min(8, need_raw, cnt * 8)
+                        return cf, b, max(1, (b + 7) // 8)
+                for pf in PLANK_TYPES + WOOD_LOGS:
+                    cnt = int(inv_cur.get(pf, 0))
+                    if cnt > 0:
+                        b = min(8, need_raw, cnt)
+                        return pf, b, b
+                has_stone_pick = _has_any(inv_cur, ctx.obs.get('held_item'), PICKAXES[:4])
+                for wt in ('wooden_hoe', 'wooden_shovel', 'wooden_axe', 'wooden_sword', 'wooden_pickaxe'):
+                    if int(inv_cur.get(wt, 0)) > 0 and (wt != 'wooden_pickaxe' or has_stone_pick):
+                        return wt, 1, 1
+                surplus_sticks = max(0, int(inv_cur.get('stick', 0)) - 2)
+                if surplus_sticks >= 2:
+                    b = min(8, need_raw, surplus_sticks // 2)
+                    return 'stick', b, b * 2
+                return None, 0, 0
+
+            fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, target_ingots - ingots))
             if not fuel:
                 await self._substep(ctx, 'collect_blocks', {'block': 'coal_ore', 'count': 4, 'radius': 40})
                 await self._refresh_obs(ctx)
                 await self._ensure_planks(ctx, 4)
-                fuel = _best_item(ctx.inventory(), ('coal', 'charcoal') + PLANK_TYPES)
+                fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, target_ingots - ingots))
             ok_f, found_f, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 16, 'limit': 1}, record_step=False)
             furnace_pos = found_f[0]['position'] if (ok_f and isinstance(found_f, list) and found_f) else None
             if furnace_pos is None:
@@ -736,15 +975,19 @@ class HybridSkillExecutor:
                     p_ok, placed, _ = await self._substep(ctx, 'place_nearby', {'item': 'furnace'})
                     if p_ok and isinstance(placed, dict):
                         furnace_pos = placed.get('position')
-            if furnace_pos and fuel:
-                batch = min(8, raw_iron, target_ingots - ingots)
-                fuel_cnt = min(int(ctx.inventory().get(fuel, 1)), max(1, (batch + 7) // 8 if fuel in ('coal', 'charcoal') else batch))
-                s_ok, _, _ = await self._substep(ctx, 'smelt', {
-                    'item': 'raw_iron', 'fuel': fuel, 'count': batch,
-                    'furnace_position': furnace_pos, 'fuel_count': fuel_cnt,
-                })
-                if s_ok:
-                    smelted = batch
+            if furnace_pos and fuel and batch > 0:
+                while int(ctx.inventory().get('raw_iron', 0)) > 0 and int(ctx.inventory().get('iron_ingot', 0)) < target_ingots:
+                    need_now = min(int(ctx.inventory().get('raw_iron', 0)), target_ingots - int(ctx.inventory().get('iron_ingot', 0)))
+                    fuel, batch, fuel_cnt = _pick_fuel(need_now)
+                    if not fuel or batch <= 0:
+                        break
+                    s_ok, _, _ = await self._substep(ctx, 'smelt', {
+                        'item': 'raw_iron', 'fuel': fuel, 'count': batch,
+                        'furnace_position': furnace_pos, 'fuel_count': fuel_cnt,
+                    })
+                    if not s_ok:
+                        break
+                    smelted += batch
                     await self._refresh_obs(ctx)
         crafted = []
         if int(ctx.inventory().get('stick', 0)) < 4 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -755,6 +998,8 @@ class HybridSkillExecutor:
                 if c_ok:
                     crafted.append(item_name)
                     await self._refresh_obs(ctx)
+        await self._maintain_and_place_torch(ctx, min_spacing=9)
+        await self._reclaim_nearby_crafting_table(ctx)
         await self._equip_best_weapon(ctx)
         return int(ctx.inventory().get('iron_ingot', 0)) > 0 or smelted > 0 or bool(crafted), {'smelted': smelted, 'crafted': crafted}
 
@@ -775,8 +1020,8 @@ class HybridSkillExecutor:
         for station in ('crafting_table', 'furnace'):
             if station not in nearby_names and int(ctx.inventory().get(station, 0)) > 0:
                 await self._substep(ctx, 'place_nearby', {'item': station})
-        if int(ctx.inventory().get('torch', 0)) < 4 and int(ctx.inventory().get('coal', 0)) >= 1 and int(ctx.inventory().get('stick', 0)) >= 1:
-            await self._substep(ctx, 'craft', {'item': 'torch', 'count': 4})
+        await self._drop_junk_if_full(ctx, min_empty_slots=4, max_drops=3)
+        await self._maintain_and_place_torch(ctx, min_spacing=9)
         if float(ctx.obs.get('food', 20)) <= 16 and not _best_item(ctx.inventory(), READY_FOODS):
             raw_meat = _best_item(ctx.inventory(), RAW_MEATS)
             fuel = _best_item(ctx.inventory(), ('coal', 'charcoal') + PLANK_TYPES)

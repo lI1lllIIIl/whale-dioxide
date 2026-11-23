@@ -18,7 +18,7 @@ episodes unchanged.
   replay boundary.
 - `iron_armor/` and `diamond/` train a full set of iron or diamond armor.
 - `navigation/` trains named POI navigation on the surface and underground.
-- `food/` is reserved for the food curriculum.
+- `food/` trains animal hunting, furnace cooking, foraging and hunger recovery (`food_supply`).
 
 ## Iron pickaxe
 
@@ -111,3 +111,35 @@ This runs four fresh Survival worlds in parallel with empty inventories and
 a 25-minute limit per world. Use a provisioned A100 host with the two pinned
 base models, vLLM, the Java assets, and the `mc-agent-api` dependencies.
 Checkpoints and rollout outputs live in the run directory.
+
+## Food
+
+```bash
+python -m curriculum run food runs/food-run --eula /path/to/eula.txt
+```
+
+Stages 22–23 practice cooking raw meat, crafting bread under hunger, and
+hunting nearby animals (`skill_hunt_food` + furnace `smelt` / `skill_safe_camp`).
+Stages 24–25 add natural survival foraging worlds and support optional saved
+worlds via `starts.json`. Objective evidence is recorded to `events.jsonl` and
+PPO reward attribution to `food-reward.json`.
+
+## Unified Curriculum Manager
+
+All scenario courses (`iron_pickaxe`, `food`, `iron_armor`, `diamond`,
+`navigation`) as well as standalone RL trainers (`interrupt_combat`,
+`survival_alternating`) are managed through a single CLI:
+
+```bash
+# List all registered scenarios and backends
+python -m curriculum list
+
+# Preview stage world plans & verify zero blind-seed leakage
+python -m curriculum plan food --all-stages
+
+# Launch (or dry-run) any single scenario
+python -m curriculum run iron_armor runs/iron-armor-run --eula /path/to/eula.txt --dry-run
+
+# Run or validate a multi-scenario progression schedule with automatic checkpoint handoff
+python -m curriculum pipeline curriculum/schedules/default-survival-progression.json runs/curriculum-prog --dry-run
+```

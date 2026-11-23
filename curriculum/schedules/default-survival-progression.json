@@ -1,0 +1,15 @@
+{
+  "name": "default-survival-progression",
+  "description": "End-to-end multi-scenario curriculum chaining iron_pickaxe -> food -> iron_armor -> navigation -> diamond with automatic parent checkpoint handoff.",
+  "initial_parents": {
+    "thinking": "/workspace/aimc/runs/iron-ppo-v8-zero-relapse-20261123/work/runs/iron/24-thinking/checkpoint",
+    "task": "/workspace/aimc/runs/iron-ppo-v8-zero-relapse-20261123/work/runs/iron/25-task/checkpoint"
+  },
+  "steps": [
+    {"id": "01-iron_pickaxe", "course": "iron_pickaxe"},
+    {"id": "02-food", "course": "food"},
+    {"id": "03-iron_armor", "course": "iron_armor"},
+    {"id": "04-navigation", "course": "navigation"},
+    {"id": "05-diamond", "course": "diamond"}
+  ]
+}

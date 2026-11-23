@@ -955,4 +955,32 @@ class MemoryIsolationTests(unittest.IsolatedAsyncioTestCase):
         result = await run_harness(opts)
         self.assertEqual(result['switches'], 2)
 
+
+    async def test_interrupt_return_observation_slimmed_under_tight_context_budget(self):
+        seen_initial = []
+        async def task(messages, _):
+            seen_initial.append(messages[1]['content'])
+            return reply()
+        heavy_obs = {
+            'health': 20,
+            'local_map': 'X' * 3500,
+            'nearby_blocks': [{'name': 'stone', 'pos': [i, 16, 0]} for i in range(80)],
+            'nearby_entities': [{'name': 'zombie', 'id': i} for i in range(20)],
+        }
+        interrupt_return = json.dumps({
+            'kind': 'interrupt_return',
+            'interrupt_id': 1,
+            'reason': 'requested_return',
+            'source': 'task',
+            'task': {'contract': 'smelt iron gear'},
+            'observation': heavy_obs,
+        })
+        opts = options(task=ModelDouble(task), initial=Mode.TASK, payload=interrupt_return)
+        opts.max_context_chars = 2600
+        opts.modes[Mode.TASK].observe = lambda: asyncio.sleep(0, result={'health': 18, 'local_map': 'Y' * 2000})
+        result = await run_harness(opts)
+        self.assertEqual(result['turns'], 1)
+        self.assertEqual(len(seen_initial), 1)
+        self.assertNotIn('X' * 100, seen_initial[0])
+
 if __name__ == '__main__': unittest.main()

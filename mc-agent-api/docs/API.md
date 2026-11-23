@@ -248,8 +248,8 @@ POST /find_blocks
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `types` | 无 | 方块名数组；省略时返回附近方块**种类摘要** |
-| `radius` | 16 | 1–64，超出范围返回 `bad_args` |
+| `types` | 无 | 方块名数组；省略时返回附近方块**种类摘要**（远距离找特定方块请务必传入 `types`） |
+| `radius` | 16 | 指定 `types` 时最大 128（对齐 8 区块视距），摘要模式最大 64；超出上限自动截断，`< 1` 或非数字返回 `bad_args` |
 | `limit` | 20 | 最多返回多少条 |
 | `properties` | 无 | 属性筛选，如 `{"lit": true}`、`{"age": 7}` |
 | `mature` | 无 | 只对作物有效，`true` 只要成熟 |
@@ -274,7 +274,7 @@ POST /find_blocks
 }}}
 ```
 
-约束：只返回**暴露方块**（至少一面邻接空气或透明方块），不提供矿透能力。范围是以 bot 为球心、半径 `radius` 的球；指定类型时最多统计最近的 10000 个，摘要模式最多统计最近的 4000 个（`scanned`）。半径 64 通常在 0.1 s 左右，扫描期间同一个 bot 的其它请求照常响应。
+约束：只返回**暴露方块**（至少一面邻接空气或透明方块），不提供矿透能力。范围是以 bot 为球心、半径 `radius` 的球；指定类型时最多统计最近的 10000 个（底层按区块段调色板跳过无关区域，半径 128 搜稀疏目标通常仅数毫秒），摘要模式最多统计最近的 4000 个（`scanned`）。扫描期间同一个 bot 的其它请求照常响应。
 
 ### 3.4 查询单个方块
 
@@ -342,6 +342,7 @@ POST /events  {"since": 41, "limit": 50}
 | `sleep` / `wake` | 无 |
 | `vehicle` | `action`（`mount`/`dismount`）、`name` |
 | `kicked` / `disconnected` | `reason` |
+| `attack_hit` | `hit`、`t_ms`、`entity_id`、`dist`、`target_pos`、`bot_hp`、可选 `occluded`（仅 `/attack` 传 `feedback: true` 时推送） |
 | `server_confirmed` | `via`（以及适配器给出的 `server` 等） |
 
 ### 3.7 进度
@@ -364,10 +365,15 @@ POST /advancements  {"status": "completed", "include_recipes": false}
 
 ```
 POST /move_to  {"x": 100, "z": -200, "range": 1}
+POST /move_to  {"x": 100, "y": 64, "z": -200, "range": 0}
 POST /move_to  {"entity_id": 12345, "range": 2}
+POST /move_to  {"x": 200, "z": -300, "allow_partial": true}
 ```
 
-省略 `y` 时只要求到达水平坐标。`result`：`{"pos": [100.2, 64.0, -199.8]}`；跨维度时附 `dimension_changed: {"from","to"}`。
+- `range`：坐标移动默认 `1`（靠近目标周围 1 格即停，兼容直接传实心方块坐标的场景）；传 `0`（或 `< 1`）时进入精确目标格并用真实物理按键微调到目标中心（传整数坐标时对准方块中心 `+0.5`，传小数坐标时对准指定位置，误差 ≤ 0.15 格）。
+- `entity_id`：未传 `range` 时，掉落物（`item`）默认 `0.5`（走到可直接拾取），其它实体默认 `2`；显式传 `range` 时按传入值生效（不再强制 ≥ 2）。
+- `allow_partial`：默认 `false`（到不了终点直接返回 `path_not_found`）；传 `true` 时若终点不可达但 A* 找到了更接近终点的可达点，会先走到最近可达点并返回 `partial: true`。
+- 省略 `y` 时只要求到达水平坐标。`result`：`{"pos": [100.2, 64.0, -199.8], "dist": 0.36}`（部分靠近时附 `partial: true`，跨维度时附 `dimension_changed: {"from","to"}`）。失败时 `error` 附带 `pos`、`dist_left`，必要时给出 `target_unloaded: true` 或 `target_solid: true`。
 
 **骑乘态自动切掌舵**：当 `status.in_vehicle` 非空时，同一个 `move_to` 不再走路，而是驱动载具（船 / 炽足兽 / 猪 / 马等）驶向目标，`y` 忽略：
 
@@ -516,12 +522,15 @@ POST /use_item  {"item": "oak_boat", "target": {"pos": [14, 64, 10]}}
 ```
 POST /attack  {"entity_id": 812}
 POST /attack  {"entity_id": 812, "max_hits": 1}
+POST /attack  {"entity_id": 812, "max_hits": 1, "chase": false, "feedback": true}
 POST /attack  {"entity_id": 812, "max_hits": 5, "interval_ms": 300}
 ```
 
 - 挥击间隔默认按手持物品的原版攻速计算：空手和非工具物品 250ms、剑 625ms、镐 833ms、锹 1000ms、斧 1000–1250ms、锄 250–1000ms（按材质）、三叉戟 909ms、重锤 1667ms（空手拆船/拆矿车需要 250ms，固定 650ms 会被船的每 tick 自愈抵消）；
 - `max_hits`：打够这么多下立刻返回，用于"砍一下就走"（风筝苦力怕、单次敲击）；
-- `interval_ms`：手动覆盖挥击间隔（50–5000）。
+- `interval_ms`：手动覆盖挥击间隔（50–5000）；
+- `chase`（默认 `true`）：设为 `false` 时**原地站桩面向目标挥击**，不启动 `GoalFollow` 寻路追击，击杀后也**不会自动移动捡掉落物**（适合 1×2 窄矿道、门洞贴脸防身）；未传 `timeout` 时默认守点窗口 `1500ms`（可按需传入 `timeout` 范围 `50`–`60000`ms 等待怪物走进射程）；若校验目标 `0.8` 高度与 `0.5` 高度两条射线均被实心方块遮挡，会**立即返回 `blocked_by_wall`**（不继续等待 `timeout` 窗口），窗口结束仍够不到时返回 `out_of_reach`；
+- `feedback`（默认 `false`）：设为 `true` 时在返回体中附带逐次挥击回执 `hit_log`（含 `hit`、`t_ms`、`entity_id`、`dist`、`target_pos`、`bot_hp`，遮挡时附带 `occluded: true`）和 `stop_reason`，同时推送 `attack_hit` 事件供 `/events` 实时观测；注意 `hit_log` / `attack_hit` 记录的是**客户端发起挥击回执**而非服务端伤害确认（`chase: true, feedback: true` 且目标被遮挡时，仍会按原版逻辑发起挥击并记录带 `occluded: true` 的回执）；默认 `false` 时保持与旧版完全一致的返回格式和事件流。
 
 `/attack` 会自动寻路贴近、自动瞄准、自动换上剑/斧。需要自己控制方向、站位和节奏（跳劈暴击、隔缝挥砍、朝固定方向打）时，改用 `POST /control {"hit": ...}`，见 §4.16。
 

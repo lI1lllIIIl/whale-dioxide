@@ -207,6 +207,7 @@ class Session {
     })
     const worldBot = s.bot
     worldBot.loadPlugin(pathfinder)
+    if (worldBot.pathfinder) worldBot.pathfinder.goto = createSafeGoto(worldBot)
     worldBot.once('inject_allowed', () => installMovementCompatibility(worldBot))
     // mineflayer 回显 accepts teleport 用的 teleportId 来自它最后看到的 position 包。
     // Velocity 切后端（play -> configuration -> play）时会漏出一个没有 teleportId 的
@@ -408,14 +409,13 @@ class Session {
     s.bot.once('spawn', () => {
       s.bot.physics.playerHalfWidth = 0.3001
       s.mcData = require('minecraft-data')(s.bot.version)
-      const m = new Movements(s.bot)
-      m.canDig = false
-      m.allow1by1towers = false
-      m.allowSprinting = true
-      m.scafoldingBlocks = []
-      m.allowParkour = true
-      s.bot.pathfinder.setMovements(m)
-      s.bot.pathfinder.thinkTimeout = 15000
+      patchBrokenPickaxeMaterials(s.mcData)
+      patchBrokenPickaxeMaterials(s.bot.registry)
+      s.bot.pathfinder.goto = createSafeGoto(s.bot)
+      s.bot.pathfinder.setMovements(createMovements(s.bot))
+      // 4 s 思考上限（20 ms/tick 约合 1.6 s 纯 A* 算力，足够覆盖 128 格视距），
+      // 避免不可达目标白算 15 s 触发 8 s stalled 看门狗或拖死 allow_partial
+      s.bot.pathfinder.thinkTimeout = 4000
       // 每个物理 tick（50 ms）里寻路最多算 20 ms：所有 bot 同时寻路时不至于把 CPU 吃满、拖慢别的请求
       s.bot.pathfinder.tickTimeout = 20
       s.log('SPAWN', fmt(s.bot.entity.position))
@@ -732,16 +732,179 @@ async function withTimeout(promise, ms, what) {
   } finally { clearTimeout(timer) }
 }
 
+const EXTRA_AVOID_BLOCKS = ['sweet_berry_bush', 'cactus', 'magma_block', 'campfire', 'soul_campfire', 'powder_snow', 'wither_rose']
+
+function createMovements(bot, { parkour = true, sprint = true } = {}) {
+  const m = new Movements(bot)
+  m.canDig = false
+  m.allow1by1towers = false
+  m.allowSprinting = sprint
+  m.scafoldingBlocks = []
+  m.allowParkour = parkour
+  const blocksByName = bot.registry && bot.registry.blocksByName
+  if (blocksByName) {
+    for (const name of EXTRA_AVOID_BLOCKS) {
+      if (blocksByName[name]) m.blocksToAvoid.add(blocksByName[name].id)
+    }
+  }
+  return m
+}
+
+// 替换 mineflayer-pathfinder/lib/goto.js 的默认实现：
+// 原版先判 results.path.length === 0 再判 status，导致 noPath/timeout 且 path 为空时误当成功，
+// 以及 tickTimeout 产生 partial + path:[] 时立刻返回成功却残留 stateGoal 在后台继续乱走。
+function createSafeGoto(bot) {
+  return function safeGoto(goal, { allowPartial = false } = {}) {
+    return new Promise((resolve, reject) => {
+      let done = false
+      let tickCount = 0
+      let partialPending = false
+      let partialReason = null
+      let partialStartTick = -1
+
+      const makeErr = (name, message) => { const e = new Error(message); e.name = name; return e }
+      const finish = (err, val) => {
+        if (done) return
+        done = true
+        bot.removeListener('goal_reached', onReached)
+        bot.removeListener('path_update', onUpdate)
+        bot.removeListener('goal_updated', onGoalUpdated)
+        bot.removeListener('path_stop', onStop)
+        bot.removeListener('path_reset', onReset)
+        bot.removeListener('physicsTick', onTick)
+        setTimeout(() => {
+          if (bot.pathfinder && bot.pathfinder.goal === goal) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+          }
+          if (err) reject(err)
+          else resolve(val)
+        }, 0)
+      }
+
+      const onReached = () => finish(null, { reached: true, partial: false })
+      const onGoalUpdated = newGoal => {
+        if (newGoal !== goal) finish(makeErr('GoalChanged', 'The goal was changed before it could be completed!'))
+      }
+      const onStop = () => finish(makeErr('PathStopped', 'Path was stopped before it could be completed! Thus, the desired goal was not reached.'))
+      const onReset = () => { partialPending = false }
+      const onUpdate = results => {
+        if (!results) return
+        if (results.status === 'partial') {
+          partialPending = false
+          return
+        }
+        if (results.status === 'noPath' || results.status === 'timeout') {
+          if (allowPartial && Array.isArray(results.path) && results.path.length > 0) {
+            partialPending = true
+            partialReason = results.status
+            partialStartTick = tickCount
+            return
+          }
+          // 清空 results.path，避免 monitorMovement 在本 tick 紧接着把它赋给 path 并走 1 tick
+          if (Array.isArray(results.path)) results.path.length = 0
+          if (results.status === 'noPath') finish(makeErr('NoPath', 'No path to the goal!'))
+          else finish(makeErr('Timeout', 'Took too long to decide path to goal!'))
+          return
+        }
+        if (results.status === 'success' && Array.isArray(results.path) && results.path.length === 0) {
+          const p = bot.entity && bot.entity.position
+          if (p && (goal.isEnd(p.floored()) || goal.isEnd(p.floored().offset(0, 1, 0)))) {
+            finish(null, { reached: true, partial: false })
+          }
+        }
+      }
+      const onTick = () => {
+        tickCount++
+        if (!partialPending || tickCount <= partialStartTick) return
+        const pf = bot.pathfinder
+        if (pf && !pf.isMoving() && !pf.isMining() && !pf.isBuilding()) {
+          finish(null, { reached: false, partial: true, reason: partialReason })
+        }
+      }
+
+      bot.on('path_stop', onStop)
+      bot.on('goal_reached', onReached)
+      bot.on('path_update', onUpdate)
+      bot.on('goal_updated', onGoalUpdated)
+      bot.on('path_reset', onReset)
+      bot.on('physicsTick', onTick)
+      bot.pathfinder.setGoal(goal)
+    })
+  }
+}
+
+// 精准停位微调：在 pathfinder 进入目标格后用真实物理按键（近距自动潜行防掉崖）收敛到目标点
+async function alignToPoint(s, aimX, aimZ, { tol = 0.15, maxMs = 600, stopWhen = null } = {}) {
+  const bot = requireConnected(s)
+  if (bot.vehicle || !bot.entity || typeof bot.look !== 'function' || typeof bot.setControlState !== 'function') return
+  // 若刚跳落还在半空，先等落地（最多 400 ms），避免在空中返回或未着地就测距
+  const landBy = Date.now() + 400
+  while (Date.now() < landBy && s.bot === bot && bot.entity && !bot.entity.onGround && !bot.entity.isInWater && !bot.entity.isInLava) {
+    if (!s.alive || s.interruptedBy || (stopWhen && stopWhen())) break
+    await sleep(50)
+  }
+  requireConnected(s, bot)
+  const p0 = bot.entity.position
+  const d0 = Math.hypot(aimX - p0.x, aimZ - p0.z)
+  if (d0 <= tol || d0 > 1.35) return
+  const deadline = Date.now() + maxMs
+  let bestDist = d0
+  let staleTicks = 0
+  try {
+    while (Date.now() < deadline) {
+      requireConnected(s, bot)
+      if (!s.alive || s.interruptedBy) break
+      if (stopWhen && stopWhen()) break
+      const p = bot.entity.position
+      const dx = aimX - p.x, dz = aimZ - p.z
+      const d = Math.hypot(dx, dz)
+      if (d <= tol) break
+      if (d < bestDist - 0.01) { bestDist = d; staleTicks = 0 }
+      else if (++staleTicks >= 4) break
+      bot.look(Math.atan2(-dx, -dz), 0, true)
+      bot.setControlState('forward', true)
+      bot.setControlState('sprint', false)
+      bot.setControlState('sneak', d < 0.5 && !!bot.entity.onGround)
+      await sleep(50)
+    }
+  } finally {
+    if (s.bot === bot && bot.entity && typeof bot.clearControlStates === 'function') bot.clearControlStates()
+  }
+  if (s.bot === bot && bot.entity) await sleep(50)
+}
+
 // pathfinder 卡在实体碰撞箱（例如船顶）或未加载区块时会一声不响地原地转圈，
-// 以前 move_to 会一直占着动作锁直到客户端 HTTP 超时。这里按位移做看门狗。
-async function gotoWatched(s, goal, timeout, stallMs = 8000) {
+// 以前 move_to 会一直占着动作锁直到客户端 HTTP 超时。这里按位移做看门狗，
+// 并在连续 stuck 2 次时自动临时关闭跑酷与疾跑做一次稳健降级重试。
+async function gotoWatched(s, goal, timeout, opts = 8000) {
+  const stallMs = typeof opts === 'number' ? opts : (opts.stallMs ?? 8000)
+  const allowPartial = typeof opts === 'object' && opts ? !!opts.allowPartial : false
   const bot = requireConnected(s)
   let last = bot.entity.position.clone()
   let lastMoveAt = Date.now()
+  let stuckResets = 0
+  let savedMovements = null
+
+  const onReset = reason => {
+    if (reason !== 'stuck') return
+    stuckResets++
+    const m = bot.pathfinder && bot.pathfinder.movements
+    if (stuckResets >= 2 && !savedMovements && m && (m.allowParkour || m.allowSprinting)) {
+      savedMovements = { m, parkour: m.allowParkour, sprint: m.allowSprinting }
+      m.allowParkour = false
+      m.allowSprinting = false
+      stuckResets = 0
+      lastMoveAt = Date.now()
+      if (s.log) s.log('pathfinder stuck x2, retrying without parkour/sprint')
+      if (typeof bot.pathfinder.setMovements === 'function') bot.pathfinder.setMovements(m)
+    }
+  }
+  bot.on('path_reset', onReset)
+
   const sampler = setInterval(() => {
     if (!bot.entity) return
     const p = bot.entity.position
-    if (p.distanceTo(last) > 0.35) { last = p.clone(); lastMoveAt = Date.now() }
+    if (p.distanceTo(last) > 0.35) { last = p.clone(); lastMoveAt = Date.now(); stuckResets = 0 }
   }, 400)
   let watchdog = null
   const stalled = new Promise((_, reject) => {
@@ -758,12 +921,23 @@ async function gotoWatched(s, goal, timeout, stallMs = 8000) {
     bot.once('end', onEnd)
   })
   try {
-    await withTimeout(Promise.race([bot.pathfinder.goto(goal), stalled, disconnected]), timeout, 'pathfinding')
+    const res = await withTimeout(Promise.race([bot.pathfinder.goto(goal, { allowPartial }), stalled, disconnected]), timeout, 'pathfinding')
     requireConnected(s, bot)
+    return res
+  } catch (e) {
+    if (bot.pathfinder) {
+      try { bot.pathfinder.setGoal(null) } catch {}
+    }
+    throw e
   } finally {
     bot.removeListener('end', onEnd)
+    bot.removeListener('path_reset', onReset)
     clearInterval(sampler)
     if (watchdog) clearInterval(watchdog)
+    if (savedMovements && bot.pathfinder && bot.pathfinder.movements === savedMovements.m) {
+      savedMovements.m.allowParkour = savedMovements.parkour
+      savedMovements.m.allowSprinting = savedMovements.sprint
+    }
   }
 }
 
@@ -782,7 +956,6 @@ async function goNear(s, pos, range, timeout = 60000, reach = null) {
   try {
     await gotoWatched(s, new goals.GoalNear(pos.x, pos.y, pos.z, range), timeout)
   } catch (e) {
-    bot.pathfinder.setGoal(null)
     requireConnected(s, bot)
     const from = bot.entity.position
     if (e instanceof ApiError) { e.extra = { pos: fmt(from), dist_left: +from.distanceTo(pos).toFixed(1), resets }; throw e }
@@ -1308,46 +1481,259 @@ function seeThroughTable(mcData) {
 
 // want(stateId) 为真且至少一面挨着透明 / 无碰撞箱方块的位置；返回按距离排序的前 max 个 [x, y, z, dist, stateId]
 async function scanExposed(s, radius, want, max) {
+  if (max <= 0) return []
   const bot = s.bot
   const me = bot.entity.position
   const see = seeThroughTable(s.mcData)
   const minY = bot.game.minY, maxY = bot.game.minY + bot.game.height - 1
   const cols = new Map()
   const tmp = { x: 0, y: 0, z: 0 }
+  const colKey = (cx, cz) => cx * 4294967296 + (cz >>> 0)
+  const getCol = (cx, cz) => {
+    const key = colKey(cx, cz)
+    let c = cols.get(key)
+    if (c === undefined) { c = bot.world.getColumn(cx, cz) || null; cols.set(key, c) }
+    return c
+  }
   const sid = (x, y, z) => {
     if (y < minY || y > maxY) return -1
-    const key = (x >> 4) * 65536 + (z >> 4)
-    let c = cols.get(key)
-    if (c === undefined) { c = bot.world.getColumn(x >> 4, z >> 4) || null; cols.set(key, c) }
+    const c = getCol(x >> 4, z >> 4)
     if (!c) return -1
     tmp.x = x & 15; tmp.y = y; tmp.z = z & 15
     return c.getBlockStateId(tmp)
   }
   const open = (x, y, z) => { const v = sid(x, y, z); return v >= 0 && see[v] === 1 }
-  const out = []
-  const r = Math.ceil(radius) + 1
-  const cx = Math.floor(me.x), cy = Math.floor(me.y), cz = Math.floor(me.z)
-  let t0 = Date.now(), n = 0
-  for (let x = cx - r; x <= cx + r; x++) {
-    for (let z = cz - r; z <= cz + r; z++) {
-      const dxz = (x - me.x) ** 2 + (z - me.z) ** 2
-      if (dxz > radius * radius) continue
-      for (let y = Math.max(cy - r, minY); y <= Math.min(cy + r, maxY); y++) {
-        const d2 = dxz + (y - me.y) ** 2
-        if (d2 > radius * radius) continue
-        const v = sid(x, y, z)
-        if (v < 0 || !want(v)) continue
-        if (open(x + 1, y, z) || open(x - 1, y, z) || open(x, y + 1, z) || open(x, y - 1, z) || open(x, y, z + 1) || open(x, y, z - 1)) out.push([x, y, z, Math.sqrt(d2), v])
-      }
-      if (++n % 64 === 0 && Date.now() - t0 > 4) {
-        await new Promise(res => setImmediate(res))
-        if (s.bot !== bot || !bot.entity) fail('not_connected', 'bot disconnected during find_blocks')
-        t0 = Date.now()
-      }
+
+  const r2 = radius * radius
+  const xMin = Math.floor(me.x - radius), xMax = Math.ceil(me.x + radius)
+  const zMin = Math.floor(me.z - radius), zMax = Math.ceil(me.z + radius)
+  const yMin = Math.max(Math.floor(me.y - radius), minY)
+  const yMax = Math.min(Math.ceil(me.y + radius), maxY)
+  if (yMin > yMax) return []
+
+  // 先收集球体覆盖到的已加载区块列，按最短水平距离升序遍历；
+  // 配合 cutoff2 提前剪枝，稠密目标（或摘要模式）凑满 max 个最近结果即可停止。
+  const chunkCols = []
+  for (let cx = xMin >> 4; cx <= (xMax >> 4); cx++) {
+    const bx0 = cx << 4
+    const nearX = me.x < bx0 ? bx0 : (me.x > bx0 + 15 ? bx0 + 15 : me.x)
+    const dxNear = nearX - me.x
+    const dxNear2 = dxNear * dxNear
+    if (dxNear2 > r2) continue
+    for (let cz = zMin >> 4; cz <= (zMax >> 4); cz++) {
+      const bz0 = cz << 4
+      const nearZ = me.z < bz0 ? bz0 : (me.z > bz0 + 15 ? bz0 + 15 : me.z)
+      const dzNear = nearZ - me.z
+      const colMinDist2 = dxNear2 + dzNear * dzNear
+      if (colMinDist2 > r2) continue
+      const col = getCol(cx, cz)
+      if (!col) continue
+      chunkCols.push({ cx, cz, bx0, bz0, col, colMinDist2 })
     }
   }
+  chunkCols.sort((a, b) => a.colMinDist2 - b.colMinDist2)
+
+  const out = []
+  let cutoff2 = r2
+  let hasCutoff = false
+  let t0 = Date.now(), ops = 0
+  const want0 = !!want(0)
+  const solidCache = new Map()
+  const isAllSolid = (cx, si, cz, expectMinY) => {
+    const col = getCol(cx, cz)
+    if (!col) return true
+    if (!Array.isArray(col.sections)) return false
+    const cMinY = typeof col.minY === 'number' ? col.minY : minY
+    if (cMinY !== expectMinY) return false
+    if (si < 0 || si >= col.sections.length) return true
+    const key = colKey(cx, cz)
+    let arr = solidCache.get(key)
+    if (!arr) { arr = new Int8Array(col.sections.length); arr.fill(-1); solidCache.set(key, arr) }
+    if (arr[si] !== -1) return arr[si] === 1
+    const sec = col.sections[si]
+    let solid = false
+    if (!sec) {
+      solid = see[0] !== 1
+    } else {
+      const d = sec.data
+      if (d && Array.isArray(d.palette)) {
+        solid = true
+        for (let i = 0; i < d.palette.length; i++) if (see[d.palette[i]] === 1) { solid = false; break }
+      } else if (d && typeof d.value === 'number') {
+        solid = see[d.value] !== 1
+      }
+    }
+    arr[si] = solid ? 1 : 0
+    return solid
+  }
+
+  for (const { cx, cz, bx0, bz0, col, colMinDist2 } of chunkCols) {
+    if (colMinDist2 > cutoff2) break
+    const lx0 = Math.max(0, xMin - bx0), lx1 = Math.min(15, xMax - bx0)
+    const lz0 = Math.max(0, zMin - bz0), lz1 = Math.min(15, zMax - bz0)
+
+    if (Array.isArray(col.sections)) {
+      const colMinY = typeof col.minY === 'number' ? col.minY : minY
+      const secMin = Math.max(0, (yMin - colMinY) >> 4)
+      const secMax = Math.min(col.sections.length - 1, (yMax - colMinY) >> 4)
+      for (let si = secMin; si <= secMax; si++) {
+        const secY0 = colMinY + (si << 4)
+        const secY1 = secY0 + 15
+        const nearY = me.y < secY0 ? secY0 : (me.y > secY1 ? secY1 : me.y)
+        const dyNear = nearY - me.y
+        if (colMinDist2 + dyNear * dyNear > cutoff2) continue
+
+        const section = col.sections[si]
+        if (!section && !want0) continue
+
+        const data = section && section.data
+        const hasPalette = !!(data && Array.isArray(data.palette))
+        const isSingle = !!(data && !hasPalette && typeof data.value === 'number')
+        const singleVal = !section ? 0 : (isSingle ? data.value : -1)
+
+        // 先做调色板 / 单值过滤，不含目标方块则 O(1) / O(palette) 跳过整段
+        let palMatch = null
+        let rawData = null
+        if (!section || isSingle) {
+          if (!want(singleVal)) continue
+        } else if (hasPalette) {
+          const palette = data.palette
+          let any = false
+          palMatch = new Uint8Array(palette.length)
+          for (let pi = 0; pi < palette.length; pi++) {
+            if (want(palette[pi])) { palMatch[pi] = 1; any = true }
+          }
+          if (!any) continue
+          if (data.data && typeof data.data.get === 'function') rawData = data.data
+        }
+
+        // 若整段自身不含任何透明/无碰撞箱方块，只有紧贴非全实心邻段的边界面才可能暴露；
+        // 6 个邻段也全为实心时整段不可能有暴露方块，直接跳过。
+        const selfSolid = isAllSolid(cx, si, cz, colMinY)
+        let fX0 = false, fX1 = false, fZ0 = false, fZ1 = false, fY0 = false, fY1 = false
+        if (selfSolid) {
+          fX0 = !isAllSolid(cx - 1, si, cz, colMinY)
+          fX1 = !isAllSolid(cx + 1, si, cz, colMinY)
+          fZ0 = !isAllSolid(cx, si, cz - 1, colMinY)
+          fZ1 = !isAllSolid(cx, si, cz + 1, colMinY)
+          fY0 = !isAllSolid(cx, si - 1, cz, colMinY)
+          fY1 = !isAllSolid(cx, si + 1, cz, colMinY)
+          if (!fX0 && !fX1 && !fZ0 && !fZ1 && !fY0 && !fY1) continue
+        }
+
+        const ly0 = Math.max(0, yMin - secY0), ly1 = Math.min(15, yMax - secY0)
+        if (!section || isSingle) {
+          for (let lx = lx0; lx <= lx1; lx++) {
+            const x = bx0 + lx
+            const dx2 = (x - me.x) ** 2
+            if (dx2 > cutoff2) continue
+            const xFace = (fX0 && lx === 0) || (fX1 && lx === 15)
+            for (let lz = lz0; lz <= lz1; lz++) {
+              const z = bz0 + lz
+              const dxz = dx2 + (z - me.z) ** 2
+              if (dxz > cutoff2) continue
+              const xzFace = xFace || (fZ0 && lz === 0) || (fZ1 && lz === 15)
+              for (let ly = ly0; ly <= ly1; ly++) {
+                if (selfSolid && !xzFace && !(fY0 && ly === 0) && !(fY1 && ly === 15)) continue
+                const y = secY0 + ly
+                const d2 = dxz + (y - me.y) ** 2
+                if (d2 > cutoff2) continue
+                if (open(x + 1, y, z) || open(x - 1, y, z) || open(x, y + 1, z) || open(x, y - 1, z) || open(x, y, z + 1) || open(x, y, z - 1)) out.push([x, y, z, d2, singleVal])
+              }
+              if ((++ops & 63) === 0 && Date.now() - t0 > 4) {
+                await new Promise(res => setImmediate(res))
+                if (s.bot !== bot || !bot.entity) fail('not_connected', 'bot disconnected during find_blocks')
+                t0 = Date.now()
+              }
+            }
+          }
+          continue
+        }
+
+        const secGet = data && typeof data.get === 'function' ? data : null
+        for (let lx = lx0; lx <= lx1; lx++) {
+          const x = bx0 + lx
+          const dx2 = (x - me.x) ** 2
+          if (dx2 > cutoff2) continue
+          const xFace = (fX0 && lx === 0) || (fX1 && lx === 15)
+          for (let lz = lz0; lz <= lz1; lz++) {
+            const z = bz0 + lz
+            const dxz = dx2 + (z - me.z) ** 2
+            if (dxz > cutoff2) continue
+            const xzFace = xFace || (fZ0 && lz === 0) || (fZ1 && lz === 15)
+            const xzIdx = (lz << 4) | lx
+            for (let ly = ly0; ly <= ly1; ly++) {
+              if (selfSolid && !xzFace && !(fY0 && ly === 0) && !(fY1 && ly === 15)) continue
+              const y = secY0 + ly
+              const d2 = dxz + (y - me.y) ** 2
+              if (d2 > cutoff2) continue
+              let v
+              if (rawData) {
+                const pi = rawData.get((ly << 8) | xzIdx)
+                if (!palMatch[pi]) continue
+                v = data.palette[pi]
+              } else if (secGet) {
+                v = secGet.get((ly << 8) | xzIdx)
+                if (!want(v)) continue
+              } else {
+                tmp.x = lx; tmp.y = y; tmp.z = lz
+                v = col.getBlockStateId(tmp)
+                if (v < 0 || !want(v)) continue
+              }
+              if (open(x + 1, y, z) || open(x - 1, y, z) || open(x, y + 1, z) || open(x, y - 1, z) || open(x, y, z + 1) || open(x, y, z - 1)) out.push([x, y, z, d2, v])
+            }
+            if ((++ops & 63) === 0 && Date.now() - t0 > 4) {
+              await new Promise(res => setImmediate(res))
+              if (s.bot !== bot || !bot.entity) fail('not_connected', 'bot disconnected during find_blocks')
+              t0 = Date.now()
+            }
+          }
+        }
+      }
+    } else {
+      // 兼容没有 sections 结构的自定义 / 旧版区块对象
+      for (let lx = lx0; lx <= lx1; lx++) {
+        const x = bx0 + lx
+        const dx2 = (x - me.x) ** 2
+        if (dx2 > cutoff2) continue
+        for (let lz = lz0; lz <= lz1; lz++) {
+          const z = bz0 + lz
+          const dxz = dx2 + (z - me.z) ** 2
+          if (dxz > cutoff2) continue
+          for (let y = yMin; y <= yMax; y++) {
+            const d2 = dxz + (y - me.y) ** 2
+            if (d2 > cutoff2) continue
+            tmp.x = lx; tmp.y = y; tmp.z = lz
+            const v = col.getBlockStateId(tmp)
+            if (v < 0 || !want(v)) continue
+            if (open(x + 1, y, z) || open(x - 1, y, z) || open(x, y + 1, z) || open(x, y - 1, z) || open(x, y, z + 1) || open(x, y, z - 1)) out.push([x, y, z, d2, v])
+          }
+          if ((++ops & 63) === 0 && Date.now() - t0 > 4) {
+            await new Promise(res => setImmediate(res))
+            if (s.bot !== bot || !bot.entity) fail('not_connected', 'bot disconnected during find_blocks')
+            t0 = Date.now()
+          }
+        }
+      }
+    }
+
+    if (out.length > max || (!hasCutoff && out.length === max)) {
+      out.sort((a, b) => a[3] - b[3])
+      out.length = max
+      cutoff2 = out[max - 1][3]
+      hasCutoff = true
+    }
+    if ((++ops & 63) === 0 && Date.now() - t0 > 4) {
+      await new Promise(res => setImmediate(res))
+      if (s.bot !== bot || !bot.entity) fail('not_connected', 'bot disconnected during find_blocks')
+      t0 = Date.now()
+    }
+  }
+
   out.sort((a, b) => a[3] - b[3])
-  return out.slice(0, max)
+  if (out.length > max) out.length = max
+  for (let i = 0; i < out.length; i++) out[i][3] = Math.sqrt(out[i][3])
+  return out
 }
 
 function isExposed(s, p) {
@@ -2009,15 +2395,18 @@ const api = {
   },
   async find_blocks(s, { types, radius = 16, limit = 20, properties, mature }) {
     if (!s.bot) fail('not_connected', 'bot not connected')
+    if (types !== undefined && types !== null && !Array.isArray(types)) fail('bad_args', 'types must be an array of block names')
+    const hasTypes = Array.isArray(types) && types.length > 0
+    const maxRadius = hasTypes ? 128 : 64
     radius = Number(radius)
     limit = Number(limit)
-    if (!Number.isFinite(radius) || radius < 1) fail('bad_args', 'radius must be a number between 1 and 64')
+    if (!Number.isFinite(radius) || radius < 1) fail('bad_args', `radius must be a number between 1 and ${maxRadius}`)
     if (!Number.isFinite(limit) || limit < 1) fail('bad_args', 'limit must be a positive number')
-    radius = Math.min(radius, 64)
+    radius = Math.min(radius, maxRadius)
     const skip = new Set(['air', 'cave_air', 'void_air'])
     const me = s.bot.entity.position
-    if ((properties || mature !== undefined) && !(types && types.length)) fail('bad_args', 'properties / mature filters require types')
-    if (types && types.length) {
+    if ((properties || mature !== undefined) && !hasTypes) fail('bad_args', 'properties / mature filters require types')
+    if (hasTypes) {
       const ids = types.map(n => { const b = s.mcData.blocksByName[n]; if (!b) fail('bad_args', `unknown block ${n}`); return b.id })
       if (properties) checkPropFilter(s, types, properties)
       if (mature !== undefined && !types.some(n => CROP_AGE_PROP[n])) fail('bad_args', `mature filter only applies to crops: ${Object.keys(CROP_AGE_PROP).join(', ')}`)
@@ -2121,9 +2510,17 @@ const api = {
   },
 
   // ---------- actions ----------
-  async move_to(s, { x, y, z, range = 1, entity_id, timeout = 60000 }) {
+  async move_to(s, { x, y, z, range, entity_id, timeout = 60000, allow_partial = false }) {
     const bot = requireConnected(s)
     const dimensionBefore = bot.game.dimension
+    const hasRange = range !== undefined && range !== null
+    if (hasRange) {
+      range = Number(range)
+      if (!Number.isFinite(range) || range < 0) fail('bad_args', 'range must be a non-negative number')
+    }
+    timeout = Number(timeout)
+    if (!Number.isFinite(timeout) || timeout <= 0) fail('bad_args', 'timeout must be a positive number')
+    if (typeof allow_partial !== 'boolean') fail('bad_args', 'allow_partial must be a boolean')
     if (entity_id === undefined) {
       x = movementCoordinate(x, 'x')
       z = movementCoordinate(z, 'z')
@@ -2135,40 +2532,91 @@ const api = {
       if (entity_id !== undefined && !target) fail('no_such_entity', `entity ${entity_id} not visible`)
       const tx = target ? target.position.x : x
       const tz = target ? target.position.z : z
-      const out = await driveVehicle(s, tx, tz, Math.max(range, 1.5), timeout)
+      const out = await driveVehicle(s, tx, tz, Math.max(hasRange ? range : 1, 1.5), timeout)
       requireConnected(s, bot)
       return { ...out, pos: fmt(bot.entity.position), drove: true }
     }
+
+    let aimX, aimY = null, aimZ, bx, by = null, bz, hasY, effRange, isItem = false
+    if (entity_id !== undefined) {
+      const e = bot.entities[entity_id]
+      if (!e) fail('no_such_entity', `entity ${entity_id} not visible`)
+      isItem = e.name === 'item'
+      effRange = hasRange ? range : (isItem ? 0.5 : 2)
+      aimX = e.position.x; aimY = e.position.y; aimZ = e.position.z
+      bx = Math.floor(aimX); by = Math.floor(aimY); bz = Math.floor(aimZ)
+      hasY = true
+    } else {
+      effRange = hasRange ? range : 1
+      aimX = Number.isInteger(x) ? x + 0.5 : x
+      aimZ = Number.isInteger(z) ? z + 0.5 : z
+      bx = Math.floor(x); bz = Math.floor(z)
+      hasY = y !== undefined && y !== null
+      if (hasY) { aimY = y; by = Math.floor(y) }
+    }
+
+    const distTo = p => hasY
+      ? Math.hypot(p.x - aimX, p.y - aimY, p.z - aimZ)
+      : Math.hypot(p.x - aimX, p.z - aimZ)
+    const exact = effRange < 1
+    const alignTol = Math.max(effRange, 0.15)
+    const p0 = bot.entity.position
+    const inTargetBlock = Math.floor(p0.x) === bx && Math.floor(p0.z) === bz && (!hasY || Math.abs(p0.y - by) <= 0.55)
+    const alreadyAt = exact
+      ? (inTargetBlock && Math.hypot(p0.x - aimX, p0.z - aimZ) <= alignTol)
+      : (distTo(p0) <= effRange)
+    if (alreadyAt) return { pos: fmt(p0), dist: +distTo(p0).toFixed(2) }
+
+    const isFullSolid = b => !!b && b.boundingBox === 'block' && b.name !== 'ladder' && b.name !== 'vine' && (!Array.isArray(b.shapes) || b.shapes.length === 0 || b.shapes.some(sh => sh[4] >= 1))
+    const t0 = Date.now()
+    let pathRes = null
     try {
-      if (entity_id !== undefined) {
-        const e = bot.entities[entity_id]
-        if (!e) fail('no_such_entity', `entity ${entity_id} not visible`)
-        await goNear(s, e.position, Math.max(range, 2), timeout)
-      } else if (y === undefined || y === null) {
-        const t0 = Date.now()
-        try {
-          await gotoWatched(s, new goals.GoalNearXZ(x, z, range), timeout)
-        } catch (e) {
-          bot.pathfinder.setGoal(null)
-          requireConnected(s, bot)
-          if (e instanceof ApiError) throw e
-          fail('path_not_found', e.message, { pos: fmt(bot.entity.position), ms: Date.now() - t0 })
+      if (exact && !allow_partial && hasY && typeof bot.blockAt === 'function') {
+        const tb = bot.blockAt(new Vec3(bx, by, bz))
+        if (isFullSolid(tb)) {
+          fail('path_not_found', `target block (${bx}, ${by}, ${bz}) is solid (${tb.name}); use range >= 1 or aim above it`, {
+            pos: fmt(p0), dist_left: +distTo(p0).toFixed(1), ms: 0, target_solid: true
+          })
         }
-      } else {
-        await goNear(s, new Vec3(x, y, z), range, timeout)
+      }
+      if (!(exact && inTargetBlock)) {
+        const goal = hasY
+          ? (exact ? new goals.GoalBlock(bx, by, bz) : new goals.GoalNear(bx, by, bz, effRange))
+          : (exact ? new goals.GoalXZ(bx, bz) : new goals.GoalNearXZ(bx, bz, effRange))
+        pathRes = await gotoWatched(s, goal, timeout, { allowPartial: allow_partial })
+      }
+      if (exact && !(pathRes && pathRes.partial)) {
+        await alignToPoint(s, aimX, aimZ, { tol: alignTol, stopWhen: isItem ? () => !bot.entities[entity_id] : null })
       }
     } catch (e) {
       // Entering an End portal changes dimension immediately. Pathfinder then
       // rejects its old-world goal, even though the requested movement worked.
       requireConnected(s, bot)
       if (bot.game.dimension !== dimensionBefore) {
-        bot.pathfinder.setGoal(null)
         return { pos: fmt(bot.entity.position), dimension_changed: { from: dimensionBefore, to: bot.game.dimension } }
       }
-      throw e
+      const from = bot.entity.position
+      const diag = { pos: fmt(from), dist_left: +distTo(from).toFixed(1), ms: Date.now() - t0 }
+      if (hasY && typeof bot.blockAt === 'function') {
+        const tb = bot.blockAt(new Vec3(bx, by, bz))
+        if (!tb) diag.target_unloaded = true
+        else if (exact && tb.boundingBox === 'block') diag.target_solid = true
+      } else if (!hasY && bot.world && typeof bot.world.getColumn === 'function') {
+        if (!bot.world.getColumn(bx >> 4, bz >> 4)) diag.target_unloaded = true
+      }
+      if (e instanceof ApiError) {
+        e.extra = { ...(e.extra || {}), ...diag }
+        throw e
+      }
+      fail('path_not_found', e.message, diag)
     }
     requireConnected(s, bot)
-    return { pos: fmt(bot.entity.position) }
+    const pf = bot.entity.position
+    return {
+      pos: fmt(pf),
+      dist: +distTo(pf).toFixed(2),
+      ...(pathRes && pathRes.partial ? { partial: true } : {})
+    }
   },
   async dig(s, { x, y, z, collect = true }) {
     if (!s.bot) fail('not_connected', 'bot not connected')
@@ -2332,36 +2780,115 @@ const api = {
     }
   },
   // 攻击：按手持物品的原版攻速挥击（空手 250ms、剑 625ms、斧 1000ms…），
-  // max_hits 用于"打一下就走"（风筝苦力怕、单次敲船/矿车）。
-  async attack(s, { entity_id, timeout = 20000, max_hits, interval_ms }) {
+  // max_hits 用于"打一下就走"（风筝苦力怕、单次敲船/矿车）；
+  // chase=false 用于原地站桩挥击（1x2 窄矿道/门洞近战防身，不开 GoalFollow 乱跑）；
+  // feedback=true 开启逐次挥击回执 hit_log、stop_reason 与 attack_hit 事件（默认 false 保持旧版返回完全兼容）。
+  async attack(s, { entity_id, timeout, max_hits, interval_ms, chase = true, feedback = false }) {
     const bot = requireConnected(s)
     const e = bot.entities[entity_id]
     if (!e) fail('no_such_entity', `entity ${entity_id} not visible`)
     if (max_hits !== undefined && (!Number.isInteger(max_hits) || max_hits < 1)) fail('bad_args', 'max_hits must be a positive integer')
     if (interval_ms !== undefined && (!Number.isFinite(interval_ms) || interval_ms < 50 || interval_ms > 5000)) fail('bad_args', 'interval_ms must be between 50 and 5000')
+    if (typeof chase !== 'boolean') fail('bad_args', 'chase must be a boolean')
+    if (typeof feedback !== 'boolean') fail('bad_args', 'feedback must be a boolean')
+    if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 50 || timeout > 60000)) fail('bad_args', 'timeout must be between 50 and 60000')
+    const effTimeout = timeout === undefined ? (chase ? 20000 : 1500) : timeout
     const weapon = bot.inventory.items().filter(i => /_sword$|_axe$/.test(i.name)).sort((a, b) => (b.name.includes('sword') - a.name.includes('sword')))[0]
     if (weapon) await bot.equip(weapon, 'hand')
     requireConnected(s, bot)
     const interval = interval_ms ?? attackIntervalMs(bot.heldItem)
     const t0 = Date.now(); let hits = 0
-    bot.pathfinder.setGoal(new goals.GoalFollow(e, 1.5), true)
+    const hit_log = feedback ? [] : null
+    let stop_reason = null
+    let blocking_block = null
+    if (chase) bot.pathfinder.setGoal(new goals.GoalFollow(e, 1.5), true)
     try {
-      while (s.bot === bot && bot.entities[entity_id] && e.isValid && Date.now() - t0 < timeout && !s.interruptedBy) {
+      while (s.bot === bot && bot.entities[entity_id] && e.isValid && Date.now() - t0 < effTimeout && !s.interruptedBy) {
         requireConnected(s, bot)
-        if (e.position.distanceTo(bot.entity.position) < 3.2) {
-          await bot.lookAt(e.position.offset(0, e.height * 0.8, 0), true)
+        const dist = e.position.distanceTo(bot.entity.position)
+        if (dist < 3.2) {
+          const entityHeight = e.height || 1.8
+          const halfWidth = (e.width || 0.6) * 0.5
+          const eye = bot.entity.position.offset(0, bot.entity.eyeHeight || 1.62, 0)
+          const isBlocked = (blk, aim, aimDist) => {
+            if (!blk || !blk.intersect || blk.boundingBox === 'empty') return false
+            const dir = aimDist > 1e-6 ? aim.minus(eye).scaled(1 / aimDist) : null
+            const boxT = dir ? rayBox(eye, dir, e.position.offset(-halfWidth, 0, -halfWidth), e.position.offset(halfWidth, entityHeight, halfWidth)) : null
+            const reachLimit = boxT !== null ? boxT : Math.max(0, aimDist - halfWidth)
+            return eye.distanceTo(blk.intersect) < reachLimit - 1e-3
+          }
+          const upperAim = e.position.offset(0, entityHeight * 0.8, 0)
+          await bot.lookAt(upperAim, true)
           requireConnected(s, bot)
+          if (!bot.entities[entity_id] || !e.isValid || s.interruptedBy) break
+          let occluded = false
+          if (!chase || feedback) {
+            const upperDist = eye.distanceTo(upperAim)
+            const upperBlk = typeof bot.blockAtCursor === 'function' ? bot.blockAtCursor(upperDist) : null
+            if (isBlocked(upperBlk, upperAim, upperDist)) {
+              const midAim = e.position.offset(0, entityHeight * 0.5, 0)
+              await bot.lookAt(midAim, true)
+              requireConnected(s, bot)
+              if (!bot.entities[entity_id] || !e.isValid || s.interruptedBy) break
+              const midDist = eye.distanceTo(midAim)
+              const midBlk = typeof bot.blockAtCursor === 'function' ? bot.blockAtCursor(midDist) : null
+              if (isBlocked(midBlk, midAim, midDist)) {
+                occluded = true
+                if (!chase) {
+                  const blk = midBlk || upperBlk
+                  blocking_block = { name: blk.name, pos: blk.position ? [blk.position.x, blk.position.y, blk.position.z] : null }
+                  stop_reason = 'blocked_by_wall'
+                  break
+                }
+              }
+            }
+          }
           bot.attack(e); hits++
-          if (max_hits && hits >= max_hits) break
+          if (feedback) {
+            const hitDist = e.position.distanceTo(bot.entity.position)
+            const rec = {
+              hit: hits,
+              t_ms: Date.now() - t0,
+              entity_id: e.id ?? entity_id,
+              dist: +hitDist.toFixed(2),
+              target_pos: [+e.position.x.toFixed(2), +e.position.y.toFixed(2), +e.position.z.toFixed(2)],
+              bot_hp: bot.health !== undefined ? +bot.health.toFixed(1) : null,
+              ...(occluded ? { occluded: true } : {}),
+            }
+            hit_log.push(rec)
+            if (typeof s.pushEvent === 'function') s.pushEvent('attack_hit', rec)
+          }
+          if (max_hits && hits >= max_hits) {
+            stop_reason = 'max_hits'
+            break
+          }
         }
-        await sleep(interval)
+        const rem = effTimeout - (Date.now() - t0)
+        if (rem <= 0) break
+        const waitMs = (dist < 3.2 || chase) ? interval : Math.min(interval, 100)
+        await sleep(Math.min(waitMs, rem))
       }
-    } finally { bot.pathfinder.setGoal(null) }
+    } finally {
+      if (chase && bot.pathfinder) bot.pathfinder.setGoal(null)
+    }
     requireConnected(s, bot)
     const killed = !bot.entities[entity_id] || !e.isValid
-    if (killed) await collectDrops(s, e.position, 5)
+    if (!stop_reason) {
+      if (killed) stop_reason = 'killed'
+      else if (s.interruptedBy) stop_reason = 'interrupted'
+      else if (!chase && hits === 0) stop_reason = 'out_of_reach'
+      else stop_reason = 'timeout'
+    }
+    if (killed && chase) await collectDrops(s, e.position, 5)
     requireConnected(s, bot)
-    return { killed, hits, interval_ms: interval, ms: Date.now() - t0, inventory: invCounts(bot) }
+    const base = { killed, hits, interval_ms: interval, ms: Date.now() - t0, inventory: invCounts(bot) }
+    if (!feedback && chase) return base
+    return {
+      ...base,
+      ...(feedback ? { hit_log } : {}),
+      stop_reason,
+      ...(blocking_block ? { blocking_block } : {}),
+    }
   },
   // Fire a bow, crossbow or trident at a visible entity or an explicit point.
   // The point form is useful for targets such as target blocks and buttons.
@@ -3045,7 +3572,30 @@ const api = {
   }
 }
 
+// minecraft-data 1.21.11 tags 108 pickaxe blocks (obsidian, ancient_debris, ores, etc.)
+// with material='incorrect_for_wooden_tool', whose tool-speed map lacks stone/iron/diamond/netherite
+// pickaxes. Mineflayer therefore computes hand-speed digTime (e.g. 75s for obsidian -> 30s timeout,
+// 45s for ancient_debris -> 30s timeout, 6.75s for deepslate ores). Restore 'mineable/pickaxe'.
+function patchBrokenPickaxeMaterials(reg) {
+  if (!reg || !reg.materials || !reg.materials['mineable/pickaxe']) return 0
+  let patched = 0
+  const seen = new Set()
+  for (const list of [reg.blocksByName, reg.blocks, reg.blocksArray]) {
+    if (!list) continue
+    const vals = Array.isArray(list) ? list : Object.values(list)
+    for (const b of vals) {
+      if (!b || seen.has(b)) continue
+      seen.add(b)
+      if (typeof b.material === 'string' && b.material.startsWith('incorrect_for_')) {
+        b.material = 'mineable/pickaxe'
+        patched++
+      }
+    }
+  }
+  return patched
+}
+
 // window_view 会走路并打开界面，要占动作锁，所以不放进只读集合
 const READONLY = new Set(['status', 'inventory', 'find_blocks', 'get_entities', 'events', 'advancements', 'get_block', 'stop', 'connect', 'disconnect', 'posture', 'look'])
 
-module.exports = { configure, Session, sessions, api, READONLY, ApiError, fail, fmt, log, sleep }
+module.exports = { configure, Session, sessions, api, READONLY, ApiError, fail, fmt, log, sleep, patchBrokenPickaxeMaterials, scanExposed, createSafeGoto, createMovements }

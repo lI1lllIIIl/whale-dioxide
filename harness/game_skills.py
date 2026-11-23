@@ -62,6 +62,41 @@ async def check_cut_liquids(game, pos):
 
 
 async def execute_game_skill(game, name, args):
+    if name == 'drop_item':
+        if not isinstance(args, dict) or not isinstance(args.get('item'), str):
+            raise HarnessError('invalid_arguments', 'drop_item requires string item')
+        body = {'item': args['item'].removeprefix('minecraft:')}
+        if 'count' in args:
+            body['count'] = int(args['count'])
+        if 'all' in args:
+            body['all'] = bool(args['all'])
+        return await game._post('/drop', **body)
+    if name == 'navigate_1321':
+        if not isinstance(args, dict):
+            raise HarnessError('invalid_arguments', 'navigate_1321 requires dict args')
+        body = {}
+        if 'entity_id' in args:
+            body['entity_id'] = int(args['entity_id'])
+            body['range'] = float(args.get('range', 0.5))
+        elif isinstance(args.get('position'), dict):
+            pos = args['position']
+            body.update({k: pos[k] for k in ('x', 'y', 'z') if k in pos})
+            body['range'] = float(args.get('range', 1))
+        else:
+            raise HarnessError('invalid_arguments', 'navigate_1321 requires entity_id or position')
+        for k in ('allow_partial', 'timeout', 'stop_on'):
+            if k in args:
+                body[k] = args[k]
+        result = await game._post('/move_to', **body)
+        return {**result, 'position': point(result['pos'])} if isinstance(result, dict) and 'pos' in result else result
+    if name == 'attack_1321':
+        if not isinstance(args, dict) or 'entity_id' not in args:
+            raise HarnessError('invalid_arguments', 'attack_1321 requires entity_id')
+        body = {'entity_id': int(args['entity_id'])}
+        for k in ('weapon', 'max_hits', 'chase', 'feedback', 'timeout', 'stop_on'):
+            if k in args:
+                body[k] = args[k].removeprefix('minecraft:') if k == 'weapon' and isinstance(args[k], str) else args[k]
+        return await game._post('/attack', **body)
     if name == 'read_skill':
         validate(READ_SKILL['parameters'], args)
         files = guides()

@@ -459,6 +459,78 @@ async def _run(options, payload, runtime, handoffs):
                 if not retained: break
                 retained = retained[1:]
             if fitted: break
+        if not fitted and options.max_context_chars is not None:
+            # Graceful fallback: trim oversized pending tool outputs, slim non-essential observation bulk,
+            # and slim redundant embedded observations inside session.initial (e.g. interrupt_return payloads).
+            budget = options.max_context_chars - context_reserve
+
+            def _slim_obs_dict(obs_obj):
+                if not isinstance(obs_obj, dict):
+                    return obs_obj
+                slim = dict(obs_obj)
+                slim.pop('local_map', None)
+                slim.pop('nearby_blocks', None)
+                if isinstance(slim.get('nearby_entities'), list):
+                    slim['nearby_entities'] = slim['nearby_entities'][:6]
+                return slim
+
+            def _slim_initial(msgs, drop_stale_obs=False):
+                out = []
+                for msg in msgs:
+                    m = copy.deepcopy(msg)
+                    content = m.get('content')
+                    if isinstance(content, str) and len(content) > 1200:
+                        try:
+                            parsed = json.loads(content)
+                        except (ValueError, TypeError):
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            if isinstance(parsed.get('observation'), dict):
+                                if drop_stale_obs and parsed.get('kind') == 'interrupt_return':
+                                    parsed.pop('observation', None)
+                                else:
+                                    parsed['observation'] = _slim_obs_dict(parsed['observation'])
+                            if isinstance(parsed.get('payload'), str):
+                                try:
+                                    inner = json.loads(parsed['payload'])
+                                except (ValueError, TypeError):
+                                    inner = None
+                                if isinstance(inner, dict) and isinstance(inner.get('observation'), dict):
+                                    if drop_stale_obs and inner.get('kind') == 'interrupt_return':
+                                        inner.pop('observation', None)
+                                    else:
+                                        inner['observation'] = _slim_obs_dict(inner['observation'])
+                                    parsed['payload'] = json.dumps(inner, ensure_ascii=False, separators=(',', ':'))
+                            m['content'] = json.dumps(parsed, ensure_ascii=False, separators=(',', ':'))
+                    out.append(m)
+                return out
+
+            trimmed_pending = []
+            for msg in session.pending:
+                m = copy.deepcopy(msg)
+                content = m.get('content')
+                if isinstance(content, str) and len(content) > 1800:
+                    m['content'] = content[:1600] + '...[truncated]'
+                trimmed_pending.append(m)
+            obs_slim = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
+            if isinstance(obs_slim.get('state'), dict):
+                obs_slim['state'] = _slim_obs_dict(obs_slim['state'])
+            if handoffs and handoffs.frame:
+                obs_slim['interrupt'] = clean(handoffs.active_context())
+            if global_progress is not None:
+                obs_slim['global_progress'] = clean(global_progress)
+            fresh_slim = [] if not obs_slim else [{'role': 'user', 'content': json.dumps(obs_slim, ensure_ascii=False, separators=(',', ':'))}]
+
+            candidates_msgs = [
+                [{'role': 'system', 'content': config.prompt}, *session.initial, *skill_messages, *trimmed_pending, *fresh_slim],
+                [{'role': 'system', 'content': config.prompt}, *_slim_initial(session.initial, drop_stale_obs=False), *skill_messages, *trimmed_pending, *fresh_slim],
+                [{'role': 'system', 'content': config.prompt}, *_slim_initial(session.initial, drop_stale_obs=True), *trimmed_pending[-2:], *fresh_slim],
+            ]
+            for cand in candidates_msgs:
+                if len(json.dumps({'messages': cand, 'tools': tools}, ensure_ascii=False)) <= budget:
+                    messages = cand
+                    fitted = True
+                    break
         if not fitted:
             raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
         if saved:

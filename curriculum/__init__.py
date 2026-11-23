@@ -1,9 +1,20 @@
-"""Shared entry points for curriculum world selection and replay rewards."""
+"""Shared entry points for curriculum world selection, registry, and replay rewards."""
 import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
+
+from .registry import (
+    ALL_SCENARIO_NAMES,
+    BLIND_SEEDS,
+    CYCLE_COURSE_NAMES,
+    REGISTRY,
+    CourseSpec,
+    get_spec,
+    list_specs,
+    validate_no_blind_seed_leak,
+)
 
 
 @dataclass(frozen=True)
@@ -20,14 +31,17 @@ class Course:
     metric: str = 'full_set'
 
 
-COURSE_NAMES = ('iron_pickaxe', 'iron_armor', 'diamond', 'navigation')
+COURSE_NAMES = CYCLE_COURSE_NAMES
 
 
 def load_course(name: str, run_dir: Path) -> Course:
-    module = import_module(f'.{name}.course', __name__)
-    if name == 'iron_pickaxe':
-        return module.COURSE
-    return module.create_course(run_dir / 'starts.json')
+    spec = get_spec(name)
+    if spec.backend != 'cycle' or not spec.course_module:
+        raise ValueError(f'Scenario {name!r} uses backend {spec.backend!r}, not a cycle Course.')
+    module = import_module(spec.course_module)
+    if hasattr(module, 'create_course'):
+        return module.create_course(run_dir / 'starts.json')
+    return module.COURSE
 
 
 def prepare_world_start(world: Path, source: Path | str | None) -> None:

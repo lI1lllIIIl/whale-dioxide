@@ -178,6 +178,24 @@ async def mine_at(game, pos, ore, stand, pickups, *, protected_landing=None):
         raise HarnessError('ore_changed', f'Expected {ore} at {pos}, dug {mined["dug"]}')
     gained = mined['gained'].get('raw_iron', 0)
     if not gained:
+        # 1.3.21 sweep: if raw_iron rolled 1-4 blocks away, step onto the item entity before failing.
+        try:
+            entities = await game._request('GET', '/get_entities')
+            items = entities if isinstance(entities, list) else (entities.get('entities') if isinstance(entities, dict) else [])
+            for ent in items or ():
+                if not isinstance(ent, dict) or ent.get('type') not in ('item', 'object', 'drop'):
+                    continue
+                iname = str(ent.get('item') or ent.get('item_name') or ent.get('name') or '').removeprefix('minecraft:')
+                if iname == 'raw_iron' and ent.get('id') is not None:
+                    before_raw = inventory_counts(await game._request('GET', '/inventory')).get('raw_iron', 0)
+                    await game._post('/move_to', entity_id=int(ent['id']), range=0.5, timeout=2500)
+                    after_raw = inventory_counts(await game._request('GET', '/inventory')).get('raw_iron', 0)
+                    gained = max(0, after_raw - before_raw)
+                    if gained:
+                        break
+        except Exception:
+            pass
+    if not gained:
         raise HarnessError('pickup_unconfirmed', f'Broke {ore} at {pos} without a confirmed raw iron pickup.')
     pickups.append({'ore': ore, 'position': point(pos), 'raw_iron': gained})
     # Pickup can finish the step itself. Accept only the exact protected cell on the ground.
