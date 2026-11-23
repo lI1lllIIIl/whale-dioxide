@@ -50,9 +50,10 @@ class RuntimeConfig:
     max_lora_rank: int = 8
     stages: tuple[str, ...] = ('22-thinking', '23-task', '24-thinking', '25-task')
     lock_file: str = str(ROOT / '.runtime/local-map-gpu0.lock')
-    critic_lr: float = 1e-4
+    critic_lr: float = 3e-4
     kl_beta: float = 0.04
     base_seed: int = 20261122
+    training_base_9b: str | None = None
 
     @classmethod
     def load(cls, path: Path | str | None = None, *, stages: tuple[str, ...] | None = None) -> 'RuntimeConfig':
@@ -93,9 +94,10 @@ class RuntimeConfig:
             max_lora_rank=_get('max_lora_rank', 'AIMC_MAX_LORA_RANK', 8, int),
             stages=tuple(raw_stages),
             lock_file=_get('lock_file', 'AIMC_GPU_LOCK', str(ROOT / '.runtime/local-map-gpu0.lock'), str),
-            critic_lr=_get('critic_lr', 'AIMC_CRITIC_LR', 1e-4, float),
+            critic_lr=_get('critic_lr', 'AIMC_CRITIC_LR', 3e-4, float),
             kl_beta=_get('kl_beta', 'AIMC_KL_BETA', 0.04, float),
             base_seed=_get('base_seed', 'AIMC_BASE_SEED', 20261122, int),
+            training_base_9b=_get('training_base_9b', 'AIMC_TRAINING_BASE_9B', None, str),
         )
 
     def endpoint_env(self) -> dict[str, str]:

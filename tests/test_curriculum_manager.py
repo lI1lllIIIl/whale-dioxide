@@ -205,5 +205,129 @@ class CurriculumManagerTests(unittest.TestCase):
                 self.assertNotIn('update_group(', text, f'{py_file} should not duplicate PPO update loop')
                 self.assertNotIn('vllm-rocm721', text, f'{py_file} should not hardcode host vLLM path')
 
+
+    def test_cycle_interface_hash_distinguishes_mix_subcourses(self):
+        from curriculum.engine.cycle import compute_interface_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c_armor = load_course('iron_armor', root)
+            c_mix_a = load_course('mix:iron_armor=3,food=1', root)
+            c_mix_b = load_course('mix:iron_armor=3,navigation=1', root)
+            h_armor = compute_interface_hash('iron_armor', c_armor, root)
+            h_mix_a = compute_interface_hash('mix:iron_armor=3,food=1', c_mix_a, root)
+            h_mix_b = compute_interface_hash('mix:iron_armor=3,navigation=1', c_mix_b, root)
+            self.assertEqual(len({h_armor, h_mix_a, h_mix_b}), 3)
+
+    def test_engine_learn_matches_hfpolicy_contract_and_updates_checkpoint(self):
+        import hashlib
+        from unittest.mock import patch
+        import torch
+        from curriculum.engine import learn as eng_learn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build fake parent checkpoint + stage world
+            parent_ckpt = root / 'parents/task'
+            (parent_ckpt / 'adapter').mkdir(parents=True)
+            adapter_file = parent_ckpt / 'adapter/adapter_model.safetensors'
+            adapter_file.write_bytes(b'parent-weights-v12')
+            parent_sha = hashlib.sha256(adapter_file.read_bytes()).hexdigest()
+            (parent_ckpt / 'checkpoint.json').write_text(json.dumps({
+                'policy_version': 12,
+                'artifacts_sha256': {'adapter/adapter_model.safetensors': parent_sha},
+            }))
+
+            stage = root / '23-task'
+            wdir = stage / 'task-fd01'
+            wdir.mkdir(parents=True)
+            (wdir / 'result.json').write_text(json.dumps({'reason': 'world_completed', 'cleanup_errors': []}))
+            (wdir / 'ppo-final-progress.json').write_text(json.dumps({'deaths': 0, 'total_reward': 1.0}))
+            (wdir / 'events.jsonl').write_text(
+                json.dumps({'timestamp': '2026-11-23T00:00:01+00:00', 'type': 'rollout_objective',
+                            'data': {'turn': None, 'raw_meat': 0, 'ready_food': 0, 'food_level': 16, 'complete': False}}) + '\n'
+                + json.dumps({'timestamp': '2026-11-23T00:00:05+00:00', 'type': 'rollout_objective',
+                              'data': {'turn': 1, 'raw_meat': 0, 'ready_food': 6, 'food_level': 18, 'complete': True}}) + '\n'
+            )
+            (stage / 'worlds.json').write_text(json.dumps([{
+                'tag': 'task-fd01', 'seed': 20265230, 'username': 'Food_23_0', 'start': 'fresh',
+            }]))
+            (stage / 'sampling.json').write_text(json.dumps({
+                'role': 'task',
+                'course': 'food',
+                'versions': {'task': 12},
+                'actors': {'task': str(parent_ckpt / 'adapter')},
+                'hashes': {'task': parent_sha},
+                'interface': 'test-iface-sha',
+            }))
+
+            init_calls = []
+
+            class FakeHFPolicy:
+                def __init__(self, config, seed, trainable, adapter_dir=None, with_value_head=False, enable_thinking=False):
+                    init_calls.append((config, seed, trainable, adapter_dir, with_value_head, enable_thinking))
+                    self.version = 0
+                    self.model = torch.nn.Linear(2, 2)
+                    self.value_head = torch.nn.Linear(2, 1)
+                    with torch.no_grad():
+                        self.value_head.weight.fill_(0.5)
+                        self.value_head.bias.fill_(0.1)
+
+                def _load_actor_weights(self, path):
+                    pass
+
+                def load_training_adapter(self, path, restore_critic=True):
+                    self.version = 12
+
+                def score_sample(self, sm):
+                    sm['old_logprobs'] = list(sm['behavior_logprobs'])
+                    sm['old_value'] = 0.2
+
+                def value(self, prompt_ids):
+                    return 0.0
+
+            def fake_task_world(*args, **kwargs):
+                return [{
+                    'episode_id': 'ep1', 'policy_version': 12, 'terminated': True, 'truncated': False,
+                    'reward': 0.0,
+                    'steps': [{
+                        'decision_id': 'd1', 'harness_turn': 1,
+                        'sample': {'prompt_ids': [1, 2], 'completion_ids': [3], 'behavior_logprobs': [-0.5]},
+                        'transition': {'reward': 0.0, 'components': {}},
+                    }],
+                }]
+
+            def fake_update_group(pol, optim, eps, opt_cfg, ref, alg_cfg, seed=0):
+                self.assertEqual(alg_cfg['minibatch_decisions'], 1)
+                self.assertEqual(len(optim.param_groups), 2)
+                self.assertAlmostEqual(optim.param_groups[1]['lr'], 3e-4)
+                pol.version += 1
+                return {'optimizer_steps': 1, 'old_value_explained_variance': 0.42, 'updates': [{'value_loss': 0.1, 'approx_kl': 0.001, 'reference_kl': 0.0005, 'clip_fraction': 0.0}]}
+
+            def fake_save_checkpoint(tmp_dir, pol, optim, cfg, interface, version):
+                (tmp_dir / 'adapter').mkdir(parents=True, exist_ok=True)
+                out_w = tmp_dir / 'adapter/adapter_model.safetensors'
+                out_w.write_bytes(b'updated-weights-v13')
+                h = hashlib.sha256(out_w.read_bytes()).hexdigest()
+                rec = {'policy_version': version, 'artifacts_sha256': {'adapter/adapter_model.safetensors': h}}
+                (tmp_dir / 'checkpoint.json').write_text(json.dumps(rec))
+                return rec
+
+            with (
+                patch.object(eng_learn, 'HFPolicy', FakeHFPolicy),
+                patch.object(eng_learn, 'task_world', fake_task_world),
+                patch.object(eng_learn, 'validate_group', lambda *a, **k: None),
+                patch.object(eng_learn, 'ppo_targets', lambda ep, cfg: {'returns': [1.0]}),
+                patch.object(eng_learn, 'update_group', fake_update_group),
+                patch.object(eng_learn, 'save_checkpoint', fake_save_checkpoint),
+            ):
+                eng_learn.main([str(stage)])
+
+            self.assertEqual(len(init_calls), 1)
+            self.assertTrue(init_calls[0][2])  # trainable=True
+            self.assertTrue(init_calls[0][4])  # with_value_head=True
+            self.assertTrue((stage / 'checkpoint/checkpoint.json').is_file())
+            upd = json.loads((stage / 'update.json').read_text())
+            self.assertEqual((upd['course'], upd['version'], upd['critic_lr'], upd['kl_beta']), ('food', 13, 3e-4, 0.04))
+
 if __name__ == '__main__':
     unittest.main()

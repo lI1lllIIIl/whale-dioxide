@@ -70,6 +70,25 @@ def wait_vllm(proc, port: int, label: str):
     raise TimeoutError(f'vLLM {label} startup timeout')
 
 
+def compute_interface_hash(course_name: str, course, run_dir: Path) -> str:
+    parts = [sha(ROOT / 'configs/harness/hybrid-dual.json')]
+    if course_name.startswith('mix:'):
+        from curriculum.mix import parse_mix_spec
+        for sub_name, count in parse_mix_spec(course_name):
+            sub = load_course(sub_name, run_dir)
+            parts.append(f'{sub_name}={count}')
+            if sub.prompt:
+                parts.extend((sha(sub.prompt), sub.goal, *sub.excluded_task_tools))
+            if sub.extra_tools:
+                parts.append(json.dumps(sub.extra_tools))
+    else:
+        if course.prompt:
+            parts.extend((sha(course.prompt), course.goal, *course.excluded_task_tools))
+        if course.extra_tools:
+            parts.append(json.dumps(course.extra_tools))
+    return hashlib.sha256(':'.join(parts).encode()).hexdigest()
+
+
 def run(run_dir: Path, course_name: str = 'iron_pickaxe', eula: Path | None = None, runtime_path: Path | None = None, stages=None):
     course = load_course(course_name, run_dir)
     rt = RuntimeConfig.load(runtime_path, stages=tuple(stages) if stages else None)
@@ -120,12 +139,7 @@ def run(run_dir: Path, course_name: str = 'iron_pickaxe', eula: Path | None = No
                 ], s / 'vllm-4b.log')
                 wait_vllm(m4, rt.port_4b, '4B')
 
-                interface_parts = [sha(ROOT / 'configs/harness/hybrid-dual.json')]
-                if course.prompt:
-                    interface_parts.extend((sha(course.prompt), course.goal, *course.excluded_task_tools))
-                if course.extra_tools:
-                    interface_parts.append(json.dumps(course.extra_tools))
-                interface = hashlib.sha256(':'.join(interface_parts).encode()).hexdigest()
+                interface = compute_interface_hash(course_name, course, run_dir)
                 save(sampling, dict(
                     role=role, course=course_name, versions=dict(versions),
                     actors={k: str(v) for k, v in actors.items()},

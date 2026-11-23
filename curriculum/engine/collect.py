@@ -232,6 +232,12 @@ def main():
             print(f'{prefix} {course.metric}={completed}/{len(batch_metrics)} deaths={sum(m["deaths"] for m in batch_metrics)}', flush=True)
         elif course.format_batch_summary is not None:
             print(f'{prefix} {course.format_batch_summary(batch_metrics)}', flush=True)
+        elif course.metric == 'mixed':
+            completed = sum(
+                bool((m.get('objective') or {}).get('complete')) or bool(m.get('iron_pickaxe'))
+                for m in batch_metrics
+            )
+            print(f'{prefix} mixed_complete={completed}/{len(batch_metrics)} deaths={sum(m["deaths"] for m in batch_metrics)}', flush=True)
         else:
             print(f'{prefix} worlds={len(batch_metrics)} deaths={sum(m["deaths"] for m in batch_metrics)}', flush=True)
     (stage / 'collected').write_text('ok

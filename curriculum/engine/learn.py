@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 
 from curriculum import load_course
-from training.algorithms import ppo_targets, trainable_parameters, update_group
+from training.algorithms import ppo_targets, update_group
 from training.checkpoint import save_checkpoint
 from training.objective import completion_logprobs
 from training.policy import HFPolicy
@@ -100,6 +100,8 @@ def main(argv=None):
     anchor = stage.parent / 'parents' / role / 'adapter'
     version = meta['versions'][role]
     cfg = read(ENGINE_CONFIG_DIR / f'{role}-config.json')
+    if runtime.training_base_9b:
+        cfg['policy'] = {**cfg['policy'], 'model_dir': runtime.training_base_9b}
     worlds = read(stage / 'worlds.json')
     stage_num = int(stage.name.split('-')[0]) if stage.name.split('-')[0].isdigit() else 0
     cfg.update(
@@ -145,49 +147,63 @@ def main(argv=None):
         cutoff = group[0].get('reward_cutoff_utc') if group else None
         if group:
             w_course.reward(p, group, role, datetime.fromisoformat(cutoff).timestamp() if cutoff else None)
-        if group:
             if w['start'] == 'restore':
                 restore_eps += len(group)
             else:
                 fresh_eps += len(group)
         eps.extend(group)
+
+    assert eps, f'No valid PPO episodes collected for {stage.name}!'
     steps = [s for ep in eps for s in ep['steps']]
+    assert steps, f'No training steps collected for {stage.name}!'
     print(
-        f'[{stage.name}] role={role} course={course_name} eps={len(eps)} '
-        f'(restore={restore_eps} fresh={fresh_eps}) steps={len(steps)}',
+        f'[{stage.name}] role={role} course={course_name} v={version} episodes={len(eps)} '
+        f'(restore={restore_eps} fresh={fresh_eps}) decisions={len(steps)}',
         flush=True,
     )
-    assert steps, f'No training steps collected for {stage.name}!'
 
-    kl_beta = float(cfg['algorithm'].get('kl_beta', runtime.kl_beta))
-    ref_lps = None
-    if kl_beta > 0.0 and anchor.is_dir() and anchor.resolve() != source.resolve():
-        print(f'[{stage.name}] computing anchor reference_logprobs from {anchor} (kl_beta={kl_beta})', flush=True)
-        ref_pol = HFPolicy(cfg['policy'], version=0, adapter_dir=anchor)
-        ref_pol.model.eval()
-        ref_lps = []
-        for s in steps:
-            sm = s['sample']
-            with torch.no_grad():
-                lp = completion_logprobs(ref_pol.model, sm['prompt_ids'], sm['completion_ids'])
-                ref_lps.append([float(x) for x in lp.detach().cpu().tolist()])
-        del ref_pol
-        torch.cuda.empty_cache()
+    cfg['algorithm'].pop('minibatch_episodes', None)
+    cfg['algorithm'].update(minibatch_decisions=len(steps), microbatch_decisions=1)
+    for r, p_actor in meta['actors'].items():
+        assert sha(Path(p_actor) / 'adapter_model.safetensors') == meta['hashes'][r]
+    assert version > 0, f'Refusing zero-init critic start: version={version}'
 
-    pol = HFPolicy(cfg['policy'], version=version, adapter_dir=source)
     critic_lr = runtime.critic_lr
-    actor_params = [p for n, p in pol.model.named_parameters() if p.requires_grad and not n.startswith('value_head.')]
-    critic_params = list(pol.value_head.parameters())
-    assert actor_params and critic_params
-    assert len(actor_params) + len(critic_params) == len(trainable_parameters(pol))
+    kl_beta = float(cfg['optimizer'].get('kl_beta', runtime.kl_beta))
+    pol = HFPolicy(cfg['policy'], cfg['seed'], trainable=True, with_value_head=True, enable_thinking=False)
+    actor_params = [param for param in pol.model.parameters() if param.requires_grad]
+    critic_params = [param for param in pol.value_head.parameters() if param.requires_grad]
     optim = torch.optim.AdamW([
-        {'params': actor_params, 'lr': cfg['optimizer']['learning_rate'], 'weight_decay': cfg['optimizer']['weight_decay']},
-        {'params': critic_params, 'lr': critic_lr, 'weight_decay': 0.0},
+        {'params': actor_params, 'lr': cfg['optimizer']['learning_rate']},
+        {'params': critic_params, 'lr': critic_lr},
     ])
 
+    ref_lps = None
+    if kl_beta > 0.0 and anchor.is_dir() and source.resolve() != anchor.resolve():
+        print(f'[{stage.name}] scoring anchor reference logprobs (kl_beta={kl_beta}) from {anchor}', flush=True)
+        pol._load_actor_weights(anchor)
+        pol.model.eval()
+        ref_lps = []
+        with torch.no_grad():
+            for j, s in enumerate(steps):
+                sm = s['sample']
+                lp = completion_logprobs(pol.model, sm['prompt_ids'], sm['completion_ids']).cpu().tolist()
+                ref_lps.append(lp)
+                if j % 20 == 0:
+                    print(f'  ref scored {j + 1}/{len(steps)}', flush=True)
+
+    info = read(source.parent / 'checkpoint.json')
+    for name, h in info['artifacts_sha256'].items():
+        assert sha(source.parent / name) == h, name
+    pol.load_training_adapter(source, restore_critic=True)
     vh_norm_before = float(pol.value_head.weight.norm().item())
     vh_bias_before = float(pol.value_head.bias.item())
     assert vh_norm_before > 1e-4, f'Critic unexpectedly near-zero: norm={vh_norm_before}'
+    print(
+        f'[{stage.name}] loaded non-zero critic: norm={vh_norm_before:.5f} bias={vh_bias_before:.5f} '
+        f'critic_lr={critic_lr} kl_beta={kl_beta} norm_adv={cfg["algorithm"]["normalize_advantages"]}',
+        flush=True,
+    )
 
     opt_path = source.parent / 'optimizer.pt'
     if opt_path.is_file():
@@ -196,6 +212,7 @@ def main(argv=None):
             optim.load_state_dict(opt_state)
             optim.param_groups[0]['lr'] = cfg['optimizer']['learning_rate']
             optim.param_groups[1]['lr'] = critic_lr
+            print(f'[{stage.name}] restored 2-group optimizer state', flush=True)
 
     assert pol.version == version
     for j, s in enumerate(steps):
@@ -236,7 +253,8 @@ def main(argv=None):
     print(
         f'[{stage.name}] PPO SAVED v={pol.version} EV={update.get("old_value_explained_variance"):.4f} '
         f'vloss={u0.get("value_loss"):.4f} approx_kl={u0.get("approx_kl"):.6f} '
-        f'ref_kl={u0.get("reference_kl")} clip={u0.get("clip_fraction"):.4f}',
+        f'ref_kl={u0.get("reference_kl")} clip={u0.get("clip_fraction"):.4f} '
+        f'critic_norm={vh_norm_before:.4f}->{vh_norm_after:.4f}',
         flush=True,
     )
 
