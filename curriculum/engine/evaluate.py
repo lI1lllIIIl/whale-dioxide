@@ -118,23 +118,44 @@ def _eval_one_world(
     result = json.loads((dest / 'result.json').read_text()) if (dest / 'result.json').is_file() else {}
     prog = json.loads((dest / 'ppo-final-progress.json').read_text()) if (dest / 'ppo-final-progress.json').is_file() else {}
     inv = {}
+    crafted_items = []
     tool_counts = {}
     tool_fails = {}
-    ev_path = dest / 'events.jsonl'
-    if ev_path.is_file():
-        for line in ev_path.read_text().splitlines():
+    ev_file = dest / 'events.jsonl'
+    if ev_file.is_file():
+        for line in ev_file.read_text().splitlines():
             e = json.loads(line)
-            if e.get('type') == 'game_tool_result':
-                d = e.get('data', {})
+            et = e.get('type')
+            d = e.get('data') or {}
+            if et == 'global_reward' and isinstance(d, dict):
+                prog = d
+            elif et == 'game_tool_result':
                 tn = d.get('tool', '')
                 tool_counts[tn] = tool_counts.get(tn, 0) + 1
                 if d.get('status') != 'succeeded':
                     tool_fails[tn] = tool_fails.get(tn, 0) + 1
-                elif tn == 'observe':
-                    obs = (d.get('data') or {}).get('result') or {}
-                    if isinstance(obs.get('inventory'), dict):
-                        inv = obs['inventory']
+                else:
+                    res_obj = (d.get('data') or {}).get('result') or {}
+                    if isinstance(res_obj, dict) and isinstance(res_obj.get('inventory'), dict):
+                        inv = res_obj['inventory']
+                    if tn == 'craft' and isinstance(res_obj, dict):
+                        it = res_obj.get('item') or res_obj.get('crafted')
+                        if it:
+                            crafted_items.append(it)
+            elif et == 'harness_model_request':
+                for m in reversed(d.get('messages') or []):
+                    if m.get('role') == 'user' and '"inventory"' in str(m.get('content') or ''):
+                        try:
+                            o = json.loads(m['content'])
+                            st = o.get('state') if isinstance(o, dict) else None
+                            if isinstance(st, dict) and isinstance(st.get('inventory'), dict):
+                                inv = st['inventory']
+                                break
+                        except Exception:
+                            pass
     completed = prog.get('completed') or []
+    advs = (prog.get('actual_progress') or {}).get('completed_advancements') or []
+    all_done = set(completed) | set(advs) | set(crafted_items)
     return dict(
         tag=tag,
         seed=seed,
@@ -144,10 +165,15 @@ def _eval_one_world(
         deaths=prog.get('deaths', 0),
         total_reward=prog.get('total_reward', 0.0),
         completed=completed,
-        stone_pickaxe=bool(inv.get('stone_pickaxe', 0)) or ('stone_pickaxe' in completed),
-        iron_pickaxe=bool(inv.get('iron_pickaxe', 0)) or ('iron_pickaxe' in completed) or ('minecraft:story/iron_tools' in completed),
+        crafted_items=crafted_items,
+        crafting_table=bool(inv.get('crafting_table', 0)) or ('crafting_table' in all_done),
+        wooden_pickaxe=bool(inv.get('wooden_pickaxe', 0)) or ('wooden_pickaxe' in all_done),
+        stone_pickaxe=bool(inv.get('stone_pickaxe', 0)) or ('stone_pickaxe' in all_done) or ('minecraft:story/upgrade_tools' in all_done),
+        furnace=bool(inv.get('furnace', 0)) or ('furnace' in all_done),
+        iron_pickaxe=bool(inv.get('iron_pickaxe', 0)) or ('iron_pickaxe' in all_done) or ('minecraft:story/iron_tools' in all_done),
         raw_iron=int(inv.get('raw_iron', 0)),
         iron_ingot=int(inv.get('iron_ingot', 0)),
+        final_inv=inv,
         top_tools=sorted(tool_counts.items(), key=lambda x: -x[1])[:8],
         top_fails=sorted(tool_fails.items(), key=lambda x: -x[1])[:6],
     )

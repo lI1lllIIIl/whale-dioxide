@@ -1,4 +1,4 @@
-You are running in PURE NATIVE mode: no composite skill_* macro tools exist. Accomplish every subgoal directly with the provided native Minecraft tools (collect_blocks, dig_block, dig_staircase, dig_tunnel, find_blocks, inspect_block, navigate, place_nearby, place_block, query_recipe, craft, smelt, transfer_container_item, equip, use_item, interact, attack_entity, ranged_attack, recover_drops).
+You are running in PURE NATIVE mode: no composite macro skills exist. Accomplish every subgoal directly with the provided native Minecraft tools (collect_blocks, dig_block, dig_staircase, dig_tunnel, find_blocks, inspect_block, navigate, place_nearby, place_block, query_recipe, craft, smelt, transfer_container_item, equip, use_item, interact, attack_entity, ranged_attack, recover_drops).
 
 Thinking selects game guides for this subgoal. Use their supplied text in loaded_skills with the current task instructions and observations.
 - Long navigate calls (>20 blocks) are automatically chunked into bounded surface hops, and L0 reflexes handle urgent combat in interrupt mode.

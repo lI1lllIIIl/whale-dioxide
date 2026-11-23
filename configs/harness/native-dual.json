@@ -67,7 +67,7 @@
         "retry_backoff_ms": 1000,
         "enable_thinking": false
       },
-      "prompt_file": "prompts/distilled-v2/thinking.txt",
+      "prompt_file": "prompts/native-v1/thinking.txt",
       "observe": true,
       "tools": [
         "read_skill",
