@@ -110,7 +110,7 @@ def apply_advancement_rewards(episode, config):
         costs = decision_costs(request, decisions[index])
         progress = len(earned) * ADVANCEMENT_REWARD
         reward = net_reward(progress, costs)
-        step['transition'].update(reward=reward, components=dict(advancements=progress,
+        step['transition'].update(reward=reward, components=dict(advancements=progress, reasoning_cost=costs['reasoning_cost'],
             budget_cost=sum(item['total_cost'] for item in costs['budget_costs']),
             invalid_decision_penalty=costs['invalid_decision_penalty'], death_penalty=costs['death_penalty']))
         rows.append(dict(interval_index=index, decision_id=step['decision_id'], earned_advancements=earned,
@@ -153,7 +153,7 @@ def apply_scores(episode, request, scores):
     for step in episode['steps']:
         reward = by_id[step['decision_id']]
         step['transition'].update(reward=reward['thinking_reward'], components=dict(
-            external_outcome=reward['outcome_score'],
+            external_outcome=reward['outcome_score'], reasoning_cost=reward['reasoning_cost'],
             budget_cost=sum(item['total_cost'] for item in reward['budget_costs']),
             invalid_decision_penalty=reward['invalid_decision_penalty'], death_penalty=reward['death_penalty']))
     episode.update(reward=sum(s['transition']['reward'] for s in episode['steps']),

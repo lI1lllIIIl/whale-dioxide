@@ -11,9 +11,10 @@ from harness.game_progress import ADVANCEMENT_ALIASES, ADVANCEMENT_REWARD, is_ga
 
 
 REWARD_VERSION = 'thinking-boundary-rewards-v3'
-DEFAULT_CONFIG = dict(allocated_budget_per_minute=.01, unused_budget_per_minute=.01,
+REASONING_TOKEN_COST = .00001
+DEFAULT_CONFIG = dict(reasoning_token_cost=REASONING_TOKEN_COST, allocated_budget_per_minute=.01, unused_budget_per_minute=.01,
                       process_pool_fraction=.5, invalid_decision_penalty=.1)
-END_KINDS = {'returned', 'budget_exhausted', 'death', 'world_completed', 'world_truncated', 'infrastructure_failure'}
+END_KINDS = {'returned', 'budget_exhausted', 'death', 'world_completed', 'model_finished', 'world_truncated', 'infrastructure_failure'}
 ZERO_COST_END_KINDS = {'world_truncated', 'infrastructure_failure'}
 
 
@@ -126,6 +127,24 @@ def earned_milestone_pools(states, rewards):
                 available[name]=amount;break
     return available
 
+def reasoning_token_count(sample):
+    """Count sampled tokens inside the pinned Qwen3.5 native thinking prefix.
+
+    Use stored token IDs so rescoring an existing rollout needs no model or
+    re-tokenization. The template's single newline before </think> is free.
+    """
+    # Qwen3.5 tokenizer: <think>, newline; </think>; end-of-text and end-of-turn.
+    if sample.get('prompt_ids', [])[-2:] != [248068, 198]:
+        return 0
+    ids = sample['completion_ids']
+    for index, token in enumerate(ids):
+        if token == 248069:
+            return index - int(index > 0 and ids[index - 1] == 198)
+        if token in (248044, 248046):
+            return index
+    return len(ids)
+
+
 def decision_accounting(tasks, raw_progress_events, world_budget_seconds, thinking_decisions, config):
     if not isinstance(thinking_decisions, list) or not thinking_decisions:
         raise ValueError('Thinking scoring requires every retained accepted decision')
@@ -138,8 +157,10 @@ def decision_accounting(tasks, raw_progress_events, world_budget_seconds, thinki
         if not isinstance(decision.get('invalid_reasons'), list):
             raise ValueError('Thinking decision must retain program validation results')
         owners.add(identifier)
-        decisions.append({key: copy.deepcopy(decision.get(key)) for key in
-            ('decision_id', 'accepted', 'invalid_reasons', 'issued_task_id', 'assignment_id')})
+        row = {key: copy.deepcopy(decision.get(key)) for key in
+               ('decision_id', 'accepted', 'invalid_reasons', 'issued_task_id', 'assignment_id')}
+        row['reasoning_tokens'] = reasoning_token_count(decision.get('sample', {}))
+        decisions.append(row)
     costs, task_ids, assignments = [], set(), set()
     for task in tasks:
         if task['task_id'] in task_ids or task['assignment_id'] in assignments:
@@ -199,7 +220,9 @@ def decision_costs(request, decision):
     owner = decision['decision_id']
     assigned = [task for task in request['task_costs'] if task['decision_id'] == owner]
     deaths = [event for event in request['deaths'] if event['decision_id'] == owner]
-    return dict(task_ids=[task['task_id'] for task in assigned],
+    tokens = decision.get('reasoning_tokens', 0)  # Archived requests predate token accounting.
+    return dict(reasoning_tokens=tokens, reasoning_cost=tokens * request['config'].get('reasoning_token_cost', 0.),
+                task_ids=[task['task_id'] for task in assigned],
                 assignment_ids=[task['assignment_id'] for task in assigned],
                 budget_costs=[task['cost'] for task in assigned if task['direct']],
                 invalid_decision_penalty=request['config']['invalid_decision_penalty'] if decision['invalid_reasons'] else 0.,
@@ -208,7 +231,7 @@ def decision_costs(request, decision):
 
 def net_reward(outcome, costs):
     return (outcome - sum(item['total_cost'] for item in costs['budget_costs'])
-            - costs['invalid_decision_penalty'] - costs['death_penalty'])
+            - costs['invalid_decision_penalty'] - costs['death_penalty'] - costs['reasoning_cost'])
 
 
 def account_scores(request, scores):

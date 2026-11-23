@@ -1,0 +1,5 @@
+POIs are named points in this world shared by Thinking and Task. Use list_pois for their exact names, dimensions and absolute player-feet XYZ. When asked to record a location, have Task use record_poi while standing on the correct spot. Use navigate_to_poi for a named destination, or navigate with full XYZ for an intermediate standing point.
+
+For a round trip, first record the requested point, then reach the requested intermediate destination, then return to the recorded point. A surface round trip must reach the outpost. When asked to save a second named POI there, record it before returning. An underground round trip must reach the surface entrance before returning to the mine.
+
+A point below you can have the same XZ as your current position. Use the recorded Y to verify arrival. In the mine exercises the saved entrance marks the top of a walkable staircase. On a failed direct route, aim for a reachable segment of the stairs or tunnel, then try the destination from there. Inspect the surrounding terrain and change the route when the same approach fails. Keep movement under Task control.

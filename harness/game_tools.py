@@ -31,7 +31,7 @@ ACTION_OPTIONS = {
 FACES = dict(up=(0, 1, 0), down=(0, -1, 0), north=(0, 0, -1), south=(0, 0, 1), east=(1, 0, 0), west=(-1, 0, 0))
 
 
-def tool(name, description, *, required=None, **parameters):
+def tool(name, description, /, *, required=None, **parameters):
     schema = obj(**parameters)
     if required is not None:
         schema['required'] = list(required)
@@ -53,8 +53,8 @@ TOOLS = [
     tool('navigate', 'Move the player feet within distance 1 of an integer world destination via the pathfinder. Provide xyz for a 3D feet goal, or omit y for a horizontal xz goal at any height. A block position from find_blocks is not a standing position. Use dig_block, collect_blocks or interact to approach block targets. Horizontal arrival does not confirm dig/interact reach or item pickup.',
          required=['position'], position=NAV_POSITION, **ACTION_OPTIONS),
     tool('collect_blocks', 'Collect count matching drops from an exact registry block name. Prefers reachable exposed targets and can clear up to two safe terrain blocks per target from the current stand. Reports observed hazards and their world positions in warnings, including on success. Skips unsafe or unreachable candidates. Cancellation, death and tool-budget timeouts stop the call.', block=ITEM, count=integer(1, 16), radius=integer(1, 64)),
-    tool('dig_block', 'Approach and dig one block at its world xyz; collect drops by default. Returns actual gains and tool warnings.',
-         required=['position'], position=POSITION, collect=dict(type='boolean'), **ACTION_OPTIONS),
+    tool('dig_block', 'Approach and dig the specified world block; collect drops by default. Set clear_path=true to remove up to two safe nearby obstructions on the way to this target. Returns actual gains and warnings.',
+         required=['position'], position=POSITION, collect=dict(type='boolean'), clear_path=dict(type='boolean'), **ACTION_OPTIONS),
     tool('query_recipe', 'Read crafting recipes without crafting or moving. count means new output items. Returns rounded output, required/available/missing ingredients and table requirements, with material-ready recipes first. Crafting only, not smelting; materials_sufficient does not confirm table access or inventory space. Defaults to 8 alternatives; use next_offset to read more.',
          required=['item', 'count'], item=ITEM, count=integer(1, 64), limit=integer(1, 32), offset=integer(0, 2_147_483_647)),
     tool('craft', 'Craft at least count new items; locates a crafting table if needed.', item=ITEM, count=integer(1, 64)),
@@ -167,7 +167,8 @@ def stamped():
 
 async def execute(game, name, args):
     if name not in BY_NAME:
-        raise HarnessError('unknown_tool', f'Unknown game tool {name}')
+        from .game_skills import execute_game_skill
+        return await execute_game_skill(game, name, args)
     if isinstance(args, dict):
         args = {k: v.removeprefix('minecraft:') if k in ('item', 'weapon', 'fuel') and isinstance(v, str) else v
                 for k, v in args.items()}

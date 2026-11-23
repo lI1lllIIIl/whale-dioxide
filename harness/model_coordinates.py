@@ -32,6 +32,7 @@ def coordinate_prompt(prompt, mode='task'):
 
 def world_model_interface():
     """Shared model protocol, independent of backend, PPO budgets and peer weights."""
+    from .thinking_gate import ACTIVATE_THINK
     from .game_tools import TOOLS
     from .runner import Mode, switch_tool
     from .entity_observation import ENTITY_OBSERVATION_VERSION
@@ -43,7 +44,7 @@ def world_model_interface():
                  'harness/identifiers.py', 'harness/task_conditions.py'):
         with (root/name).open('rb') as stream:
             sources[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
-    return dict(coordinates=coordinate_contract(), tools=TOOLS,
+    return dict(coordinates=coordinate_contract(), tools=TOOLS, thinking_activation=ACTIVATE_THINK,
         prompts={m.value:coordinate_prompt((root/f'configs/harness/prompts/{m.value}.txt').read_text().strip(), m.value)
                  for m in Mode}, switch_tools={m.value:switch_tool(m) for m in Mode},
         observation_encoding=ENTITY_OBSERVATION_VERSION, runtime_hints=hint_contract(), sources_sha256=sources)

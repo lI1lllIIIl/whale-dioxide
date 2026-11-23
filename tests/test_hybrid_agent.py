@@ -234,11 +234,22 @@ class _FakeWorldGame:
         if name == 'find_blocks':
             if args['block'] == 'crafting_table':
                 res = [{'position': {'x': 1, 'y': 64, 'z': 1}}] if self.table_placed else []
+            elif args['block'] == 'iron_ore':
+                res = [{'position': {'x': x, 'y': 64, 'z': 2}} for x in range(1, 14, 2)]
             elif args['block'] == 'furnace':
                 res = [{'position': self.furnace_pos}] if self.furnace_pos else []
             else:
                 res = []
             return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': res}}
+        if name == 'inspect_block':
+            pos = args['position']
+            name_at_pos = 'water' if pos == {'x': 1, 'y': 65, 'z': 2} else 'air'
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded',
+                    'data': {'result': {'name': name_at_pos}}}
+        if name == 'dig_block':
+            self.inv['raw_iron'] = self.inv.get('raw_iron', 0) + 1
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded',
+                    'data': {'result': {'gained': {'raw_iron': 1}}}}
         if name == 'collect_blocks':
             block, cnt = args['block'], args['count']
             if block == 'oak_log':
@@ -326,6 +337,10 @@ class HybridSkillExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(iron_res['status'], 'succeeded')
         self.assertGreaterEqual(game.inv.get('iron_pickaxe', 0), 1)
         self.assertGreaterEqual(game.inv.get('iron_sword', 0), 1)
+        self.assertNotIn(
+            {'x': 1, 'y': 64, 'z': 2},
+            [args['position'] for name, args, _ in game.calls if name == 'dig_block'],
+        )
 
     async def test_long_navigate_is_chunked_into_bounded_hops(self):
         game = _FakeWorldGame()
@@ -587,6 +602,703 @@ class HybridSkillExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(visited_second)
         self.assertGreaterEqual(game.inv.get('wooden_pickaxe', 0), 1)
 
+
+    async def test_collect_blocks_skips_underwater_riverbed_and_crust_and_recovers_dig_unconfirmed(self):
+        from harness.game_tools import collect
+        from harness.runner import HarnessError
+
+        dug_positions = []
+        world = {
+            (0, 58, 0): {'name': 'water'},          # riverbed stone directly under water
+            (2, 58, 0): {'name': 'gravel'},         # 1-block riverbed crust
+            (2, 59, 0): {'name': 'water'},          # water 2 blocks above!
+            (4, 65, 0): {'name': 'snow'},           # dry snowy surface stone (will return dig_unconfirmed)
+            (6, 65, 0): {'name': 'short_grass'},    # dry grassy surface stone (succeeds)
+        }
+
+        async def fake_post(path, **body):
+            if path == '/find_blocks':
+                return {'blocks': [
+                    {'pos': [0, 57, 0]},
+                    {'pos': [2, 57, 0]},
+                    {'pos': [4, 64, 0]},
+                    {'pos': [6, 64, 0]},
+                ]}
+            if path == '/get_block':
+                pos = tuple(body['pos'])
+                if pos in world:
+                    return world[pos]
+                return {'name': 'stone'}
+            if path == '/dig':
+                pos = tuple(body['pos'])
+                dug_positions.append(pos)
+                if pos == (4, 64, 0):
+                    raise HarnessError('dig_unconfirmed', 'server did not confirm')
+                return {'dug': 'stone', 'gained': {'cobblestone': 1}}
+            raise AssertionError(f'unexpected path {path}')
+
+        result = await collect(fake_post, {'block': 'stone', 'count': 1, 'radius': 16})
+        self.assertEqual(result['gained'], {'cobblestone': 1})
+        self.assertNotIn((0, 57, 0), dug_positions)
+        self.assertNotIn((2, 57, 0), dug_positions)
+        self.assertEqual(dug_positions, [(4, 64, 0), (6, 64, 0)])
+
+    async def test_stone_age_skips_riverbed_stone_and_refuses_underwater_quarry(self):
+        game = _FakeWorldGame()
+        game.inv = {'wooden_pickaxe': 1, 'oak_planks': 6, 'stick': 4}
+        game.table_placed = True
+        game.pos = {'x': 0.0, 'y': 62.0, 'z': 0.0}
+        real_exec = game.execute
+        dug = []
+
+        async def river_exec(call, args):
+            name = call['function']['name']
+            if name == 'find_blocks' and args.get('block') == 'stone':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [
+                    {'position': {'x': 2, 'y': 58, 'z': 0}},
+                    {'position': {'x': 6, 'y': 63, 'z': 0}},
+                ]}}
+            if name == 'inspect_block':
+                pos = args['position']
+                if pos == {'x': 2, 'y': 59, 'z': 0}:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'water'}}}
+                if pos == {'x': 6, 'y': 64, 'z': 0}:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'air'}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                dug.append(dict(args['position']))
+                game.inv['cobblestone'] = game.inv.get('cobblestone', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            return await real_exec(call, args)
+
+        game.execute = river_exec
+        executor = HybridSkillExecutor(game, river_exec)
+        res = await executor({'id': 'c_river', 'function': {'name': 'skill_stone_age'}}, {'target_cobblestone': 12})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertNotIn({'x': 2, 'y': 58, 'z': 0}, dug)
+        self.assertIn({'x': 6, 'y': 63, 'z': 0}, dug)
+
+        # Also verify _quarry_for_stone refuses when submerged/in_water
+        class _SubmergedCtx:
+            obs = {'position': {'x': 0, 'y': 58, 'z': 0}, 'in_water': True, 'submerged': True}
+        self.assertFalse(await executor._quarry_for_stone(_SubmergedCtx(), 12))
+
+    async def test_iron_staircase_steers_to_vein_skips_water_and_crafts_iron_pickaxe(self):
+        game = _FakeWorldGame()
+        game.inv = {'stone_pickaxe': 1, 'coal': 2, 'stick': 4, 'furnace': 1, 'cobblestone': 8}
+        game.held = 'stone_pickaxe'
+        game.table_placed = True
+        game.pos = {'x': 0.0, 'y': 64.0, 'z': 0.0}
+        real_exec = game.execute
+        iron_blocks = {(0, 60, -5), (0, 61, -5), (0, 60, -6)}
+        dug_with_collect = []
+
+        async def stair_iron_exec(call, args):
+            name = call['function']['name']
+            if name == 'find_blocks' and args.get('block') == 'iron_ore':
+                res = [{'position': {'x': x, 'y': y, 'z': z}} for (x, y, z) in sorted(iron_blocks)]
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': res}}
+            if name == 'find_blocks' and args.get('block') in ('deepslate_iron_ore', 'coal_ore', 'deepslate_coal_ore'):
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                pos = args['position']
+                xyz = (pos['x'], pos['y'], pos['z'])
+                if xyz in iron_blocks:
+                    bname = 'iron_ore'
+                elif xyz == (1, 63, 0):
+                    bname = 'water'
+                elif xyz == (0, 62, -2):
+                    bname = 'copper_ore'
+                elif xyz[1] >= 64:
+                    bname = 'air'
+                else:
+                    bname = 'stone'
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': bname, 'diggable': bname != 'air'}}}
+            if name == 'dig_block':
+                pos = args['position']
+                xyz = (pos['x'], pos['y'], pos['z'])
+                if xyz in iron_blocks:
+                    iron_blocks.remove(xyz)
+                    dug_with_collect.append((xyz, bool(args.get('collect'))))
+                    game.inv['raw_iron'] = game.inv.get('raw_iron', 0) + 1
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'iron_ore', 'gained': {'raw_iron': 1}}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone', 'gained': {'cobblestone': 1}}}}
+            if name == 'navigate':
+                p = args['position']
+                cur = (int(game.pos['x']), int(game.pos['y']), int(game.pos['z']))
+                dst = (int(p['x']), int(p.get('y', cur[1])), int(p['z']))
+                # Simulate GoalNear(range=1) staying put if already horizontally adjacent on same Y,
+                # and stepping onto the midpoint when aimed 1 block beyond.
+                if dst[1] == cur[1] and abs(dst[0] - cur[0]) + abs(dst[2] - cur[2]) == 1:
+                    pass
+                elif dst[1] == cur[1] and abs(dst[0] - cur[0]) + abs(dst[2] - cur[2]) == 2:
+                    mid = ((cur[0] + dst[0]) // 2, cur[1], (cur[2] + dst[2]) // 2)
+                    game.pos = {'x': float(mid[0]), 'y': float(mid[1]), 'z': float(mid[2])}
+                else:
+                    game.pos = {'x': float(dst[0]), 'y': float(dst[1]), 'z': float(dst[2])}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': dict(game.pos)}}}
+            return await real_exec(call, args)
+
+        game.execute = stair_iron_exec
+        executor = HybridSkillExecutor(game, stair_iron_exec)
+        res = await executor({'id': 'c_iron_stair', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 3})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertEqual(game.inv.get('iron_pickaxe', 0), 1)
+        self.assertGreaterEqual(res['data']['result']['staircase_depth'], 4)
+        self.assertEqual((int(game.pos['x']), int(game.pos['y']), int(game.pos['z'])), (0, 64, 0))
+        self.assertTrue(all(collected for _, collected in dug_with_collect))
+
+    async def test_stone_age_recovers_from_no_window_by_harvesting_log_and_placing_local_table(self):
+        game = _FakeWorldGame()
+        game.inv = {'wooden_pickaxe': 1, 'cobblestone': 16, 'stick': 3}
+        game.table_placed = False
+        real_exec = game.execute
+        placed_local = False
+
+        async def nowin_exec(call, args):
+            nonlocal placed_local
+            name = call['function']['name']
+            if name == 'find_blocks' and args.get('block') == 'oak_log':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 2, 'y': 64, 'z': 0}}]}}
+            if name == 'dig_block' and args.get('position') == {'x': 2, 'y': 64, 'z': 0}:
+                game.inv['oak_log'] = game.inv.get('oak_log', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'oak_log', 'gained': {'oak_log': 1}}}}
+            if name == 'place_nearby' and args.get('item') == 'crafting_table':
+                placed_local = True
+                game.table_placed = True
+                game.inv['crafting_table'] = max(0, game.inv.get('crafting_table', 0) - 1)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 1, 'y': 64, 'z': 0}}}}
+            if name == 'craft' and args.get('item') in ('stone_pickaxe', 'furnace', 'stone_sword', 'stone_axe') and not placed_local:
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'no_window', 'message': 'Could not open distant crafting table'}}
+            return await real_exec(call, args)
+
+        game.execute = nowin_exec
+        executor = HybridSkillExecutor(game, nowin_exec)
+        res = await executor({'id': 'c_nowin', 'function': {'name': 'skill_stone_age'}}, {'target_cobblestone': 12})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertTrue(placed_local)
+        self.assertEqual(game.inv.get('stone_pickaxe', 0), 1)
+        self.assertEqual(game.inv.get('furnace', 0), 1)
+
+    async def test_iron_staircase_turns_around_obstacle_and_branch_mines_at_y16(self):
+        game = _FakeWorldGame()
+        game.inv = {'stone_pickaxe': 1, 'coal': 2, 'stick': 4, 'furnace': 1, 'crafting_table': 1, 'cobblestone': 8}
+        game.held = 'stone_pickaxe'
+        game.pos = {'x': 0.0, 'y': 20.0, 'z': 0.0}
+        real_exec = game.execute
+        # No initial lead (ore hidden until branch mining at Y=18), gravel blocks +X straight ahead at (2, 18, 0)
+        iron_blocks = {(1, 18, 3), (1, 19, 3), (1, 18, 4)}
+        visited = []
+
+        async def branch_exec(call, args):
+            name = call['function']['name']
+            if name == 'find_blocks' and args.get('block') == 'iron_ore':
+                cur = (int(game.pos['x']), int(game.pos['y']), int(game.pos['z']))
+                # Only expose iron once player reaches radius<=4 of the vein
+                res = [{'position': {'x': x, 'y': y, 'z': z}} for (x, y, z) in sorted(iron_blocks)
+                       if abs(x - cur[0]) + abs(y - cur[1]) + abs(z - cur[2]) <= 4]
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': res}}
+            if name == 'find_blocks' and args.get('block') in ('deepslate_iron_ore', 'coal_ore', 'deepslate_coal_ore'):
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                pos = args['position']
+                xyz = (pos['x'], pos['y'], pos['z'])
+                if xyz in iron_blocks:
+                    bname = 'iron_ore'
+                elif xyz[0] == 2 and xyz[2] == 0:
+                    bname = 'gravel'
+                else:
+                    bname = 'stone'
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': bname, 'diggable': True}}}
+            if name == 'dig_block':
+                pos = args['position']
+                xyz = (pos['x'], pos['y'], pos['z'])
+                if xyz in iron_blocks:
+                    iron_blocks.remove(xyz)
+                    game.inv['raw_iron'] = game.inv.get('raw_iron', 0) + 1
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'iron_ore', 'gained': {'raw_iron': 1}}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone', 'gained': {'cobblestone': 1}}}}
+            if name == 'navigate':
+                p_arg = args['position']
+                dst = (int(p_arg['x']), int(p_arg.get('y', game.pos['y'])), int(p_arg['z']))
+                game.pos = {'x': float(dst[0]), 'y': float(dst[1]), 'z': float(dst[2])}
+                visited.append(dst)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': dict(game.pos)}}}
+            return await real_exec(call, args)
+
+        game.execute = branch_exec
+        executor = HybridSkillExecutor(game, branch_exec)
+        res = await executor({'id': 'c_branch', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 3})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertEqual(game.inv.get('iron_pickaxe', 0), 1)
+        # Confirmed it turned around gravel at x=2,z=0 and branch-mined horizontally at Y=18!
+        self.assertTrue(any(y == 18 and z >= 2 for (_, y, z) in visited))
+
+    async def test_mining_block_cache_deduplicates_and_invalidates_on_dig(self):
+        game = _FakeWorldGame()
+        inspect_calls = 0
+        block_name = 'stone'
+
+        async def cache_exec(call, args):
+            nonlocal inspect_calls, block_name
+            name = call['function']['name']
+            if name == 'inspect_block':
+                inspect_calls += 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': block_name}}}
+            if name == 'dig_block':
+                block_name = 'air'
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            return await game.execute(call, args)
+
+        game.execute = cache_exec
+        executor = HybridSkillExecutor(game, cache_exec)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_cache'}, game.snapshot_obs(), dict(game.inv))
+        b1 = await executor._inspect_mining_block(ctx, (3, 60, 3))
+        b2 = await executor._inspect_mining_block(ctx, (3, 60, 3))
+        self.assertEqual(b1['name'], 'stone')
+        self.assertEqual(b2['name'], 'stone')
+        self.assertEqual(inspect_calls, 1)
+        await executor._substep(ctx, 'dig_block', {'position': {'x': 3, 'y': 60, 'z': 3}, 'collect': False})
+        b3 = await executor._inspect_mining_block(ctx, (3, 60, 3))
+        self.assertEqual(b3['name'], 'air')
+        self.assertEqual(inspect_calls, 2)
+
+    async def test_iron_allocation_prioritizes_pickaxe_boots_bucket_and_blocks_2_ingots(self):
+        game2 = _FakeWorldGame()
+        game2.inv = {'stone_pickaxe': 1, 'iron_ingot': 2, 'stick': 4, 'crafting_table': 1}
+        game2.held = 'stone_pickaxe'
+        game2.pos = {'x': 0, 'y': 16, 'z': 0}
+
+        async def exec2(call, args):
+            name = call['function']['name']
+            if name in ('find_blocks', 'collect_blocks'):
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'water'}}}
+            return await orig2(call, args)
+
+        orig2 = game2.execute
+        game2.execute = exec2
+        ex2 = HybridSkillExecutor(game2, exec2)
+        from harness.hybrid_skills import _SkillContext
+        ctx2 = _SkillContext({'id': 'c_2ing'}, game2.snapshot_obs(), dict(game2.inv))
+        ok2, det2 = await ex2._run_smelt_iron_gear(ctx2, {'target_ingots': 3})
+        self.assertFalse(ok2)
+        self.assertEqual(det2['crafted'], [])
+        self.assertEqual(det2['shortfall_for_iron_pickaxe'], 1)
+
+        game10 = _FakeWorldGame()
+        game10.inv = {'stone_pickaxe': 1, 'iron_ingot': 10, 'stick': 4, 'crafting_table': 1}
+        game10.held = 'stone_pickaxe'
+        game10.pos = {'x': 0, 'y': 16, 'z': 0}
+        equipped_calls = []
+
+        async def exec10(call, args):
+            name = call['function']['name']
+            if name == 'equip':
+                equipped_calls.append((args.get('item'), args.get('slot')))
+                if args.get('slot') == 'hand':
+                    game10.held = args.get('item')
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'equipped': args.get('item')}}}
+            if name == 'craft':
+                item = args['item']
+                costs = {'iron_pickaxe': 3, 'iron_boots': 4, 'bucket': 3, 'shield': 1, 'iron_sword': 2}
+                cost = costs.get(item, 99)
+                if game10.inv.get('iron_ingot', 0) >= cost:
+                    game10.inv['iron_ingot'] -= cost
+                    game10.inv[item] = game10.inv.get(item, 0) + 1
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': item}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'missing_ingredients'}}
+            if name == 'find_blocks':
+                if args.get('block') == 'crafting_table':
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': 16, 'z': 0}}]}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            return await orig10(call, args)
+
+        orig10 = game10.execute
+        game10.execute = exec10
+        ex10 = HybridSkillExecutor(game10, exec10)
+        ctx10 = _SkillContext({'id': 'c_10ing'}, game10.snapshot_obs(), dict(game10.inv))
+        ok10, det10 = await ex10._run_smelt_iron_gear(ctx10, {'target_ingots': 3})
+        self.assertTrue(ok10)
+        self.assertEqual(det10['crafted'], ['iron_pickaxe', 'iron_boots', 'bucket'])
+        self.assertIn(('iron_boots', 'feet'), equipped_calls)
+
+    async def test_diamond_mining_hard_locks_iron_pickaxe_over_stone_pickaxe(self):
+        g_no = _FakeWorldGame()
+        g_no.inv = {'stone_pickaxe': 1}
+        g_no.held = 'stone_pickaxe'
+        ex_no = HybridSkillExecutor(g_no, g_no.execute)
+        from harness.hybrid_skills import _SkillContext
+        ctx_no = _SkillContext({'id': 'c_nodiam'}, g_no.snapshot_obs(), dict(g_no.inv))
+        ok_no, det_no = await ex_no._run_mine_diamonds(ctx_no, {'target_diamonds': 1})
+        self.assertFalse(ok_no)
+        self.assertEqual(det_no['reason'], 'need_iron_pickaxe')
+
+        g_yes = _FakeWorldGame()
+        g_yes.inv = {'stone_pickaxe': 1, 'iron_pickaxe': 1, 'stick': 2}
+        g_yes.held = 'stone_pickaxe'
+        g_yes.pos = {'x': 0, 'y': -54, 'z': 0}
+        dig_held_log = []
+
+        async def exec_diam(call, args):
+            name = call['function']['name']
+            if name == 'equip':
+                g_yes.held = args['item']
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'equipped': args['item']}}}
+            if name == 'find_blocks':
+                if args.get('block') == 'deepslate_diamond_ore' and g_yes.inv.get('diamond', 0) == 0:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': -54, 'z': 0}}]}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                pos = args['position']
+                if (pos['x'], pos['y'], pos['z']) == (1, -54, 0) and g_yes.inv.get('diamond', 0) == 0:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'deepslate_diamond_ore', 'diggable': True}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'deepslate', 'diggable': True}}}
+            if name == 'dig_block':
+                pos = args['position']
+                dig_held_log.append(((pos['x'], pos['y'], pos['z']), g_yes.held))
+                if (pos['x'], pos['y'], pos['z']) == (1, -54, 0):
+                    g_yes.inv['diamond'] = g_yes.inv.get('diamond', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'deepslate_diamond_ore'}}}
+            if name == 'navigate':
+                pos = args['position']
+                g_yes.pos = {'x': pos['x'], 'y': pos.get('y', -54), 'z': pos['z']}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'arrived': True}}}
+            return await orig_yes(call, args)
+
+        orig_yes = g_yes.execute
+        g_yes.execute = exec_diam
+        ex_yes = HybridSkillExecutor(g_yes, exec_diam)
+        ctx_yes = _SkillContext({'id': 'c_diam'}, g_yes.snapshot_obs(), dict(g_yes.inv))
+        ok_yes, det_yes = await ex_yes._run_mine_diamonds(ctx_yes, {'target_diamonds': 1})
+        self.assertTrue(ok_yes)
+        self.assertEqual(det_yes['diamonds_gained'], 1)
+        diam_digs = [held for pt, held in dig_held_log if pt == (1, -54, 0)]
+        self.assertEqual(diam_digs, ['iron_pickaxe'])
+
+    async def test_escape_water_relocates_to_dry_surface_ground(self):
+        g = _FakeWorldGame()
+        g.pos = {'x': 10, 'y': 62, 'z': 10}
+        in_water = True
+        nav_targets = []
+        orig_snap = g.snapshot_obs
+        def snap():
+            ob = orig_snap()
+            ob['in_water'] = in_water
+            ob['oxygen'] = 8 if in_water else 20
+            return ob
+        g.snapshot_obs = snap
+
+        async def exec_w(call, args):
+            nonlocal in_water
+            name = call['function']['name']
+            if name == 'find_blocks':
+                if args.get('block') == 'grass_block':
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 14, 'y': 64, 'z': 10}}]}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'air'}}}
+            if name == 'navigate':
+                nav_targets.append(args['position'])
+                if args['position'] == {'x': 14, 'y': 65, 'z': 10}:
+                    in_water = False
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'arrived': True}}}
+            return await orig_w(call, args)
+
+        orig_w = g.execute
+        g.execute = exec_w
+        ex = HybridSkillExecutor(g, exec_w)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_water'}, g.snapshot_obs(), dict(g.inv))
+        ok, det = await ex._run_escape_and_heal(ctx, {'min_safe_distance': 12})
+        self.assertTrue(ok)
+        self.assertTrue(det['escaped_water'])
+        self.assertIn({'x': 14, 'y': 65, 'z': 10}, nav_targets)
+
+    async def test_wood_gather_retreats_when_hostile_nearby_at_night(self):
+        g = _FakeWorldGame()
+        g.pos = {'x': 0, 'y': 64, 'z': 0}
+        orig_snap = g.snapshot_obs
+        def snap():
+            ob = orig_snap()
+            ob['is_day'] = False
+            ob['health'] = 12
+            ob['nearby_entities'] = [{'type': 'hostile', 'name': 'zombie', 'position': {'x': 4, 'y': 64, 'z': 0}}]
+            return ob
+        g.snapshot_obs = snap
+        ex = HybridSkillExecutor(g, g.execute)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_night'}, g.snapshot_obs(), dict(g.inv))
+        ok, det = await ex._run_gather_wood_and_tools(ctx, {'target_logs': 5})
+        self.assertFalse(ok)
+        self.assertEqual(det['reason'], 'hostile_retreat')
+
+    async def test_place_with_alcove_uses_staircase_step_behind_at_py_plus_1(self):
+        g = _FakeWorldGame()
+        g.pos = {'x': 0, 'y': 20, 'z': 0}
+        g.inv = {'crafting_table': 1, 'cobblestone': 20}
+        placed_refs = []
+        orig = g.execute
+
+        async def exec_st(call, args):
+            name = call['function']['name']
+            if name == 'place_nearby':
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'no_support'}}
+            if name == 'dig_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'blocked'}}
+            if name == 'inspect_block':
+                pos = args['position']
+                pt = (pos['x'], pos['y'], pos['z'])
+                # All y=20 neighbors are solid stone walls, while staircase step behind at (-1, 21, 0) is air on solid (-1, 20, 0)!
+                if pt == (-1, 21, 0):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'air'}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'place_block':
+                placed_refs.append((args['item'], args['reference_position'], args['face']))
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': -1, 'y': 21, 'z': 0}}}}
+            return await orig(call, args)
+
+        g.execute = exec_st
+        ex = HybridSkillExecutor(g, exec_st)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_stair_place'}, g.snapshot_obs(), dict(g.inv))
+        ok, _ = await ex._place_with_alcove(ctx, 'crafting_table')
+        self.assertTrue(ok)
+        self.assertIn(('crafting_table', {'x': -1, 'y': 20, 'z': 0}, 'up'), placed_refs)
+
+    async def test_m8_emergency_wooden_tool_multifuel_smelts_world02_iron_pickaxe(self):
+        """Exact world-02 state: 3 raw_iron, 0 coal/planks, 3 obsolete wooden tools + 4 sticks -> crafts iron_pickaxe!"""
+        g = _FakeWorldGame()
+        g.pos = {'x': 46, 'y': 19, 'z': 22}
+        g.inv = {
+            'cobblestone': 92, 'raw_iron': 3, 'stone_pickaxe': 2, 'stone_sword': 1,
+            'stone_axe': 1, 'wooden_sword': 1, 'wooden_pickaxe': 1, 'wooden_axe': 1,
+            'stick': 4, 'crafting_table': 1,
+        }
+        g.held = 'stone_pickaxe'
+        smelt_fuels = []
+        orig = g.execute
+
+        async def exec_w2(call, args):
+            name = call['function']['name']
+            if name == 'find_blocks':
+                if args.get('block') == 'furnace' and getattr(g, '_furnace_placed', False):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 47, 'y': 19, 'z': 22}}]}}
+                if args.get('block') == 'crafting_table' and getattr(g, '_table_placed', False):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 45, 'y': 19, 'z': 22}}]}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'place_nearby':
+                item = args['item']
+                if g.inv.get(item, 0) > 0:
+                    g.inv[item] -= 1
+                    if item == 'furnace':
+                        g._furnace_placed = True
+                        return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 47, 'y': 19, 'z': 22}}}}
+                    if item == 'crafting_table':
+                        g._table_placed = True
+                        return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 45, 'y': 19, 'z': 22}}}}
+            if name == 'craft':
+                item = args['item']
+                if not getattr(g, '_table_placed', False):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'need_crafting_table'}}
+                if item == 'furnace' and g.inv.get('cobblestone', 0) >= 8:
+                    g.inv['cobblestone'] -= 8
+                    g.inv['furnace'] = g.inv.get('furnace', 0) + 1
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'item': 'furnace'}}}
+                if item == 'iron_pickaxe' and g.inv.get('iron_ingot', 0) >= 3 and g.inv.get('stick', 0) >= 2:
+                    g.inv['iron_ingot'] -= 3
+                    g.inv['stick'] -= 2
+                    g.inv['iron_pickaxe'] = 1
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'item': 'iron_pickaxe'}}}
+            if name == 'smelt':
+                fuel = args['fuel']
+                cnt = args['count']
+                fcnt = args['fuel_count']
+                self.assertGreaterEqual(g.inv.get(fuel, 0), fcnt)
+                self.assertGreaterEqual(g.inv.get('raw_iron', 0), cnt)
+                g.inv[fuel] -= fcnt
+                g.inv['raw_iron'] -= cnt
+                g.inv['iron_ingot'] = g.inv.get('iron_ingot', 0) + cnt
+                smelt_fuels.append((fuel, cnt, fcnt))
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'produced': cnt}}}
+            return await orig(call, args)
+
+        g.execute = exec_w2
+        ex = HybridSkillExecutor(g, exec_w2)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_w2_fuel'}, g.snapshot_obs(), dict(g.inv))
+        ok, det = await ex._run_smelt_iron_gear(ctx, {'target_ingots': 3})
+        self.assertTrue(ok)
+        self.assertEqual(det['smelted'], 3)
+        self.assertIn('iron_pickaxe', det['crafted'])
+        self.assertEqual(g.inv.get('iron_pickaxe'), 1)
+        self.assertEqual(len(smelt_fuels), 3)
+
+    async def test_m7_ensure_crafting_table_navigates_to_radius32_table_when_out_of_wood(self):
+        """Exact world-04 state: underground with 0 planks & 0 table in inv -> finds placed table within 32 blocks!"""
+        g = _FakeWorldGame()
+        g.pos = {'x': 0, 'y': 30, 'z': 0}
+        g.inv = {'cobblestone': 90, 'stick': 6, 'iron_ingot': 2}
+        nav_targets = []
+        orig = g.execute
+
+        async def exec_w4(call, args):
+            name = call['function']['name']
+            if name == 'find_blocks' and args.get('block') == 'crafting_table':
+                if args.get('radius', 0) >= 32:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 15, 'y': 30, 'z': 0}}]}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'navigate':
+                nav_targets.append(args['position'])
+                g.pos = dict(args['position'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'arrived': True}}}
+            return await orig(call, args)
+
+        g.execute = exec_w4
+        ex = HybridSkillExecutor(g, exec_w4)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_w4_tbl'}, g.snapshot_obs(), dict(g.inv))
+        ok = await ex._ensure_crafting_table(ctx)
+        self.assertTrue(ok)
+        self.assertEqual(nav_targets, [{'x': 15, 'y': 30, 'z': 0}])
+
+    async def test_m5_cul_de_sac_backtracks_along_tunnel_history_to_open_side_branch(self):
+        """Exact world-03 state: Call #2 starts at dead-end tip where back is visited & 3 walls are lava -> backtracks & mines iron!"""
+        g = _FakeWorldGame()
+        g.pos = {'x': 6, 'y': 16, 'z': 0}
+        g.inv = {'stone_pickaxe': 2, 'cobblestone': 40, 'crafting_table': 1, 'stick': 4, 'oak_planks': 6}
+        g.held = 'stone_pickaxe'
+        dug_pts = []
+        orig = g.execute
+
+        async def exec_w3(call, args):
+            name = call['function']['name']
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                pos = args['position']
+                pt = (pos['x'], pos['y'], pos['z'])
+                # Dead end around x=6: (7,16,0), (6,16,1), (6,16,-1) are lava!
+                if pt in ((7, 16, 0), (6, 16, 1), (6, 16, -1), (7, 17, 0), (6, 17, 1), (6, 17, -1)):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'lava'}}}
+                # Tunnel cells (0..6, 16..17, 0) are air
+                if 0 <= pt[0] <= 6 and pt[2] == 0 and pt[1] in (16, 17):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'air'}}}
+                # Fresh perpendicular branch at x=2, z=1 has iron_ore!
+                if pt == (2, 16, 1):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'iron_ore', 'diggable': True}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone', 'diggable': True}}}
+            if name == 'dig_block':
+                pos = args['position']
+                pt = (pos['x'], pos['y'], pos['z'])
+                dug_pts.append(pt)
+                if pt == (2, 16, 1):
+                    g.inv['raw_iron'] = g.inv.get('raw_iron', 0) + 3
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            if name == 'navigate':
+                g.pos = dict(args['position'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'arrived': True}}}
+            return await orig(call, args)
+
+        g.execute = exec_w3
+        ex = HybridSkillExecutor(g, exec_w3)
+        # Simulate prior Call #1 tunnel along x=0..6 at y=16, z=0
+        ex._mining_route_history = [(x, 16, 0) for x in range(7)]
+        ex._mined_visited_cells = set(ex._mining_route_history)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_w3_bt'}, g.snapshot_obs(), dict(g.inv))
+        await ex._mine_iron_staircase(
+            ctx, ('iron_ore', 'deepslate_iron_ore'),
+            lambda: max(0, 3 - int(ctx.inventory().get('raw_iron', 0))),
+            timeout_sec=10.0,
+        )
+        self.assertGreaterEqual(g.inv.get('raw_iron', 0), 3)
+        self.assertIn((2, 16, 1), dug_pts)
+
+    async def test_m10_descends_below_target_y_to_reach_spotted_iron_lead(self):
+        """Exact world-08 scenario: at Y=16, iron_ore spotted at Y=11 below -> descends to Y=11 and mines it!"""
+        g = _FakeWorldGame()
+        g.pos = {'x': 0, 'y': 16, 'z': 0}
+        g.inv = {'stone_pickaxe': 2, 'cobblestone': 20, 'crafting_table': 1, 'stick': 4, 'oak_planks': 6}
+        g.held = 'stone_pickaxe'
+        min_y_visited = [16]
+        orig = g.execute
+
+        async def exec_w8(call, args):
+            name = call['function']['name']
+            if name == 'find_blocks':
+                if args.get('block') == 'iron_ore' and g.inv.get('raw_iron', 0) < 3:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 6, 'y': 11, 'z': 0}}]}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                pos = args['position']
+                pt = (pos['x'], pos['y'], pos['z'])
+                if pt == (6, 11, 0):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'iron_ore', 'diggable': True}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone', 'diggable': True}}}
+            if name == 'dig_block':
+                pos = args['position']
+                if (pos['x'], pos['y'], pos['z']) == (6, 11, 0):
+                    g.inv['raw_iron'] = g.inv.get('raw_iron', 0) + 3
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            if name == 'navigate':
+                g.pos = dict(args['position'])
+                min_y_visited[0] = min(min_y_visited[0], int(g.pos['y']))
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'arrived': True}}}
+            return await orig(call, args)
+
+        g.execute = exec_w8
+        ex = HybridSkillExecutor(g, exec_w8)
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_w8_lead'}, g.snapshot_obs(), dict(g.inv))
+        await ex._mine_iron_staircase(
+            ctx, ('iron_ore', 'deepslate_iron_ore'),
+            lambda: max(0, 3 - int(ctx.inventory().get('raw_iron', 0))),
+            timeout_sec=10.0,
+        )
+        self.assertLessEqual(min_y_visited[0], 12)
+        self.assertGreaterEqual(g.inv.get('raw_iron', 0), 3)
+
+    async def test_m9_empty_handed_smelt_iron_auto_bootstraps_wood_and_stone(self):
+        """Exact world-07 post-respawn scenario: empty inventory calling skill_smelt_iron_gear auto-bootstraps wood & stone!"""
+        g = _FakeWorldGame()
+        g.pos = {'x': 0, 'y': 70, 'z': 0}
+        g.inv = {}
+        g.held = None
+        called = []
+        ex = HybridSkillExecutor(g, g.execute)
+
+        async def fake_wood(ctx, args):
+            called.append('wood')
+            g.inv['wooden_pickaxe'] = 1
+            ctx.obs['inventory'] = dict(g.inv)
+            return True, {}
+
+        async def fake_stone(ctx, args):
+            called.append('stone')
+            g.inv['stone_pickaxe'] = 1
+            g.inv['iron_pickaxe'] = 1
+            ctx.obs['inventory'] = dict(g.inv)
+            return True, {}
+
+        ex._run_gather_wood_and_tools = fake_wood
+        ex._run_stone_age = fake_stone
+        from harness.hybrid_skills import _SkillContext
+        ctx = _SkillContext({'id': 'c_w7_boot'}, g.snapshot_obs(), dict(g.inv))
+        # Also have iron_ingot=3 ready after stone so mining isn't needed in this unit test
+        async def fake_stone2(ctx, args):
+            called.append('stone')
+            g.inv['stone_pickaxe'] = 1
+            g.inv['iron_pickaxe'] = 1
+            g.inv['iron_ingot'] = 3
+            ctx.obs['inventory'] = dict(g.inv)
+            return True, {}
+        ex._run_stone_age = fake_stone2
+        ok, det = await ex._run_smelt_iron_gear(ctx, {'target_ingots': 3})
+        self.assertEqual(called, ['wood', 'stone'])
+        self.assertTrue(ok)
 
 if __name__ == '__main__':
     unittest.main()

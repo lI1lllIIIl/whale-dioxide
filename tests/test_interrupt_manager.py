@@ -364,4 +364,39 @@ class FragmentIntegrationTests(unittest.IsolatedAsyncioTestCase):
         validate_group([fragment], 1, algorithm='ppo')
 
 
+    def test_official_1316_hurt_events_trigger_and_filter_non_combat(self):
+        from harness.interrupts import combat_manager
+        m = combat_manager()
+        # 1. Official 1.3.16 hurt with source_entity -> triggers entity_damage (priority 100) and normalizes fields
+        self.assertTrue(m.feed(dict(seq=1, type='hurt', health=16.0, damage=4.0,
+            source='mob_attack', source_entity={'id': 142, 'name': 'zombie'},
+            likely_attacker={'id': 142, 'name': 'zombie', 'dist': 2.3})))
+        self.assertEqual(m.pending[0]['trigger'], 'entity_damage')
+        self.assertEqual(m.pending[0]['event']['responsible_entity_id'], 142)
+        self.assertEqual(m.pending[0]['event']['attacker_name'], 'zombie')
+
+        # 2. Official 1.3.16 hurt with likely_attacker and no source -> triggers hostile_hurt (priority 90)
+        m2 = combat_manager()
+        self.assertTrue(m2.feed(dict(seq=2, type='hurt', health=18.0, damage=2.0,
+            likely_attacker={'id': 99, 'name': 'skeleton', 'dist': 9.5})))
+        self.assertEqual(m2.pending[0]['trigger'], 'hostile_hurt')
+        self.assertEqual(m2.pending[0]['event']['attacker_name'], 'skeleton')
+
+        # 3. Environmental fall / starve damage MUST NOT trigger combat interrupt even if a hostile is nearby
+        m3 = combat_manager()
+        self.assertFalse(m3.feed(dict(seq=3, type='hurt', health=17.0, damage=3.0,
+            source='fall', likely_attacker={'id': 99, 'name': 'zombie', 'dist': 12.0})))
+        self.assertFalse(m3.feed(dict(seq=4, type='hurt', health=16.0, damage=1.0,
+            source='starve', likely_attacker={'id': 99, 'name': 'zombie', 'dist': 12.0})))
+        self.assertEqual(m3.pending, [])
+
+        # 4. Legacy builtin events still work identically
+        m4 = combat_manager()
+        self.assertTrue(m4.feed(dict(seq=5, type='damage_source', responsible_entity_id=77)))
+        self.assertEqual(m4.pending[0]['trigger'], 'entity_damage')
+        m5 = combat_manager()
+        self.assertTrue(m5.feed(dict(seq=6, type='hurt', monster_damage=True)))
+        self.assertEqual(m5.pending[0]['trigger'], 'hostile_hurt')
+
+
 if __name__ == '__main__': unittest.main()

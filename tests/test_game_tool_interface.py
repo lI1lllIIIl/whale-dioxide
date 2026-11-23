@@ -108,6 +108,10 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result,response)
         await execute(game,'dig_block',dict(position=dict(x=1,y=64,z=-2)))
         game._post.assert_awaited_with('/dig',pos=[1,64,-2])
+        message=parse_tools('<tool_call><function=dig_block><parameter=position>{"x":1,"y":64,"z":-2}</parameter><parameter=clear_path>true</parameter></function></tool_call>','qwen35',native)
+        function=message['tool_calls'][0]['function']
+        await execute(game,function['name'],json.loads(function['arguments']))
+        game._post.assert_awaited_with('/dig',pos=[1,64,-2],clear_path=True)
 
     async def test_nonempty_furnace_inspection_and_section_transfers(self):
         position=dict(x=1,y=64,z=2); target=dict(pos=[1,64,2])

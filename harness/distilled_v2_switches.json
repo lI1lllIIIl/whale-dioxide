@@ -1,0 +1,421 @@
+{
+  "thinking": {
+    "name": "switch_mode",
+    "description": "Switch mode using the target contract in your instructions. Managed Task returns receive a controller-generated report; mode histories are private.",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "payload"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "task",
+            "interrupt"
+          ]
+        },
+        "payload": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "For Task, pass the structured task object directly. Empty optional fields are allowed."
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "mode": {
+              "enum": [
+                "task"
+              ]
+            },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "overall_goal",
+                "subgoal"
+              ],
+              "properties": {
+                "overall_goal": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "subgoal": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "target_position": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "x": {
+                      "type": "number"
+                    },
+                    "y": {
+                      "type": "number"
+                    },
+                    "z": {
+                      "type": "number"
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "maxProperties": 0
+                    },
+                    {
+                      "required": [
+                        "x",
+                        "z"
+                      ]
+                    }
+                  ],
+                  "description": "World x/z or x/y/z. Omit, null or {} means no fixed target."
+                },
+                "dimension": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Empty or omitted uses the observed dimension."
+                },
+                "success_conditions": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "maxItems": 32,
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "count"
+                        ],
+                        "anyOf": [
+                          {
+                            "required": [
+                              "item"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "predicate"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "item"
+                            ]
+                          },
+                          "item": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "predicate": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "items": {
+                                "oneOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "count": {
+                                "oneOf": [
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "object"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "components": {
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              },
+                              "predicates": {
+                                "type": [
+                                  "object",
+                                  "null"
+                                ]
+                              }
+                            }
+                          },
+                          "count": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "enchantments": {
+                            "type": [
+                              "array",
+                              "null"
+                            ],
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "id",
+                                "min_level"
+                              ],
+                              "properties": {
+                                "id": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "min_level": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                }
+                              }
+                            }
+                          },
+                          "durability": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "min_remaining": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "minimum": 0
+                              },
+                              "min_fraction": {
+                                "type": [
+                                  "number",
+                                  "null"
+                                ],
+                                "minimum": 0,
+                                "maximum": 1
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "position",
+                          "dimension",
+                          "radius"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "position"
+                            ]
+                          },
+                          "position": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "x",
+                              "z"
+                            ],
+                            "properties": {
+                              "x": {
+                                "type": "number"
+                              },
+                              "y": {
+                                "type": "number"
+                              },
+                              "z": {
+                                "type": "number"
+                              }
+                            }
+                          },
+                          "dimension": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "radius": {
+                            "type": "number",
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "description": "All conditions must hold. Empty or null means unknown, never automatic success."
+                },
+                "return_conditions": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "confirmed_facts": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "next_action": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "fallback": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "budget": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "max_decisions": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "max_seconds": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    }
+                  },
+                  "description": "Omitted or empty limits use controller defaults; supplied limits are clamped."
+                },
+                "hint_ids": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "maxItems": 3,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "enum": [
+                "interrupt"
+              ]
+            },
+            "payload": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "strict": false
+  },
+  "task": {
+    "name": "switch_mode",
+    "description": "Switch to another execution mode.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "thinking",
+            "interrupt"
+          ]
+        },
+        "payload": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Structured task handoff object (thinking->task) or null (returning to thinking)."
+        }
+      },
+      "required": [
+        "mode",
+        "payload"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "interrupt": {
+    "name": "switch_mode",
+    "description": "Switch to another execution mode.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "thinking",
+            "task"
+          ]
+        },
+        "payload": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Structured task handoff object (thinking->task) or null (returning to thinking)."
+        }
+      },
+      "required": [
+        "mode",
+        "payload"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,210 @@
+"""Scripted descent and iron mining, using the same checked cuts as the Task tools."""
+
+import math
+
+from .game_skills import AIR, check_cut_liquids, confirm_landing, excavate
+from .game_tools import FACES, inventory_counts, point
+from .hybrid_skills import PICKAXES
+from .runner import HarnessError, TransportError
+
+COVER_MATERIALS = (
+    'dirt',
+    'cobblestone',
+    'stone',
+    'cobbled_deepslate',
+    'deepslate',
+    'andesite',
+    'granite',
+    'diorite',
+)
+HEADINGS = ('north', 'east', 'south', 'west')
+BRANCHABLE = {
+    'unsupported_floor',
+    'open_passage',
+    'blocked_cut',
+    'liquid_at_cut',
+    'no_building_blocks',
+    'no_support',
+    'no_reference_block',
+    'path_not_found',
+    'blocked_by_self',
+    'cover_unconfirmed',
+    'unsafe_dig',
+}
+
+
+async def feet(game):
+    return tuple(map(math.floor, (await game._request('GET', '/status'))['pos']))
+
+
+async def return_to_landing(game, landing):
+    if await feet(game) != landing:
+        await game._post('/move_to', pos=list(landing), range=0)
+    if await confirm_landing(game, landing[1]) != landing:
+        raise HarnessError('step_incomplete', f'Could not return to the supported landing at {landing}.')
+
+
+async def equip_pick(game, iron):
+    stock = inventory_counts(await game._request('GET', '/inventory'))
+    picks = [p for p in PICKAXES if not iron or p != 'wooden_pickaxe']
+    pick = next((p for p in picks if stock.get(p, 0)), None)
+    if not pick:
+        raise HarnessError(
+            'need_pickaxe',
+            'Iron requires a stone or better pickaxe.' if iron else 'A pickaxe is needed to descend.',
+        )
+    await game._post('/equip', item=pick, slot='hand')
+
+
+async def cover_opening(game, x, y, z, direction, descending, column):
+    """Close exposed faces from the supported approach before entering the next cell."""
+    dx, _, dz = FACES[direction]
+    landing = (x - dx, y + int(descending), z - dz)
+    sides = [(x + dz, z - dx), (x - dz, z + dx)]
+
+    async def block(at):
+        return (await game._post('/get_block', pos=list(at)))['name']
+
+    exposed = column[y - 1] in AIR or all(column[h] in AIR for h in (y, y + 1))
+    side_feet = [await block((sx, y, sz)) for sx, sz in sides]
+    if not exposed and not any(b in AIR for b in side_feet):
+        top = column[y + 2] if y + 2 in column else await block((x, y + 2, z))
+        if top in AIR:  # open sky at the start of the staircase
+            return
+        side_heads = [await block((sx, y + 1, sz)) for sx, sz in sides]
+        if not any(b in AIR for b in side_heads):
+            return
+    stock = inventory_counts(await game._request('GET', '/inventory'))
+
+    async def fill(at):
+        material = await block(at)
+        if material in ('water', 'lava'):
+            raise HarnessError('liquid_at_cut', f'Liquid at {at}')
+        if material not in AIR:
+            return
+        item = next((name for name in COVER_MATERIALS if stock.get(name, 0)), None)
+        if item is None:
+            raise HarnessError('no_building_blocks', 'No dirt or stone remains to protect this crossing.')
+        for attempt in range(2):
+            try:
+                await game._post('/place', item=item, pos=list(at))
+            except TransportError:
+                raise
+            except HarnessError as error:
+                if error.code == 'blocked_by_self' and attempt == 0 and await feet(game) != landing:
+                    await return_to_landing(game, landing)
+                    continue
+                # Mineflayer also reports an explicit refusal when the server sends air back.
+                refused = error.code == 'execution_error' and str(error).startswith('Server refused to place ')
+                if error.code != 'effect_unconfirmed' and not refused:
+                    raise
+            if await block(at) != item:
+                raise HarnessError('cover_unconfirmed', f'Cover not confirmed at {at}')
+            break
+        stock[item] -= 1
+
+    scaffold = None
+    if column[y - 1] in AIR:
+        if descending and await block((x, y, z)) in AIR:
+            # Hang a temporary toe from the visible end of the previous stair. Its side
+            # stays reachable while we place the floor one block below it.
+            await fill((x, y, z))
+            scaffold = await block((x, y, z))
+        await fill((x, y - 1, z))
+    roof = y + 2 + int(descending)
+    for sx, sz in sides:
+        try:
+            await fill((sx, y, sz))
+        except HarnessError as error:
+            if error.code not in ('no_support', 'path_not_found'):
+                raise
+            await fill((sx, y - 1, sz))
+            await fill((sx, y, sz))
+        for h in range(y + 1, roof):
+            await fill((sx, h, sz))
+    if await block((x, roof, z)) in AIR:
+        sx, sz = sides[0]
+        await fill((sx, roof, sz))
+        await fill((x, roof, z))
+    await return_to_landing(game, landing)
+    if scaffold:
+        await check_cut_liquids(game, (x, y, z))
+        await game._post('/dig', pos=[x, y, z], collection_target=scaffold, collect=False)
+
+
+async def cut_section(game, direction, descending, steps):
+    start = HEADINGS.index(direction)
+    attempts = []
+    origin = await feet(game)
+    for heading in HEADINGS[start:] + HEADINGS[:start]:
+        try:
+            receipt = await excavate(
+                game,
+                'dig_staircase' if descending else 'dig_tunnel',
+                {'direction': heading, 'steps': steps},
+                protect=cover_opening,
+            )
+            return heading, receipt
+        except TransportError:
+            raise
+        except HarnessError as e:
+            details = getattr(e, 'details', {}) or {}
+            if e.code not in BRANCHABLE:
+                e.details = {**details, 'direction': heading}
+                raise
+            attempts.append({'direction': heading, 'reason': e.code,
+                             **{k: details[k] for k in ('block', 'position') if k in details}})
+            last = details.get('last_completed_position', point(origin))
+            await return_to_landing(game, tuple(last[k] for k in ('x', 'y', 'z')))
+            done = details.get('steps_completed', 0)
+            if done:
+                return heading, {'steps_completed': done, 'stopped': e.code}
+    e = HarnessError('route_blocked', 'All four headings are blocked at this landing.')
+    e.details = {'attempts': attempts}
+    raise e
+
+
+async def mine_at(game, pos, ore, stand, pickups, *, protected_landing=None):
+    await check_cut_liquids(game, pos)
+    await equip_pick(game, iron=True)
+    try:
+        mined = await game._post('/dig', pos=list(pos), collection_target=ore, collect=True)
+    except HarnessError as error:
+        receipt = getattr(error, 'details', {}) or {}
+        if receipt.get('dug') == ore and (gained := receipt.get('gained', {}).get('raw_iron', 0)):
+            pickups.append({'ore': ore, 'position': point(pos), 'raw_iron': gained})
+        raise
+    if mined['dug'] != ore:
+        raise HarnessError('ore_changed', f'Expected {ore} at {pos}, dug {mined["dug"]}')
+    gained = mined['gained'].get('raw_iron', 0)
+    if not gained:
+        # 1.3.21 sweep: if raw_iron rolled 1-4 blocks away, step onto the item entity before failing.
+        try:
+            entities = await game._request('GET', '/get_entities')
+            items = entities if isinstance(entities, list) else (entities.get('entities') if isinstance(entities, dict) else [])
+            for ent in items or ():
+                if not isinstance(ent, dict) or ent.get('type') not in ('item', 'object', 'drop'):
+                    continue
+                iname = str(ent.get('item') or ent.get('item_name') or ent.get('name') or '').removeprefix('minecraft:')
+                if iname == 'raw_iron' and ent.get('id') is not None:
+                    before_raw = inventory_counts(await game._request('GET', '/inventory')).get('raw_iron', 0)
+                    await game._post('/move_to', entity_id=int(ent['id']), range=0.5, timeout=2500)
+                    after_raw = inventory_counts(await game._request('GET', '/inventory')).get('raw_iron', 0)
+                    gained = max(0, after_raw - before_raw)
+                    if gained:
+                        break
+        except Exception:
+            pass
+    if not gained:
+        raise HarnessError('pickup_unconfirmed', f'Broke {ore} at {pos} without a confirmed raw iron pickup.')
+    pickups.append({'ore': ore, 'position': point(pos), 'raw_iron': gained})
+    # Pickup can finish the step itself. Accept only the exact protected cell on the ground.
+    current = await feet(game)
+    if protected_landing is not None and current == protected_landing:
+        if await confirm_landing(game, protected_landing[1]) == protected_landing:
+            return True
+    if current != stand:
+        await game._post('/move_to', pos=list(stand), range=0)
+        if await feet(game) != stand:
+            raise HarnessError('step_incomplete', 'Could not return to the mining face after pickup.')
+    return False

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import json
 from .assistance import combat_reflex, nearby_threats
+from .thinking_gate import ACTIVATE_THINK, activation_result, thinking_request
 from .coordinates import COORDINATE_VERSION
 from .presentation import compact_messages
 from .identifiers import ModelIdentifiers
@@ -63,6 +64,7 @@ class ModeOptions:
     validate_entry: Callable[[Entry], None] | None = None
     format_entry: Callable[[Entry], list[dict]] = default_entry
     switch_schema: dict | None = None
+    history_turns: int | None = None
 
 
 @dataclass
@@ -71,7 +73,7 @@ class HarnessOptions:
     initial_mode: Mode = Mode.TASK
     max_turns: int = 24
     history_turns: int = 3
-    max_context_chars: int = 100000
+    max_context_chars: int | None = 100000
     run_timeout_seconds: float = 600
     log: Callable[[str, dict], None] = lambda *_: None
     progress: Callable[[], Awaitable[Any]] | None = None
@@ -85,6 +87,7 @@ class HarnessOptions:
     controller_assistance: bool = False
     task_boundary: Callable[[int, Mode, Mode], Awaitable[None]] | None = None
     settled_action: Callable[['HarnessState'], Awaitable[None]] | None = None
+    task_time_expired: Callable[[], bool] | None = None
 
 
 SWITCH_PAYLOAD_MAX_CHARS = 8192
@@ -150,6 +153,7 @@ class Session:
     history: list[list[dict]] = field(default_factory=list)
     memory: ContextMemory = field(default_factory=ContextMemory)
     entry_payload: str | None = None
+    loaded_skills: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -163,12 +167,14 @@ class HarnessState:
     global_progress: dict | None = None
     pending_request: dict | None = None
     interrupt_state: dict | None = None
+    think_on_turn: int | None = None
     identifiers: ModelIdentifiers = field(default_factory=ModelIdentifiers)
 
     def snapshot(self):
         return copy.deepcopy(dict(schema_version=1, mode=self.mode.value if self.mode else None,
-            sessions={mode.value: dict(initial=session.initial, pending=session.pending,
-                history=session.history, memory=session.memory.snapshot(), entry_payload=session.entry_payload)
+            think_on_turn=self.think_on_turn, sessions={mode.value: dict(initial=session.initial, pending=session.pending,
+                history=session.history, memory=session.memory.snapshot(), entry_payload=session.entry_payload,
+                loaded_skills=session.loaded_skills)
                 for mode, session in self.sessions.items()},
             seen=sorted(self.seen), turns=self.turns, switches=self.switches,
             global_progress=self.global_progress, pending_request=self.pending_request,
@@ -179,14 +185,14 @@ class HarnessState:
         if value.get('schema_version') != 1:
             raise ValueError('Incompatible harness snapshot')
         state = cls(mode=Mode(value['mode']) if value['mode'] else None,
-                    seen=set(value['seen']), turns=value['turns'], switches=value['switches'],
+                    think_on_turn=value.get('think_on_turn'), seen=set(value['seen']), turns=value['turns'], switches=value['switches'],
                     global_progress=copy.deepcopy(value['global_progress']),
                     pending_request=copy.deepcopy(value['pending_request']),
                     interrupt_state=copy.deepcopy(value.get('interrupt_state')),
                     identifiers=ModelIdentifiers(value.get('identifiers')))
         state.sessions = {Mode(mode): Session(copy.deepcopy(session['initial']),
             copy.deepcopy(session['pending']), copy.deepcopy(session['history']), ContextMemory.restore(session['memory']),
-            session.get('entry_payload'))
+            session.get('entry_payload'), copy.deepcopy(session.get('loaded_skills', {})))
             for mode, session in value['sessions'].items()}
         if state.mode is not None and state.mode not in state.sessions:
             raise ValueError('Missing active mode session')
@@ -243,6 +249,8 @@ async def run_harness(options: HarnessOptions, payload: str | None = None, *, st
         raise ValueError('Initial payload must be a string or None')
     for name in ('max_turns', 'history_turns', 'max_context_chars'):
         value = getattr(options, name)
+        if name == 'max_context_chars' and value is None:
+            continue
         if type(value) is not int or value < 1:
             raise ValueError('Invalid budget: ' + name)
     if not 0 < options.run_timeout_seconds < float('inf'):
@@ -251,13 +259,15 @@ async def run_harness(options: HarnessOptions, payload: str | None = None, *, st
         raise ValueError('Configure all three modes')
     for mode in Mode:
         config = options.modes[mode]
+        if config.history_turns is not None and (type(config.history_turns) is not int or config.history_turns < 1):
+            raise ValueError('Invalid mode history_turns')
         names = [tool['name'] for tool in config.tools]
         native = mode == Mode.INTERRUPT and options.native_interrupt is not None
         if native and options.interrupts is None:
             raise ValueError('Native tick control requires an enabled interrupt manager')
         if not config.prompt.strip() or (not native and not callable(getattr(config.model, 'complete', None))):
             raise ValueError('Every mode requires its own prompt and model')
-        if len(set(names)) != len(names) or 'switch_mode' in names or (names and not config.execute):
+        if len(set(names)) != len(names) or set(names) & {'switch_mode', 'activate_think'} or (names and not config.execute):
             raise ValueError('Invalid mode tool registry or missing executor')
     runtime = state or HarnessState()
     manager = options.interrupts
@@ -324,17 +334,43 @@ def reenter_session(session, delivered, payload):
     session.entry_payload = payload
 
 
+def assigned_skills(entry, sessions):
+    """A new Thinking assignment replaces Task's guides. Interrupt resumes the same assignment."""
+    if (entry.source, entry.target) != (Mode.THINKING, Mode.TASK):
+        return None
+    try:
+        contract = json.loads(entry.payload)
+    except (TypeError, ValueError):
+        return {}  # Free-text task assignments have no guide references.
+    refs = contract.get('skill_refs') if isinstance(contract, dict) else None
+    if not refs:
+        return {}
+    from .game_skills import canonical_guide, guides, read_guide
+    refs = dict.fromkeys(canonical_guide(name) for name in refs)
+    known = sessions[Mode.THINKING].loaded_skills
+    catalog = guides()
+    return {name: known[name] if name in known else read_guide(name, catalog) for name in refs}
+
+
+def enter_session(sessions, entry, messages, skills):
+    if entry.target in sessions and entry.target != Mode.INTERRUPT:
+        reenter_session(sessions[entry.target], messages, entry.payload)
+    else:
+        sessions[entry.target] = Session(messages, entry_payload=entry.payload)
+    if skills is not None:
+        sessions[entry.target].loaded_skills = skills
+
+
 async def controller_switch(options, runtime, source, target, payload, reason, turn):
     """Commit a controller transition without an invented assistant sample."""
     if target == Mode.TASK:
         from .task_conditions import normalize_task_payload
         payload=await asyncio.to_thread(normalize_task_payload,payload)
-    entry = options.prepare_entry(Entry(source, target, payload), reason)
+    entry = Entry(source, target, payload)
+    skills = assigned_skills(entry, runtime.sessions)
+    entry = options.prepare_entry(entry, reason)
     delivered = entry_messages(options.modes[target], entry)
-    if target in runtime.sessions and target != Mode.INTERRUPT:
-        reenter_session(runtime.sessions[target], delivered, entry.payload)
-    else:
-        runtime.sessions[target] = Session(delivered, entry_payload=entry.payload)
+    enter_session(runtime.sessions, entry, delivered, skills)
     runtime.mode, runtime.switches, runtime.turns = target, runtime.switches+1, turn+1
     runtime.pending_request = None
     if options.task_boundary: await options.task_boundary(turn, source, target)
@@ -387,6 +423,9 @@ async def _run(options, payload, runtime, handoffs):
             manager.finish(target)
             continue
         tools = [*config.tools, config.switch_schema or switch_tool(mode)]
+        activated = mode == Mode.THINKING and runtime.think_on_turn == turn
+        if mode == Mode.THINKING and not activated:
+            tools.append(ACTIVATE_THINK)
         saved = runtime.pending_request
         state = saved['observation'] if saved else await config.observe() if config.observe else None
         if options.progress and not saved:
@@ -395,8 +434,13 @@ async def _run(options, payload, runtime, handoffs):
                 options.log('global_reward', copy.deepcopy(global_progress))
         session.memory.observe(state)
         await checkpoint()
-        retained = [compact_turn(batch, fresh_observation=bool(config.observe)) for batch in session.history[-options.history_turns:]]
+        history_turns = config.history_turns if config.history_turns is not None else options.history_turns
+        retained = [compact_turn(batch, fresh_observation=bool(config.observe)) for batch in session.history[-history_turns:]]
         context_reserve = options.context_reserve_chars if mode != Mode.INTERRUPT else 0
+        skill_messages = []
+        if session.loaded_skills:
+            skill_messages.append(dict(role='user', content=json.dumps(
+                dict(kind='loaded_skills', guides=session.loaded_skills), ensure_ascii=False, separators=(',', ':'))))
         fitted = False
         for facts in session.memory.views():
             observation = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
@@ -405,14 +449,88 @@ async def _run(options, payload, runtime, handoffs):
             if facts: observation['memory'] = facts
             fresh = [] if not observation else [{'role': 'user', 'content': json.dumps(observation, ensure_ascii=False, separators=(',', ':'))}]
             while True:
-                messages = [{'role': 'system', 'content': config.prompt}, *session.initial,
+                messages = [{'role': 'system', 'content': config.prompt}, *session.initial, *skill_messages,
                             *[m for batch in retained for m in batch], *session.pending, *fresh]
-                if len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False)) <= options.max_context_chars - context_reserve:
+                if (options.max_context_chars is None or
+                        len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False))
+                        <= options.max_context_chars - context_reserve):
                     fitted = True
                     break
                 if not retained: break
                 retained = retained[1:]
             if fitted: break
+        if not fitted and options.max_context_chars is not None:
+            # Graceful fallback: trim oversized pending tool outputs, slim non-essential observation bulk,
+            # and slim redundant embedded observations inside session.initial (e.g. interrupt_return payloads).
+            budget = options.max_context_chars - context_reserve
+
+            def _slim_obs_dict(obs_obj):
+                if not isinstance(obs_obj, dict):
+                    return obs_obj
+                slim = dict(obs_obj)
+                slim.pop('local_map', None)
+                slim.pop('nearby_blocks', None)
+                if isinstance(slim.get('nearby_entities'), list):
+                    slim['nearby_entities'] = slim['nearby_entities'][:6]
+                return slim
+
+            def _slim_initial(msgs, drop_stale_obs=False):
+                out = []
+                for msg in msgs:
+                    m = copy.deepcopy(msg)
+                    content = m.get('content')
+                    if isinstance(content, str) and len(content) > 1200:
+                        try:
+                            parsed = json.loads(content)
+                        except (ValueError, TypeError):
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            if isinstance(parsed.get('observation'), dict):
+                                if drop_stale_obs and parsed.get('kind') == 'interrupt_return':
+                                    parsed.pop('observation', None)
+                                else:
+                                    parsed['observation'] = _slim_obs_dict(parsed['observation'])
+                            if isinstance(parsed.get('payload'), str):
+                                try:
+                                    inner = json.loads(parsed['payload'])
+                                except (ValueError, TypeError):
+                                    inner = None
+                                if isinstance(inner, dict) and isinstance(inner.get('observation'), dict):
+                                    if drop_stale_obs and inner.get('kind') == 'interrupt_return':
+                                        inner.pop('observation', None)
+                                    else:
+                                        inner['observation'] = _slim_obs_dict(inner['observation'])
+                                    parsed['payload'] = json.dumps(inner, ensure_ascii=False, separators=(',', ':'))
+                            m['content'] = json.dumps(parsed, ensure_ascii=False, separators=(',', ':'))
+                    out.append(m)
+                return out
+
+            trimmed_pending = []
+            for msg in session.pending:
+                m = copy.deepcopy(msg)
+                content = m.get('content')
+                if isinstance(content, str) and len(content) > 1800:
+                    m['content'] = content[:1600] + '...[truncated]'
+                trimmed_pending.append(m)
+            obs_slim = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
+            if isinstance(obs_slim.get('state'), dict):
+                obs_slim['state'] = _slim_obs_dict(obs_slim['state'])
+            if handoffs and handoffs.frame:
+                obs_slim['interrupt'] = clean(handoffs.active_context())
+            if global_progress is not None:
+                obs_slim['global_progress'] = clean(global_progress)
+            fresh_slim = [] if not obs_slim else [{'role': 'user', 'content': json.dumps(obs_slim, ensure_ascii=False, separators=(',', ':'))}]
+
+            candidates_msgs = [
+                [{'role': 'system', 'content': config.prompt}, *session.initial, *skill_messages, *trimmed_pending, *fresh_slim],
+                [{'role': 'system', 'content': config.prompt}, *_slim_initial(session.initial, drop_stale_obs=False), *skill_messages, *trimmed_pending, *fresh_slim],
+                [{'role': 'system', 'content': config.prompt}, *_slim_initial(session.initial, drop_stale_obs=True), *trimmed_pending[-2:], *fresh_slim],
+            ]
+            for cand in candidates_msgs:
+                if len(json.dumps({'messages': cand, 'tools': tools}, ensure_ascii=False)) <= budget:
+                    messages = cand
+                    fitted = True
+                    break
         if not fitted:
             raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
         if saved:
@@ -440,7 +558,8 @@ async def _run(options, payload, runtime, handoffs):
             options.log('harness_model_request', {'mode': mode.value, 'turn': turn,
                         'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools),
                         **({'coordinate_space': 'world', 'coordinate_version': COORDINATE_VERSION} if options.coordinate_binding else {})})
-            return await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
+            with thinking_request(activated if mode == Mode.THINKING else None):
+                return await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
         try:
             reply = await manager.guard(generate, mode=mode, phase='generation') if manager else await generate()
         except InterruptRequested as interruption:
@@ -499,6 +618,9 @@ async def _run(options, payload, runtime, handoffs):
         calls = validate_message(reply.get('message'))
         if not calls:
             if mode != Mode.TASK:
+                if mode == Mode.THINKING:
+                    accept = getattr(config.model, 'accept', None)
+                    if accept: accept()
                 feedback = {'kind': 'mode_output_error', 'code': 'mode_action_required',
                             'message': f'{mode.value} mode cannot finish the harness with plain text.',
                             'hint': 'Call switch_mode with one complete native function call and a self-contained payload.'}
@@ -545,9 +667,10 @@ async def _run(options, payload, runtime, handoffs):
         if global_progress is not None: history_observation['global_progress'] = clean(global_progress)
         history_fresh = [] if not config.observe else [{'role':'user','content':json.dumps(history_observation,ensure_ascii=False)}]
         batch = [*session.pending, *history_fresh, assistant]
-        entry = target_messages = None
+        entry = target_messages = skills = None
         interruption = None
         action_started = False
+        expired_before_dispatch = False
         for call in calls:
             args = None
             try:
@@ -570,7 +693,12 @@ async def _run(options, payload, runtime, handoffs):
                     raise HarnessError('invalid_arguments', 'Arguments must be valid finite JSON') from error
                 if not isinstance(args, dict):
                     raise HarnessError('invalid_arguments', 'Function arguments must be an object')
-                if call['function']['name'] == 'switch_mode':
+                if call['function']['name'] == 'activate_think':
+                    if args:
+                        raise HarnessError('invalid_arguments', 'activate_think takes no arguments')
+                    runtime.think_on_turn = turn + 1
+                    result = activation_result(call['id'])
+                elif call['function']['name'] == 'switch_mode':
                     payload_chars = call.get('_coordinate_frame', {}).get('payload_chars')
                     payload = args.get('payload')
                     if isinstance(payload, dict):
@@ -609,7 +737,9 @@ async def _run(options, payload, runtime, handoffs):
                         if manager and manager.check(mode):
                             await manager._stop()
                             raise InterruptRequested('dispatch')
-                    candidate = options.prepare_entry(Entry(mode, target, payload), reflex[0] if reflex else 'model_handoff')
+                    candidate = Entry(mode, target, payload)
+                    skills = assigned_skills(candidate, sessions)
+                    candidate = options.prepare_entry(candidate, reflex[0] if reflex else 'model_handoff')
                     try: rendered = entry_messages(options.modes[target], candidate)
                     except Exception:
                         if handoffs and target == Mode.INTERRUPT: handoffs.abort_entry()
@@ -618,6 +748,9 @@ async def _run(options, payload, runtime, handoffs):
                     result = {'call_id': call['id'], 'tool': 'switch_mode', 'status': 'succeeded',
                               'data': {'from': mode.value, 'to': target.value, 'delivered': True}}
                 else:
+                    if mode == Mode.TASK and options.task_time_expired and options.task_time_expired():
+                        expired_before_dispatch = True
+                        break
                     execute = lambda: config.execute(copy.deepcopy(call), args)
                     accept = None if reflex else getattr(config.model, 'accept', None)
                     if manager:
@@ -647,12 +780,28 @@ async def _run(options, payload, runtime, handoffs):
             if binding:
                 result['_coordinate_dimension'] = binding['dimension']
             session.memory.record(result, args if 'args' in locals() else None)
-            batch.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
+            history_result = result
+            if mode == Mode.THINKING and result['tool'] == 'read_skill' and result['status'] == 'succeeded':
+                guide = result['data']['result']
+                if 'text' in guide:
+                    from .game_skills import canonical_guide
+                    session.loaded_skills[canonical_guide(guide['guide'])] = guide['text']
+                    history_result = {**result, 'data': {'result': {'guide': guide['guide']}}}
+            batch.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(history_result, ensure_ascii=False)})
             if reflex and result['status'] != 'succeeded':
                 handoffs.frame['reflex_failures'] = handoffs.frame.get('reflex_failures', 0) + 1
             options.log('harness_tool_result', {'mode': mode.value, 'turn': turn, **origin, 'result': copy.deepcopy(result)})
+        if expired_before_dispatch:
+            discard = getattr(config.model, 'discard', None)
+            if discard: discard()
+            options.log('task_dispatch_expired', dict(turn=turn, call_id=call['id'],
+                response_id=reply.get('response_id'), eligible_for_update=False))
+            await controller_switch(options, runtime, mode, Mode.THINKING, None, 'task_budget_expired', turn)
+            machine.switch(Mode.THINKING)
+            switches = runtime.switches
+            continue
         session.pending = []
-        session.history = [*session.history, batch][-options.history_turns:]
+        session.history = [*session.history, batch][-history_turns:]
         accept = None if reflex else getattr(config.model, 'accept', None)
         if accept: accept()
         if interruption:
@@ -662,10 +811,7 @@ async def _run(options, payload, runtime, handoffs):
                 await options.settled_action(runtime)
             continue
         if entry:
-            if entry.target in sessions and entry.target != Mode.INTERRUPT:
-                reenter_session(sessions[entry.target], target_messages, entry.payload)
-            else:
-                sessions[entry.target] = Session(target_messages, entry_payload=entry.payload)
+            enter_session(sessions, entry, target_messages, skills)
             machine.switch(entry.target)
             switches += 1
             runtime.mode, runtime.switches = machine.mode, switches

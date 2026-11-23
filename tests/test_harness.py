@@ -53,6 +53,101 @@ TOOL = {'name': 'local_tool', 'description': 'Test-only local tool', 'parameters
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guides_are_pinned_and_scoped_to_the_thinking_assignment(self):
+        from harness.game_skills import READ_SKILL, execute_game_skill, guides
+        from harness.runner import HarnessState
+
+        catalog = guides()
+        read_name, assigned_name = 'early_tools', 'mining'
+        plan = dict(overall_goal='Mine iron', subgoal='Open a passage', dimension='overworld')
+        planning = iter([
+            reply(call('read', 'read_skill', dict(guide=read_name))),
+            switch('unknown', 'task', dict(plan, skill_refs=['missing'])),
+            switch('assign', 'task', dict(plan, skill_refs=['iron_mining', 'mining_survey', 'cave_passage', assigned_name])),
+            switch('empty', 'task', dict(plan, skill_refs=[])),
+            switch('reassign', 'task', dict(plan, skill_refs=[read_name])),
+            switch('omit', 'task', plan),
+        ])
+        actions = iter([switch('defend', 'interrupt'), switch('done1', 'thinking'),
+                        switch('done2', 'thinking'), switch('done3', 'thinking'), reply()])
+
+        async def planner(*_):
+            return next(planning)
+
+        async def task(*_):
+            return next(actions)
+
+        async def resume(*_):
+            return switch('resume', 'task')
+
+        async def execute(call, args):
+            value = await execute_game_skill(None, 'read_skill', args)
+            return dict(call_id=call['id'], tool='read_skill', status='succeeded', data=dict(result=value))
+
+        cfg = options(thinking=ModelDouble(planner), task=ModelDouble(task), interrupt=ModelDouble(resume))
+        cfg.initial_mode = Mode.THINKING
+        cfg.history_turns = 1
+        cfg.modes[Mode.THINKING].tools = [READ_SKILL]
+        cfg.modes[Mode.THINKING].execute = execute
+        state = HarnessState()
+        cfg.max_turns = 4
+        await run_harness(cfg, state=state)
+        self.assertEqual(state.mode, Mode.INTERRUPT)
+        state = HarnessState.restore(json.loads(json.dumps(state.snapshot())))
+        cfg.max_turns = 20
+        await run_harness(cfg, state=state)
+
+        def verify(request, name):
+            messages, _ = request
+            blocks = [json.loads(m['content']) for m in messages if m['role'] == 'user']
+            bodies = [b['guides'] for b in blocks if b.get('kind') == 'loaded_skills']
+            expected = [{name: catalog[name].read_text().strip()}] if name else []
+            self.assertEqual(bodies, expected)
+            for guide in (read_name, assigned_name):
+                encoded = json.dumps(catalog[guide].read_text().strip())[1:-1]
+                self.assertEqual(sum(m['content'].count(encoded) for m in messages if m.get('content')),
+                                 int(guide == name))
+
+        planning_requests = cfg.modes[Mode.THINKING].model.requests
+        verify(planning_requests[0], None)
+        for request in planning_requests[1:]:
+            verify(request, read_name)
+        self.assertIn('unknown_guide', str(planning_requests[2][0]))
+        task_requests = cfg.modes[Mode.TASK].model.requests
+        self.assertEqual(len(task_requests), 5)
+        for request, name in zip(task_requests, [assigned_name, assigned_name, None, read_name, None]):
+            verify(request, name)
+        verify(cfg.modes[Mode.INTERRUPT].model.requests[0], None)
+
+    async def test_activate_think_one_turn_and_resume(self):
+        from harness.runner import HarnessState
+        from harness.thinking_gate import follows_activation, reasoning_enabled
+
+        observed = []
+        async def planner(messages, tools):
+            enabled = reasoning_enabled()
+            observed.append((enabled, 'activate_think' in [t['name'] for t in tools]))
+            if len(observed) == 1:
+                return reply(call('bad', 'activate_think', {'unknown': True}))
+            if len(observed) == 2:
+                return reply(call('activate', 'activate_think', {}))
+            if enabled:
+                self.assertTrue(follows_activation(messages))
+                raise HarnessError('generation_token_limit', 'truncated')
+            return switch('handoff', 'task', 'obtain wood')
+
+        settings = options(thinking=ModelDouble(planner))
+        settings.initial_mode = Mode.THINKING
+        state = HarnessState()
+        settings.max_turns = 2
+        await run_harness(settings, state=state)
+        state = HarnessState.restore(json.loads(json.dumps(state.snapshot())))
+        settings.max_turns = 5
+        await run_harness(settings, state=state)
+        self.assertEqual(observed, [(False, True), (False, True), (True, False), (False, True)])
+        self.assertIsNone(reasoning_enabled())
+        self.assertNotIn('activate_think', [t['name'] for t in settings.modes[Mode.TASK].model.requests[0][1]])
+
     async def test_collection_feedback_fits_with_previous_tool_turn(self):
         from harness.game_tools import BY_NAME
         from harness.model_coordinates import model_request
@@ -101,7 +196,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
                 config = options(task=ModelDouble(model))
                 config.max_context_chars = 60_000
-                config.history_turns = 2
+                config.history_turns = 1
+                config.modes[Mode.TASK].history_turns = 2
                 config.log = lambda kind, data: events.append((kind, data))
                 config.modes[Mode.TASK].tools = [BY_NAME[name] for name in ('find_blocks', 'collect_blocks')]
                 config.modes[Mode.TASK].execute = execute
@@ -574,6 +670,23 @@ class GameBridgeTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('httpx'), 'Install environments/harness-requirements.lock for HTTP transport tests')
 class HttpModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_activate_think_overrides_http_template_for_one_request(self):
+        import httpx
+        seen = []
+        def handle(request):
+            body = json.loads(request.content)
+            seen.append(body['chat_template_kwargs']['enable_thinking'])
+            response = reply(call('start', 'activate_think', {})) if len(seen) == 1 else reply()
+            return httpx.Response(200, json={'choices': [{'message': response['message']}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            model = ChatModel(dict(endpoint_env='E', model_env='M', api_key_env='K', cancellation='client',
+                                   timeout_ms=500, max_completion_tokens=64, enable_thinking=True), {'E': 'http://local.test', 'M': 'qwen'}, client)
+            settings = options(thinking=model)
+            settings.initial_mode = Mode.THINKING
+            settings.max_turns = 3
+            await run_harness(settings)
+        self.assertEqual(seen, [False, True, False])
+
     async def test_three_http_profiles_receive_only_their_mode_context(self):
         import httpx
         config, _, _, _, _ = read_config(ROOT/'configs/harness/example.json')
@@ -616,6 +729,81 @@ class HttpModelTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BugfixRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_task_tool_deadline_is_checked_after_generation_before_admission(self):
+        from harness.runner import HarnessState
+        from harness.task_controller import TaskBudgetController, TaskBudgetModel
+        from unittest.mock import patch
+
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                now = [0.]
+                executed, events = [], []
+                async def generate(*_):
+                    now[0] = 1. if expired else .9
+                    return reply(call('gather', 'local_tool', {}))
+                async def execute(tool_call, args):
+                    executed.append(tool_call['id'])
+                    now[0] = 3.
+                    return dict(call_id=tool_call['id'], tool='local_tool', status='succeeded')
+                controller = TaskBudgetController(default_max_decisions=1, default_max_seconds=1)
+                model = TaskBudgetModel(ModelDouble(generate), controller)
+                config = options(task=model)
+                config.max_turns = 1
+                config.prepare_entry = controller.prepare_entry
+                config.modes[Mode.TASK].tools = [TOOL]
+                config.modes[Mode.TASK].execute = execute
+                config.task_time_expired = controller.time_expired
+                config.log = lambda kind, data: events.append((kind, data))
+                state = HarnessState()
+                with patch('harness.task_controller.time', type('Clock', (), {'monotonic': lambda: now[0]})):
+                    task = controller.start_task('{}')
+                    await run_harness(config, state=state)
+                self.assertEqual(executed, [] if expired else ['gather'])
+                self.assertEqual(task['decisions'], int(not expired))
+                self.assertEqual(state.mode, Mode.THINKING if expired else Mode.TASK)
+                if expired:
+                    transitions = [d for k, d in events if k == 'harness_transition']
+                    self.assertEqual(transitions[-1]['reason'], 'task_budget_expired')
+                    self.assertFalse(any(k == 'harness_tool_result' for k, d in events))
+                else:
+                    self.assertTrue(any(k == 'harness_tool_result' for k, d in events))
+
+    async def test_plain_thinking_reply_is_accepted_before_retry_feedback(self):
+        events = []
+        responses = iter((reply(), reply(call('next', 'activate_think', {}))))
+
+        async def planner(*_):
+            return next(responses)
+
+        class RecordedPlanner(ModelDouble):
+            def accept(self):
+                events.append(('accepted', len(self.requests)))
+
+        model = RecordedPlanner(planner)
+        config = options(thinking=model)
+        config.initial_mode, config.max_turns = Mode.THINKING, 2
+        def log(kind, data):
+            if kind == 'harness_model_output_error':
+                events.append((data['error']['code'], data['turn']))
+        config.log = log
+        await run_harness(config)
+        self.assertEqual(events, [('accepted', 1), ('mode_action_required', 0), ('accepted', 2)])
+
+    def test_recording_requires_checkpoint_version_and_accepts_explicit_zero(self):
+        settings = dict(endpoint_env='E', model_env='M', api_key_env='K', timeout_ms=500,
+                        max_completion_tokens=64)
+        env = {'E': 'http://test/completions', 'M': 'test'}
+        model = ChatModel(settings, env)
+        with self.assertRaisesRegex(ValueError, 'BEHAVIOR_VERSION'):
+            model.ppo_trace = Path('task')
+        self.assertIsNone(model.ppo_trace)
+        with tempfile.TemporaryDirectory() as directory:
+            model = ChatModel(settings, {**env, 'BEHAVIOR_VERSION': '0'})
+            model.ppo_trace = Path(directory)/'task'
+            model._record_behavior(dict(id='base', prompt_token_ids=[4], choices=[dict(token_ids=[7],
+                logprobs=dict(content=[dict(token='token_id:7', logprob=-.4)]), finish_reason='stop')]))
+            self.assertEqual(json.loads(model.ppo_trace.with_suffix('.behavior.jsonl').read_text())['policy_version'], 0)
+
     @unittest.skipUnless(importlib.util.find_spec('httpx'), 'HTTP client tests require httpx')
     async def test_recorded_model_accepts_each_admitted_response_once(self):
         import httpx
@@ -629,7 +817,7 @@ class BugfixRegressionTests(unittest.IsolatedAsyncioTestCase):
             trace = Path(directory)/'task'
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
                 model = ChatModel(dict(endpoint_env='E', model_env='M', api_key_env='K', timeout_ms=500,
-                                       max_completion_tokens=64), {'E':'http://test/completions', 'M':'test'}, client)
+                                       max_completion_tokens=64), {'E':'http://test/completions', 'M':'test', 'BEHAVIOR_VERSION':'17'}, client)
                 model.ppo_trace = trace
                 await model.complete([], [])
                 model.discard()
@@ -639,6 +827,7 @@ class BugfixRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(body['return_token_ids'] and body['logprobs'] for body in requests))
             behavior = [json.loads(line) for line in trace.with_suffix('.behavior.jsonl').read_text().splitlines()]
             self.assertEqual([row['response_id'] for row in behavior], ['r1', 'r2'])
+            self.assertEqual([row['policy_version'] for row in behavior], [17, 17])
             self.assertEqual(behavior[1]['behavior_logprobs'], [-0.4])
             self.assertEqual(json.loads(trace.with_suffix('.accepted.jsonl').read_text())['response_id'], 'r2')
 
@@ -726,7 +915,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(set(prompts), set(Mode))
         self.assertTrue(set(config['modes']['task']['tools']) <= {tool['name'] for tool in specs})
         self.assertEqual(environment, ROOT/'configs/text-smoke.json')
-        self.assertEqual(config['modes']['thinking']['tools'], ['query_recipe'])
+        self.assertEqual(config['modes']['thinking']['tools'], ['read_skill', 'query_recipe'])
         self.assertIn('query_recipe', config['modes']['task']['tools'])
         for mode in ('task', 'interrupt'):
             self.assertIn('use_item', config['modes'][mode]['tools'])
@@ -765,5 +954,33 @@ class MemoryIsolationTests(unittest.IsolatedAsyncioTestCase):
         opts.modes[Mode.TASK].observe = lambda: asyncio.sleep(0, result={'health': 20})
         result = await run_harness(opts)
         self.assertEqual(result['switches'], 2)
+
+
+    async def test_interrupt_return_observation_slimmed_under_tight_context_budget(self):
+        seen_initial = []
+        async def task(messages, _):
+            seen_initial.append(messages[1]['content'])
+            return reply()
+        heavy_obs = {
+            'health': 20,
+            'local_map': 'X' * 3500,
+            'nearby_blocks': [{'name': 'stone', 'pos': [i, 16, 0]} for i in range(80)],
+            'nearby_entities': [{'name': 'zombie', 'id': i} for i in range(20)],
+        }
+        interrupt_return = json.dumps({
+            'kind': 'interrupt_return',
+            'interrupt_id': 1,
+            'reason': 'requested_return',
+            'source': 'task',
+            'task': {'contract': 'smelt iron gear'},
+            'observation': heavy_obs,
+        })
+        opts = options(task=ModelDouble(task), initial=Mode.TASK, payload=interrupt_return)
+        opts.max_context_chars = 2600
+        opts.modes[Mode.TASK].observe = lambda: asyncio.sleep(0, result={'health': 18, 'local_map': 'Y' * 2000})
+        result = await run_harness(opts)
+        self.assertEqual(result['turns'], 1)
+        self.assertEqual(len(seen_initial), 1)
+        self.assertNotIn('X' * 100, seen_initial[0])
 
 if __name__ == '__main__': unittest.main()

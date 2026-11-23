@@ -1,0 +1,12 @@
+{
+  "port_9b": 19611,
+  "port_4b": 19612,
+  "gpu_mem_9b": 0.55,
+  "gpu_mem_4b": 0.35,
+  "max_model_len": 16384,
+  "max_num_seqs": 4,
+  "max_num_batched_tokens": 4096,
+  "critic_lr": 0.0003,
+  "kl_beta": 0.04,
+  "stages": ["22-thinking", "23-task", "24-thinking", "25-task"]
+}

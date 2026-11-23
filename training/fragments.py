@@ -14,7 +14,7 @@ from harness.runner import ControllerTransition, Entry, HarnessError, HarnessSta
 from training.policy import ContextBudgetError, model_operation
 from harness.coordinates import COORDINATE_VERSION, coordinate_contract
 from harness.model_coordinates import model_request, resolve_model_message
-from harness.task_conditions import assess_conditions, payload_conditions
+from harness.task_conditions import assess_conditions, payload_conditions, task_return_note
 from harness.runtime_hints import RuntimeHints, CONTEXT_CHARS
 from harness.presentation import compact_messages
 from .interface import model_tools
@@ -23,16 +23,6 @@ from .reward_evidence import boundary_progress
 
 
 TASK_RETURN_VERSION = 'current-state-task-return-v2'
-
-
-def task_return_note(payload):
-    try:
-        value = json.loads(payload)
-    except (ValueError, TypeError):
-        return None
-    if isinstance(value, dict) and isinstance(value.get('note'), str):
-        return value['note'].strip() or None
-    return None
 
 
 def forced_task_return(tasks):
@@ -278,6 +268,11 @@ class TaskLifecycle:
         return (task['decisions'] >= task['max_decisions'] or
                 self.clock.now() - task['started_game_seconds'] >= task['max_seconds'])
 
+    def time_expired(self):
+        task = self.current
+        return bool(task and task['status'] == 'active' and
+                    self.clock.now() - task['started_game_seconds'] >= task['max_seconds'])
+
     def expired(self):
         task = self.current
         return bool(task and task['status'] == 'active' and self.budget_exhausted(task))
@@ -382,6 +377,7 @@ class FragmentCollector:
                                    runtime_hints=options.runtime_hints, log=options.log)
         if self.tasks.hints.enabled: options.context_reserve_chars = CONTEXT_CHARS
         options.prepare_entry = self.tasks.prepare_entry
+        options.task_time_expired = self.tasks.time_expired
         self.runtime = HarnessState()
         self.stop, self.pause = stop or (lambda: None), pause
         self.generation_budget = generation_budget or (lambda: 110)

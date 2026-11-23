@@ -1,0 +1,11 @@
+{
+  "name": "default-survival-progression",
+  "description": "Portable multi-scenario curriculum chaining iron_pickaxe -> food -> iron_armor -> navigation -> diamond. Pass --thinking-parent and --task-parent (or set initial_parents in a local copy) at launch.",
+  "steps": [
+    {"id": "01-iron_pickaxe", "course": "iron_pickaxe"},
+    {"id": "02-food", "course": "food"},
+    {"id": "03-iron_armor", "course": "iron_armor"},
+    {"id": "04-navigation", "course": "navigation"},
+    {"id": "05-diamond", "course": "diamond"}
+  ]
+}

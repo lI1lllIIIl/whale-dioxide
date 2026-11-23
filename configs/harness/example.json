@@ -17,7 +17,7 @@
       "model": { "endpoint_env": "AIMC_THINKING_ENDPOINT", "model_env": "AIMC_THINKING_MODEL", "api_key_env": "AIMC_THINKING_API_KEY", "timeout_ms": 120000, "max_completion_tokens": 2048 },
       "prompt_file": "prompts/thinking.txt",
       "observe": true,
-      "tools": ["query_recipe"]
+      "tools": ["read_skill", "query_recipe"]
     },
     "interrupt": {
       "model": { "endpoint_env": "AIMC_INTERRUPT_ENDPOINT", "model_env": "AIMC_INTERRUPT_MODEL", "api_key_env": "AIMC_INTERRUPT_API_KEY", "timeout_ms": 120000, "max_completion_tokens": 512 },

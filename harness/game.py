@@ -283,6 +283,12 @@ class GameClient:
             return {'observation': await self._observe()}
         if method == 'observe':
             return await self._observe()
+        if method == 'inventory':
+            return await self._request('GET', '/inventory')
+        if method == 'location':
+            status = await self._request('GET', '/status')
+            return dict(position=point(status['pos']), dimension=status['dimension'],
+                        on_ground=status['on_ground'], alive=status['alive'])
         if method == 'progress':
             return await self._progress(**arguments)
         if method == 'step':
@@ -301,7 +307,7 @@ class GameClient:
                 try:
                     return await self._dispatch(method, arguments)
                 except TransportError as error:
-                    if error.code != 'not_connected' or not self.connected or method not in ('observe', 'progress', 'step'):
+                    if error.code != 'not_connected' or not self.connected or method not in ('observe', 'inventory', 'location', 'progress', 'step'):
                         raise
                     # The HTTP event stream survives a Minecraft disconnect.
                     # Reconnect once without resetting advancement/death credit.
@@ -316,7 +322,7 @@ class GameClient:
                             started_at=stamped(), elapsed_ms=0)
                     return await self._dispatch(method, arguments)
             except BaseException as error:
-                if isinstance(error, asyncio.CancelledError) and method in ('observe', 'progress', 'spec'):
+                if isinstance(error, asyncio.CancelledError) and method in ('observe', 'inventory', 'location', 'progress', 'spec'):
                     # Cancelling a read at a rollout deadline must not destroy
                     # the service needed for final observation/progress polls.
                     raise
