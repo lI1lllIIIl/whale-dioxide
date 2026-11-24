@@ -754,6 +754,10 @@ function createMovements(bot, { parkour = true, sprint = true } = {}) {
       if (blocksByName[name]) m.blocksToAvoid.add(blocksByName[name].id)
     }
   }
+  const getNeighbors = m.getNeighbors.bind(m)
+  m.getNeighbors = node => getNeighbors(node).filter(
+    next => !entersDeepWater(bot, new Vec3(node.x, node.y, node.z), new Vec3(next.x, next.y, next.z))
+  )
   return m
 }
 
@@ -868,6 +872,10 @@ async function alignToPoint(s, aimX, aimZ, { tol = 0.15, maxMs = 600, stopWhen =
       if (d <= tol) break
       if (d < bestDist - 0.01) { bestDist = d; staleTicks = 0 }
       else if (++staleTicks >= 4) break
+      const target = new Vec3(aimX, p.y, aimZ)
+      if (entersDeepWater(bot, p, target)) {
+        fail('deep_water', 'Cannot step into water more than one block deep', { position: fmt(target.floored()) })
+      }
       bot.look(Math.atan2(-dx, -dz), 0, true)
       bot.setControlState('forward', true)
       bot.setControlState('sprint', false)
@@ -1211,6 +1219,24 @@ const isWaterBlock = blk => {
   if (blk.name === 'water' || blk.name === 'bubble_column' || WATER_PLANTS.has(blk.name)) return true
   try { return !!(blk.getProperties && blk.getProperties().waterlogged) } catch { return false }
 }
+function deepWaterFooting(bot, position) {
+  const feet = position.floored()
+  const at = bot.blockAt(feet)
+  const below = bot.blockAt(feet.offset(0, -1, 0))
+  if (isWaterBlock(at)) {
+    return isWaterBlock(below) || isWaterBlock(bot.blockAt(feet.offset(0, 1, 0)))
+  }
+  // An air cell immediately above deep water has no dry support. A bridge
+  // block beneath the feet, including a solid waterlogged block, has support.
+  return at?.boundingBox === 'empty' && below?.boundingBox === 'empty' &&
+    isWaterBlock(below) && isWaterBlock(bot.blockAt(feet.offset(0, -2, 0)))
+}
+
+function entersDeepWater(bot, from, to) {
+  return deepWaterFooting(bot, to) &&
+    (Math.floor(to.y) < Math.floor(from.y) || !deepWaterFooting(bot, from))
+}
+
 // 一次"用一下手上物品"里可以投掷的东西
 const THROWABLE = new Set(['ender_pearl', 'ender_eye', 'snowball', 'egg', 'wind_charge', 'splash_potion', 'lingering_potion', 'firework_rocket', 'experience_bottle'])
 // 放下后变成实体的物品（船、矿车）

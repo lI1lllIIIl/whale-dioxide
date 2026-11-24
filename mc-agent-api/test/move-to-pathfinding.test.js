@@ -221,3 +221,33 @@ test('createMovements avoids hazardous blocks like cactus, sweet_berry_bush, mag
   assert.equal(m.allow1by1towers, false)
   assert.deepEqual(m.scafoldingBlocks, [])
 })
+
+test('shared pathfinder keeps shallow footing and bridges available while rejecting deep water', () => {
+  const bot = mockBot()
+  const Block = require('prismarine-block')('1.21.11')
+  const water = new Set()
+  let bridge = false
+  bot.blockAt = position => {
+    const p = position.floored()
+    const isChannel = p.x === 1 && p.z === 0
+    const name = isChannel && bridge && p.y === 64 ? 'stone'
+      : isChannel && water.has(p.y) ? 'water'
+        : p.y <= 63 ? 'stone' : 'air'
+    const block = Block.fromStateId(mcData.blocksByName[name].defaultState, 0)
+    block.position = p
+    return block
+  }
+  const m = createMovements(bot, { parkour: false })
+  const node = (x, y, z) => ({ x, y, z, remainingBlocks: 0 })
+  const canStep = (from, x, y, z) => m.getNeighbors(from).some(p => p.x === x && p.y === y && p.z === z)
+
+  water.add(64)
+  assert.equal(canStep(node(0, 64, 0), 1, 64, 0), true, 'one water block above a solid floor')
+  water.add(63)
+  assert.equal(canStep(node(0, 64, 0), 1, 64, 0), false, 'surface of a two-block water column')
+  assert.equal(canStep(node(1, 64, 0), 0, 64, 0), true, 'leave water for confirmed dry ground')
+  assert.equal(canStep(node(0, 65, 0), 1, 64, 0), false, 'drop from above into deep water')
+
+  bridge = true
+  assert.equal(canStep(node(0, 64, 0), 1, 65, 0), true, 'dry bridge over the same channel')
+})
