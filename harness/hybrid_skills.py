@@ -623,24 +623,31 @@ class HybridSkillExecutor:
             ok_t, found_t, _ = await self._substep(ctx, 'find_blocks', {'block': tname, 'radius': min_spacing, 'limit': 1}, record_step=False)
             if ok_t and isinstance(found_t, list) and found_t:
                 return False
-        if place_pos is None:
+        if place_pos is not None:
+            candidates = [place_pos]
+        else:
             px, py, pz = int(math.floor(float(cur['x']))), cur_y, int(math.floor(float(cur['z'])))
-            place_pos = (px, py, pz)
-        tx, ty, tz = place_pos
-        ok_air, info_air, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
-        if not (ok_air and isinstance(info_air, dict) and str(info_air.get('name', '')) in ('air', 'cave_air', 'void_air')):
-            return False
-        ok_floor, info_floor, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
-        if not (ok_floor and isinstance(info_floor, dict) and str(info_floor.get('name', '')) not in ('air', 'cave_air', 'void_air', 'water', 'lava', 'flowing_water', 'flowing_lava')):
-            return False
-        p_ok, _, _ = await self._substep(ctx, 'place_block', {
-            'item': 'torch',
-            'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
-            'face': 'up',
-        })
-        if p_ok:
-            await self._refresh_obs(ctx)
-        return p_ok
+            # Try adjacent cells around feet first (avoids mc-agent-api blocked_by_self), then feet cell fallback.
+            candidates = [
+                (px - 1, py, pz), (px + 1, py, pz), (px, py, pz - 1), (px, py, pz + 1),
+                (px, py, pz),
+            ]
+        for tx, ty, tz in candidates:
+            ok_air, info_air, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
+            if not (ok_air and isinstance(info_air, dict) and str(info_air.get('name', '')) in ('air', 'cave_air', 'void_air')):
+                continue
+            ok_floor, info_floor, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
+            if not (ok_floor and isinstance(info_floor, dict) and str(info_floor.get('name', '')) not in ('air', 'cave_air', 'void_air', 'water', 'lava', 'flowing_water', 'flowing_lava')):
+                continue
+            p_ok, _, _ = await self._substep(ctx, 'place_block', {
+                'item': 'torch',
+                'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
+                'face': 'up',
+            })
+            if p_ok:
+                await self._refresh_obs(ctx)
+                return True
+        return False
 
     async def _ensure_crafting_table(self, ctx, *, force_local=False):
         if not force_local:
@@ -661,7 +668,18 @@ class HybridSkillExecutor:
             c_ok, _, _ = await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
             if not c_ok:
                 return False
-        p_ok, _, _ = await self._substep(ctx, 'place_nearby', {'item': 'crafting_table'})
+        p_ok, p_err, _ = await self._substep(ctx, 'place_nearby', {'item': 'crafting_table'})
+        if not p_ok and isinstance(p_err, dict) and p_err.get('code') == 'no_support':
+            cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+            for dx, dz in ((2, 0), (0, 2), (-2, 0)):
+                await self._substep(ctx, 'navigate_1321', {
+                    'position': {'x': int(round(float(cur['x']) + dx)), 'z': int(round(float(cur['z']) + dz))},
+                    'allow_partial': True, 'timeout': 3000,
+                }, record_step=False)
+                await self._refresh_obs(ctx)
+                p_ok, _, _ = await self._substep(ctx, 'place_nearby', {'item': 'crafting_table'})
+                if p_ok:
+                    break
         if p_ok:
             await self._refresh_obs(ctx)
         return p_ok
@@ -1682,7 +1700,7 @@ class HybridSkillExecutor:
                     cur_dir = res['direction']
             else:
                 code = res.get('code') if isinstance(res, dict) else None
-                if code == 'route_blocked':
+                if code in ('route_blocked', 'nothing_to_dig'):
                     cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
                     continue
                 if code == 'need_pickaxe':

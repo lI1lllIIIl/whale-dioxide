@@ -32,6 +32,7 @@ BRANCHABLE = {
     'blocked_by_self',
     'cover_unconfirmed',
     'unsafe_dig',
+    'nothing_to_dig',
 }
 
 

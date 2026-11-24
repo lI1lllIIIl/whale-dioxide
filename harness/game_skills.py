@@ -154,6 +154,8 @@ async def cut_block(game, pos, block, *, clear_falling, landing_y):
     except TransportError:
         raise
     except HarnessError as error:
+        if error.code == 'nothing_to_dig':
+            return 0
         warnings = getattr(error, 'details', {}).get('warnings', ())
         x, y, z = pos
         if not (clear_falling and error.code == 'unsafe_dig' and any(
