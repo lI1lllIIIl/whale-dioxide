@@ -228,7 +228,17 @@ async def excavate(game, name, args, *, protect=None):
                 await seal()
             dest = [nx, ny, nz]
             move = await game._post('/move_to', pos=dest, range=0)
-            if move['distance_to_target'] != 0:
+            if 'distance_to_target' in move:
+                reached = move['distance_to_target'] == 0
+            else:
+                mpos = move.get('pos')
+                in_dest = (
+                    isinstance(mpos, list) and len(mpos) == 3
+                    and math.floor(mpos[0]) == nx and math.floor(mpos[2]) == nz and abs(mpos[1] - ny) <= 0.6
+                )
+                dist = move.get('dist')
+                reached = in_dest or (isinstance(dist, (int, float)) and dist <= 0.75)
+            if not reached:
                 stop('step_incomplete', dest, 'destination not reached')
             if protect and await confirm_landing(game, ny) != (nx, ny, nz):
                 stop('step_incomplete', dest, 'grounded feet outside the destination')

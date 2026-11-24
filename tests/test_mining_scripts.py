@@ -183,3 +183,25 @@ class MiningScriptsTest(unittest.IsolatedAsyncioTestCase):
 
         result = await excavate(game, 'dig_staircase', {'direction': 'east', 'steps': 1}, protect=protect)
         self.assertEqual((result['stopped'], result['steps_completed'], column[18]), ('iron_exposed', 0, 'cobblestone'))
+
+    async def test_excavate_accepts_mc_agent_api_dist_response(self):
+        from harness.game_skills import excavate
+
+        async def post(path, **body):
+            if path == '/get_block':
+                x, y, z = body['pos']
+                return {'name': 'stone' if y <= 65 else 'air'}
+            if path == '/dig':
+                return {'ok': True}
+            if path == '/move_to':
+                nx, ny, nz = body['pos']
+                return {'pos': [nx + 0.5, float(ny), nz + 0.5], 'dist': 0.08}
+            raise AssertionError((path, body))
+
+        game = type('G', (), {
+            '_request': AsyncMock(return_value={'pos': [0.5, 64.0, 0.5]}),
+            '_post': AsyncMock(side_effect=post),
+        })()
+        res = await excavate(game, 'dig_staircase', {'direction': 'east', 'steps': 2})
+        self.assertEqual(res['steps_completed'], 2)
+        self.assertEqual(res['position'], {'x': 2, 'y': 62, 'z': 0})
