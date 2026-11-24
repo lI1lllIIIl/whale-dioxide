@@ -1,7 +1,7 @@
 """Bounded deep-descent and Y=-54 fishbone diamond mining using liquid-checked cuts."""
 
 from .game_tools import coords, inventory_counts, point
-from .mining import HEADINGS, cut_section, equip_pick, feet, mine_ore_at
+from .mining import HEADINGS, cut_section, equip_pick, equip_tunnel_pick, feet, mine_ore_at
 from .runner import HarnessError, TransportError
 
 DIAMOND_ORES = ('diamond_ore', 'deepslate_diamond_ore')
@@ -97,7 +97,9 @@ async def mine_diamonds_step(game, args):
             if mined:
                 continue
 
+            # Always verify we still hold an iron+ pickaxe for diamonds, then tunnel with stone_pickaxe if available to save iron durability!
             await equip_pick(game, iron=True, diamond=True)
+            await equip_tunnel_pick(game)
             descending = pos[1] > target_y
             n = min(4, budget - steps, pos[1] - target_y if descending else 4)
             if n <= 0:

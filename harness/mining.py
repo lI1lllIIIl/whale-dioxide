@@ -33,6 +33,7 @@ BRANCHABLE = {
     'cover_unconfirmed',
     'unsafe_dig',
     'nothing_to_dig',
+    'unsafe_route',
 }
 
 
@@ -45,6 +46,16 @@ async def return_to_landing(game, landing):
         await game._post('/move_to', pos=list(landing), range=0)
     if await confirm_landing(game, landing[1]) != landing:
         raise HarnessError('step_incomplete', f'Could not return to the supported landing at {landing}.')
+
+
+async def equip_tunnel_pick(game):
+    """Prefer stone_pickaxe for plain stone/deepslate tunneling to preserve iron_pickaxe durability for diamonds."""
+    stock = inventory_counts(await game._request('GET', '/inventory'))
+    for pick in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'):
+        if stock.get(pick, 0):
+            await game._post('/equip', item=pick, slot='hand')
+            return pick
+    raise HarnessError('need_pickaxe', 'A stone or better pickaxe is needed to tunnel.')
 
 
 async def equip_pick(game, iron, *, diamond=False):

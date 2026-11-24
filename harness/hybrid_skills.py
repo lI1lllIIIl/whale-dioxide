@@ -1696,6 +1696,15 @@ class HybridSkillExecutor:
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
                 stop_reason = 'pickaxe_exhausted'
                 break
+            # Keep a cheap stone_pickaxe for plain stone/deepslate cuts so iron_pickaxe durability is preserved for Y=-54 diamonds!
+            if int(ctx.inventory().get('stone_pickaxe', 0)) <= 0 and int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                if int(ctx.inventory().get('stick', 0)) < 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                if int(ctx.inventory().get('stick', 0)) >= 2:
+                    await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                    await self._refresh_obs(ctx)
 
             ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
                 'target_y': target_y,
