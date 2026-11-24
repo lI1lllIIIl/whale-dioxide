@@ -1072,7 +1072,7 @@ class HybridSkillExecutor:
         }
 
     async def _run_gather_wood_and_tools(self, ctx, args):
-        target_logs = int(args.get('target_logs', 4))
+        target_logs = max(6, int(args.get('target_logs', 6)))
         existing_logs = _count_matching(ctx.inventory(), WOOD_LOGS)
         if existing_logs < target_logs and _count_matching(ctx.inventory(), PLANK_TYPES) < 12:
             nearby = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])
@@ -1641,7 +1641,7 @@ class HybridSkillExecutor:
 
     async def _run_mine_diamond_boots(self, ctx, args):
         target_y = int(args.get('target_y', -54))
-        max_segments = int(args.get('max_segments', 24))
+        max_segments = int(args.get('max_segments', 36))
 
         # 1) Already done or already holding 4 diamonds -> craft & equip immediately!
         if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
@@ -1697,7 +1697,7 @@ class HybridSkillExecutor:
                 stop_reason = 'pickaxe_exhausted'
                 break
             # Keep a cheap stone_pickaxe for plain stone/deepslate cuts so iron_pickaxe durability is preserved for Y=-54 diamonds!
-            if int(ctx.inventory().get('stone_pickaxe', 0)) <= 0 and int(ctx.inventory().get('cobblestone', 0)) >= 3:
+            if int(ctx.inventory().get('stone_pickaxe', 0)) < 2 and int(ctx.inventory().get('cobblestone', 0)) >= 3:
                 if int(ctx.inventory().get('stick', 0)) < 2:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
