@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForImageTextToText, AutoTokenizer, get_cosine_schedule_with_warmup
 
 
@@ -90,6 +90,75 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _encode_multi_turn_masked(
+    msgs: list[dict[str, Any]],
+    tokenizer: Any,
+    tools: list[dict[str, Any]],
+    max_length: int,
+    train_indices: set[int],
+    log_sample: bool = False,
+) -> tuple[list[int], list[int], int] | None:
+    """Encode a full multi-turn trajectory masking ALL non-selected turns (including earlier assistant answers) to -100."""
+    full_text = tokenizer.apply_chat_template(
+        msgs, tools=tools, tokenize=False, add_generation_prompt=False, enable_thinking=False
+    )
+    input_ids: list[int] = []
+    labels: list[int] = []
+    prev_text = ""
+    masked_asst = 0
+
+    for i, m in enumerate(msgs):
+        if m.get("role") == "assistant":
+            prefix_text = tokenizer.apply_chat_template(
+                msgs[:i], tools=tools, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+            after_text = tokenizer.apply_chat_template(
+                msgs[:i + 1], tools=tools, tokenize=False, add_generation_prompt=False, enable_thinking=False
+            )
+            if not prefix_text.startswith(prev_text) or not after_text.startswith(prefix_text):
+                return None
+            pre_chunk = prefix_text[len(prev_text):]
+            comp_chunk = after_text[len(prefix_text):]
+            if pre_chunk:
+                pre_ids = tokenizer.encode(pre_chunk, add_special_tokens=False)
+                input_ids.extend(pre_ids)
+                labels.extend([-100] * len(pre_ids))
+            comp_ids = tokenizer.encode(comp_chunk, add_special_tokens=False)
+            input_ids.extend(comp_ids)
+            if i in train_indices:
+                labels.extend(comp_ids)
+                if log_sample:
+                    print(f"=== MASKED ACTIVE TURN [{i}] ===", flush=True)
+                    print(comp_chunk, flush=True)
+            else:
+                labels.extend([-100] * len(comp_ids))
+                masked_asst += 1
+            prev_text = after_text
+    if len(full_text) > len(prev_text):
+        tail_ids = tokenizer.encode(full_text[len(prev_text):], add_special_tokens=False)
+        input_ids.extend(tail_ids)
+        labels.extend([-100] * len(tail_ids))
+
+    if not any(v != -100 for v in labels):
+        return None
+    if len(input_ids) > max_length:
+        # Preserve system prompt head + active tail (keep all unmasked tokens intact)
+        first_active = next(idx for idx, v in enumerate(labels) if v != -100)
+        active_tail = len(input_ids) - first_active
+        if active_tail >= max_length - 256:
+            # Truncate from the front while keeping at least the tail within max_length
+            input_ids = input_ids[-max_length:]
+            labels = labels[-max_length:]
+        else:
+            head_keep = min(1400, max_length - active_tail - 128)
+            tail_keep = max_length - head_keep
+            input_ids = input_ids[:head_keep] + input_ids[-tail_keep:]
+            labels = labels[:head_keep] + labels[-tail_keep:]
+        if not any(v != -100 for v in labels):
+            return None
+    return input_ids, labels, masked_asst
+
+
 def encode_dataset(
     jsonl_path: Path,
     tokenizer: Any,
@@ -97,10 +166,14 @@ def encode_dataset(
     max_length: int,
     *,
     max_samples: int | None = None,
+    mask_tools: set[str] | None = None,
     log_first: bool = False,
 ) -> tuple[list[tuple[list[int], list[int]]], int]:
     samples: list[tuple[list[int], list[int]]] = []
     skipped = 0
+    total_toks = 0
+    active_toks = 0
+    total_masked_asst = 0
     lines = [l for l in jsonl_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     if max_samples is not None and len(lines) > max_samples:
         rng_sub = random.Random(20261119)
@@ -110,7 +183,44 @@ def encode_dataset(
     for idx, line in enumerate(lines):
         row = json.loads(line)
         msgs = normalize_messages(row["messages"])
-        if len(msgs) < 2 or msgs[-1].get("role") != "assistant":
+        if len(msgs) < 2:
+            skipped += 1
+            continue
+
+        row_turn_indices = row.get("train_turn_indices")
+        use_selective = (row_turn_indices is not None) or bool(mask_tools)
+        if use_selective:
+            if row_turn_indices is not None:
+                selected = {int(i) for i in row_turn_indices}
+            else:
+                selected = set()
+                for i, m in enumerate(msgs):
+                    if m.get("role") == "assistant":
+                        tcs = m.get("tool_calls") or []
+                        if any((tc.get("function") or {}).get("name") in (mask_tools or set()) for tc in tcs):
+                            selected.add(i)
+            if mask_tools and row_turn_indices is not None:
+                selected = {
+                    i for i in selected
+                    if i < len(msgs) and any(
+                        (tc.get("function") or {}).get("name") in mask_tools
+                        for tc in (msgs[i].get("tool_calls") or [])
+                    )
+                }
+            res = _encode_multi_turn_masked(
+                msgs, tokenizer, tools, max_length, selected, log_sample=(log_first and idx == 0)
+            )
+            if res is None:
+                skipped += 1
+                continue
+            input_ids, labels, masked_asst = res
+            total_masked_asst += masked_asst
+            total_toks += len(input_ids)
+            active_toks += sum(1 for v in labels if v != -100)
+            samples.append((input_ids, labels))
+            continue
+
+        if msgs[-1].get("role") != "assistant":
             skipped += 1
             continue
         prompt_text = tokenizer.apply_chat_template(
@@ -134,7 +244,6 @@ def encode_dataset(
             continue
         total_len = len(prompt_ids) + len(comp_ids)
         if total_len > max_length:
-            # Keep system head + recent user/tool tail while preserving full completion
             budget = max_length - len(comp_ids)
             if budget < 256:
                 skipped += 1
@@ -145,8 +254,17 @@ def encode_dataset(
 
         input_ids = prompt_ids + comp_ids
         labels = ([-100] * len(prompt_ids)) + comp_ids
+        total_toks += len(input_ids)
+        active_toks += len(comp_ids)
         samples.append((input_ids, labels))
 
+    if log_first and total_toks > 0:
+        pct = 100.0 * active_toks / total_toks
+        print(
+            f"Training mask summary: active_loss_tokens={active_toks:,}/{total_toks:,} ({pct:.2f}%), "
+            f"masked_earlier_assistant_turns={total_masked_asst}",
+            flush=True,
+        )
     return samples, skipped
 
 
@@ -194,6 +312,8 @@ def main() -> None:
     parser.add_argument("--eval-subset", type=int, default=120)
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-valid-samples", type=int, default=None)
+    parser.add_argument("--init-adapter", type=Path, default=None, help="Continue LoRA SFT from an existing PEFT adapter checkpoint.")
+    parser.add_argument("--mask-tools", type=str, default="", help="Comma-separated tool names to compute loss on (masking all other/earlier assistant turns to -100).")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -207,13 +327,14 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True, trust_remote_code=False)
     tools = load_tools_for_mode(args.tools_bundle, args.mode)
 
+    mask_tools = {t.strip() for t in args.mask_tools.split(",") if t.strip()} or None
     train_samples, tr_skip = encode_dataset(
         args.train_file, tokenizer, tools, args.max_length,
-        max_samples=args.max_train_samples, log_first=True
+        max_samples=args.max_train_samples, mask_tools=mask_tools, log_first=True
     )
     valid_samples, va_skip = encode_dataset(
         args.valid_file, tokenizer, tools, args.max_length,
-        max_samples=args.max_valid_samples, log_first=False
+        max_samples=args.max_valid_samples, mask_tools=mask_tools, log_first=False
     )
     print(f"Encoded train={len(train_samples)} (skipped={tr_skip}), valid={len(valid_samples)} (skipped={va_skip})", flush=True)
     if not train_samples:
@@ -231,21 +352,24 @@ def main() -> None:
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
 
-    # Exact match to aimc/training/policy.py HFPolicy LoRA targets
     targets = [
         name for name, module in model.named_modules()
         if isinstance(module, torch.nn.Linear) and name
         and not any(part in name.lower() for part in ("visual", "vision", "lm_head"))
     ]
-    lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=0.0,
-        target_modules=targets,
-        bias="none",
-        task_type="CAUSAL_LM",
-    )
-    model = get_peft_model(model, lora_cfg)
+    if args.init_adapter is not None:
+        print(f"Continuing LoRA SFT from existing checkpoint: {args.init_adapter}", flush=True)
+        model = PeftModel.from_pretrained(model, str(args.init_adapter), is_trainable=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0.0,
+            target_modules=targets,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_cfg)
     for mod in model.modules():
         if isinstance(mod, torch.nn.Dropout):
             mod.p = 0.0

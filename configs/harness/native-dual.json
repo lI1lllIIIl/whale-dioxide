@@ -15,7 +15,7 @@
   },
   "modes": {
     "task": {
-      "history_turns": 8,
+      "history_turns": 3,
       "model": {
         "endpoint_env": "AIMC_TASK_ENDPOINT",
         "model_env": "AIMC_TASK_MODEL",
