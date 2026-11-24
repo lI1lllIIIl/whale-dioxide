@@ -14,7 +14,7 @@ REWARD_VERSION = 'thinking-boundary-rewards-v3'
 REASONING_TOKEN_COST = .00001
 DEFAULT_CONFIG = dict(reasoning_token_cost=REASONING_TOKEN_COST, allocated_budget_per_minute=.01, unused_budget_per_minute=.01,
                       process_pool_fraction=.5, invalid_decision_penalty=.1)
-END_KINDS = {'returned', 'budget_exhausted', 'death', 'world_completed', 'world_truncated', 'infrastructure_failure'}
+END_KINDS = {'returned', 'budget_exhausted', 'death', 'world_completed', 'model_finished', 'world_truncated', 'infrastructure_failure'}
 ZERO_COST_END_KINDS = {'world_truncated', 'infrastructure_failure'}
 
 

@@ -8,8 +8,7 @@ load=old.load
 
 
 def completed_world(result):
-    return (result['reason'] in ('iron_goal', 'world_completed')
-            or (result['reason'] == 'model_finished' and 'objective' in result))
+    return result['reason'] in ('iron_goal', 'world_completed')
 
 
 def harness_world_boundary(result):
@@ -18,6 +17,8 @@ def harness_world_boundary(result):
         raise ValueError(f'Harness cleanup failed at {reason}: {result["cleanup_errors"]}')
     if completed_world(result):
         return 'world_completed', 'world_completed'
+    if reason == 'model_finished':
+        return 'model_finished', 'model_finished'
     if reason in old.HARNESS_BUDGET_REASONS:
         return old.HARNESS_BUDGET_REASONS[reason], 'world_truncated'
     raise ValueError('Rollout did not reach a complete world boundary: '+reason)
@@ -89,4 +90,8 @@ def task_world(w,identity,interface,cfg,username):
     record=dict(version=ROLLOUT_VERSION,behavior=identity,reason=world_reason,world_id=w.name,interface_sha256=interface,
         capture_start_turn=0,progress_rewards=cfg['progress_rewards'],steps=list(steps.values()),tasks=list(tasks.values()),deaths=dl,
         progress_events=events,final_progress=actual(final))
-    return prepare_world(record, identity, task_credit=cfg.get('task_credit', 'with-continuation'))
+    episodes = prepare_world(record, identity, task_credit=cfg.get('task_credit', 'with-continuation'),
+                             conditions_only=cfg.get('conditions_only', False))
+    for episode in episodes:
+        episode.update(course_success=completed_world(result), world_truncated=end_kind == 'world_truncated')
+    return episodes

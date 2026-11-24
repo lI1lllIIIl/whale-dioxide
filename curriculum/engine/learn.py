@@ -36,7 +36,9 @@ def sha(p: Path) -> str:
 def thinking_episode(world, interface, cfg, seed, version):
     accepted = list(old.rows(world / 'thinking.accepted.jsonl'))
     samples = {s['response_id']: s for s in old.rows(world / 'thinking.behavior.jsonl')}
-    terminal = completed_world(read(world / 'result.json'))
+    result = read(world / 'result.json')
+    success = completed_world(result)
+    terminal = success or result['reason'] == 'model_finished'
     if len(accepted) < (1 if terminal else 2):
         return None
     boundary = accepted[-1]['response_id']
@@ -68,12 +70,13 @@ def thinking_episode(world, interface, cfg, seed, version):
     write_rows('thinking-accepted.jsonl', kept)
     write_rows('thinking-behavior.jsonl', [samples[a['response_id']] for a in kept])
     dump(dest / 'result.json', {
-        **read(world / 'result.json'),
-        'finished_at_utc': read(world / 'result.json')['finished_at_utc'] if terminal else events[request]['timestamp'],
+        **result,
+        'finished_at_utc': result['finished_at_utc'] if terminal else events[request]['timestamp'],
     })
     dump(dest / 'ppo-final-progress.json', read(world / 'ppo-final-progress.json') if terminal else obs['global_progress'])
     ep = old.prepare(dest, interface, cfg, seed)
-    ep.update(fixture_id=world.name, episode_id=world.parent.name + '/' + world.name, policy_version=version)
+    ep.update(fixture_id=world.name, episode_id=world.parent.name + '/' + world.name, policy_version=version,
+              course_success=success)
     if terminal:
         ep.update(terminated=True, truncated=False, terminal_for_learning=True, bootstrap_value=0.0)
     else:
@@ -131,7 +134,7 @@ def main(argv=None):
         w_course = load_course(w_course_name, stage.parent) if w.get('_subcourse') else course
         world_cfg = {**cfg, 'goal': w.get('goal', w_course.goal)}
         if w_course.objective:
-            world_cfg.update(curriculum=w_course_name, task_credit='task-local')
+            world_cfg.update(curriculum=w_course_name, task_credit='task-local', conditions_only=True)
         if w_course.extra_learning_config is not None:
             world_cfg.update(w_course.extra_learning_config())
         try:

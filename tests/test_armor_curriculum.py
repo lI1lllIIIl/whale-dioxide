@@ -45,7 +45,7 @@ class ArmorCurriculumTests(unittest.TestCase):
                     self.assertNotIn('starter_inventory', late[2])
                     self.assertEqual(late[3]['start'], 'fresh')
 
-    def test_rewards_follow_the_task_action_and_its_thinking_handoff(self):
+    def test_course_rewards_follow_the_thinking_assignment_and_record_task_evidence(self):
         def snapshot(turn, pieces, materials, complete=False):
             return dict(turn=turn, pieces=pieces, material_progress=materials, complete=complete)
 
@@ -68,11 +68,9 @@ class ArmorCurriculumTests(unittest.TestCase):
                           for turn in range(2, 7)]
             task = dict(steps=task_steps)
             apply(world, [task], 'task')
-            self.assertEqual(task_steps[0]['transition']['components']['armor_objective'], 0.5 * 4 / 24)
-            self.assertEqual(task_steps[1]['transition']['reward'], 0.)
-            for step in task_steps[2:4]:
-                self.assertEqual(step['transition']['reward'], -.25)
-            self.assertAlmostEqual(task_steps[4]['transition']['reward'], 1. + 0.5 * 4 / 24)
+            self.assertEqual([step['transition']['reward'] for step in task_steps], [.75] * 5)
+            evidence = json.loads((world / 'armor-reward.json').read_text())
+            self.assertEqual([row['decision_id'] for row in evidence], ['task-2', 'task-3', 'task-6'])
             thinking = dict(steps=[dict(turn=1, issued_task_id='assignment', decision_id='thinking-1',
                                         transition=dict(reward=.9, components=dict(advancements=1.)))])
             apply(world, [thinking], 'thinking')
@@ -80,7 +78,9 @@ class ArmorCurriculumTests(unittest.TestCase):
 
     def test_incomplete_model_finish_is_an_episode_end(self):
         result = dict(reason='model_finished', cleanup_errors=[], objective=dict(complete=False))
-        self.assertEqual(harness_world_boundary(result), ('world_completed', 'world_completed'))
+        self.assertEqual(harness_world_boundary(result), ('model_finished', 'model_finished'))
+        self.assertEqual(harness_world_boundary(dict(reason='world_completed', cleanup_errors=[])),
+                         ('world_completed', 'world_completed'))
         self.assertEqual(harness_world_boundary(dict(reason='run_budget', cleanup_errors=[])),
                          ('world_time_budget', 'world_truncated'))
 
@@ -115,3 +115,29 @@ class ArmorCurriculumTests(unittest.TestCase):
             self.assertIsNone(episode['reward_cutoff_utc'])
             apply(world, [episode], 'thinking')
             self.assertEqual(episode['steps'][0]['transition']['components']['armor_objective'], 1.25)
+            (world / 'result.json').write_text(json.dumps(dict(reason='model_finished', cleanup_errors=[],
+                objective=dict(complete=False), finished_at_utc='2026-11-23T00:00:06+00:00')))
+            episode = thinking_episode(world, 'interface', dict(goal='Full set of armor', episode_seconds=480), 1, 2)
+            self.assertFalse(episode['course_success'])
+            self.assertTrue(episode['terminated'])
+            self.assertEqual(episode['logical_tasks'][0]['end_kind'], 'model_finished')
+            self.assertEqual(episode['bootstrap_value'], 0.)
+            events += [
+                ('harness_model_request', dict(turn=2, mode='thinking',
+                                               messages=[dict(role='user', content=json.dumps(obs))])),
+                ('harness_model_response_world', dict(mode='thinking', reply=dict(response_id='r2', message={}))),
+            ]
+            (world / 'events.jsonl').write_text(''.join(
+                json.dumps(dict(type=kind, data=data, timestamp=f'2026-11-23T00:00:{index:02d}+00:00')) + '\n'
+                for index, (kind, data) in enumerate(events)))
+            (world / 'result.json').write_text(json.dumps(dict(reason='run_budget', cleanup_errors=[],
+                finished_at_utc='2026-11-23T00:00:09+00:00')))
+            with (world / 'thinking.accepted.jsonl').open('a') as stream:
+                stream.write('\n' + json.dumps(dict(response_id='r2', accepted_at_unix_ms=2)))
+            with (world / 'thinking.behavior.jsonl').open('a') as stream:
+                stream.write('\n' + json.dumps(dict(response_id='r2', completion_ids=[2], prompt_ids=[3])))
+            episode = thinking_episode(world, 'interface', dict(goal='Full set of armor', episode_seconds=480), 1, 2)
+            self.assertFalse(episode['course_success'])
+            self.assertTrue(episode['truncated'])
+            self.assertEqual(episode['bootstrap_prompt_ids'], [3])
+            self.assertEqual([step['decision_id'] for step in episode['steps']], ['r1'])

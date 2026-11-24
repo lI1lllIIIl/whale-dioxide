@@ -4,11 +4,11 @@ import json
 
 
 def score_objective(world, episodes, role, cutoff, objective, gain):
+    """Credit Thinking and retain the observed course gains in Task evidence."""
     steps = [step for episode in episodes for step in episode['steps']]
     turn_key = 'harness_turn' if role == 'task' else 'turn'
     owners = {step[turn_key]: step for step in steps}
     component = f'{objective}_objective'
-    replaced = ('milestone', 'task_success_topup', 'successful_tool') if role == 'task' else ('advancements',)
     active = None
     initialized = False
     evidence = []
@@ -38,7 +38,7 @@ def score_objective(world, episodes, role, cutoff, objective, gain):
                 step = owners.get(turn)
                 if role == 'thinking' and step is None:
                     step = active
-                if step is not None:
+                if role == 'thinking' and step is not None:
                     components = step['transition']['components']
                     components[component] = components.get(component, 0.) + reward
                 evidence.append(dict(turn=turn, **details, reward=reward,
@@ -46,10 +46,11 @@ def score_objective(world, episodes, role, cutoff, objective, gain):
 
     if not initialized:
         raise ValueError(f'Missing initial {objective} evidence in {world}')
-    for step in steps:
-        transition = step['transition']
-        components = transition['components']
-        transition['reward'] += components.get(component, 0.) - sum(components.pop(key, 0.) for key in replaced)
-    for episode in episodes:
-        episode['reward'] = sum(step['transition']['reward'] for step in episode['steps'])
+    if role == 'thinking':
+        for step in steps:
+            transition = step['transition']
+            components = transition['components']
+            transition['reward'] += components.get(component, 0.) - components.pop('advancements', 0.)
+        for episode in episodes:
+            episode['reward'] = sum(step['transition']['reward'] for step in episode['steps'])
     (world / f'{objective}-reward.json').write_text(json.dumps(evidence, indent=2) + '\n')

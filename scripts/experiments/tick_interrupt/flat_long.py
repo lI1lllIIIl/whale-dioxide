@@ -126,7 +126,8 @@ def run(out, checkpoint, resume=False, shield=False, eval_only=False, mixed=Fals
         def play(group, index, layout, seed, round_index=0):
             name = f'{group}-{index}'
             scene = mixed_scene(layouts[layout], index, round_index) if mixed else layouts[layout]
-            data, stats = collect(rt,policy,out/name,len(report['episodes']),HORIZON,version,scene,seed)
+            data, stats = collect(rt,policy,out/name,len(report['episodes']),HORIZON,version,scene,seed,
+                                  evaluation=not group.startswith('train-'))
             report['episodes'].append(dict(name=name,layout=layout,seed=seed,mob_types=scene.get('mob_types'),spawn_positions=scene['mobs'],**stats))
             atomic_json(out/'result.json',report)
             return data

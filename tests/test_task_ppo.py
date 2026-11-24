@@ -122,6 +122,18 @@ class TaskContinuationTests(unittest.TestCase):
         self.assertAlmostEqual(targets['returns'][0], 1.+.95*.8+.2)
         self.assertEqual(ppo_targets(tail, settings)['returns'], [1.])
 
+    def test_course_task_gets_reward_for_verified_assignment_only(self):
+        self.world['tasks'][0]['final_observation'] = observation(0)
+        self.world['tasks'][0]['condition_assessment'] = dict(state='unsatisfied')
+        self.world['tasks'][1]['initial_observation'] = observation(1)
+        self.world['steps'][0]['environment_results'] = [dict(status='succeeded', tool='dig_block')]
+        first, already_satisfied, successful = prepare_world(
+            self.world, self.identity, task_credit='task-local', conditions_only=True)
+        self.assertEqual(first['reward'], 0.)
+        self.assertEqual(already_satisfied['reward'], 0.)
+        self.assertEqual(successful['reward'], 1.)
+        self.assertEqual(first['continuation']['reward'], 0.)
+
     def test_resumed_task_uses_first_fresh_observation_for_local_success(self):
         self.world['capture_start_turn'] = 4
         self.world['steps'] = self.world['steps'][2:]

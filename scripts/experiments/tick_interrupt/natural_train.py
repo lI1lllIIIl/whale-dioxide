@@ -137,7 +137,8 @@ def play(out, policy, case, name, index, version):
             rt.barrier([f'forceload add {x-16} {z-16} {x+16} {z+16}',f'setworldspawn {x} {y} {z}'])
             loaded(rt,x,z)
             scene=dict(case,reset=[])
-            steps,stats=episode(rt,policy,attempt/'game',index,HORIZON,version,scene=scene,seed=case['seed'])
+            steps,stats=episode(rt,policy,attempt/'game',index,HORIZON,version,scene=scene,seed=case['seed'],
+                                evaluation=name.startswith('eval-'))
             opening=steps[0][0]['observation']
             delta=math.dist([opening['position'][a] for a in 'xyz'],list(map(float,case['player'].split())))
             if delta>1.5:

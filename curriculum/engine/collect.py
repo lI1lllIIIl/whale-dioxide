@@ -161,7 +161,8 @@ def serve_world(stage: Path, w: dict, course_name: str, course, eula: Path, runt
     prog = read_json(dest / 'ppo-final-progress.json') if (dest / 'ppo-final-progress.json').is_file() else {}
     entries = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()]
     base_metric = dict(
-        tag=tag, start=w['start'], ckpt_kind=w.get('ckpt_kind'), seed=w['seed'], difficulty=w['difficulty'],
+        tag=tag, course=course_name, start=w['start'], ckpt_kind=w.get('ckpt_kind'),
+        starter_inventory=w.get('starter_inventory', {}), seed=w['seed'], difficulty=w['difficulty'],
         reason=result.get('reason'), turns=result.get('turns'), deaths=prog.get('deaths', 0),
         total_reward=prog.get('total_reward', 0.0), completed=prog.get('completed', []),
     )
@@ -225,6 +226,17 @@ def main():
             ))
         metrics.extend(batch_metrics)
         save_json(stage / 'metrics.json', metrics)
+        if course.metric == 'mixed':
+            scenarios = {}
+            for m in metrics:
+                start_kind = ('restored' if m['start'] == 'restore' else
+                              'provided_inventory' if m['starter_inventory'] else 'empty_inventory')
+                key = (m['course'], m['ckpt_kind'], start_kind)
+                summary = scenarios.setdefault(key, dict(course=m['course'], scenario=m['ckpt_kind'],
+                                                         start=start_kind, completed=0, worlds=0))
+                summary['worlds'] += 1
+                summary['completed'] += bool((m.get('objective') or {}).get('complete') or m.get('iron_pickaxe'))
+            save_json(stage / 'scenario-metrics.json', list(scenarios.values()))
         prefix = f'[{stage.name}] batch {batch_id} DONE:'
         if course.objective:
             completed = sum(bool((m['objective'] or {}).get('complete')) for m in batch_metrics)

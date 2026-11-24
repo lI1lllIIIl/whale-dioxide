@@ -1,10 +1,9 @@
 import { bowController, creeperPrimed } from './bow.mjs'
-import { buildingStack } from './blocks.mjs'
+import { blockController, dirs } from './blocks.mjs'
 import { bowObservation, shieldController, moveFacing } from './shield.mjs'
 import mineflayer from 'mineflayer'
 import nbt from 'prismarine-nbt'
 import { Vec3 } from 'vec3'
-import { intersectsPlayerCell } from '../../../src/environment/placement.ts'
 import { foodController } from './eating.mjs'
 import { EntityNames } from './names.mjs'
 import readline from 'node:readline'
@@ -17,9 +16,7 @@ const bot = mineflayer.createBot({ host: '127.0.0.1', port: Number(port), userna
   auth: 'offline', version: '1.20.4', respawn: false })
 const clock = () => Number(process.hrtime.bigint()) / 1e6
 const send = data => process.stdout.write(JSON.stringify(data) + '\n')
-const dirs = { 东: [1,0], 西: [-1,0], 南: [0,1], 北: [0,-1] }
-const faces = [new Vec3(0,1,0),new Vec3(0,-1,0),new Vec3(1,0,0),new Vec3(-1,0,0),new Vec3(0,0,1),new Vec3(0,0,-1)]
-let current, running = false, ending = false, ticks = 0, limit, palette, hist, pendingPlace = false
+let current, running = false, ending = false, ticks = 0, limit, palette, hist, blocks
 let hurt = 0, kills = 0, lastHealth = 20, killTotal = 0
 let dealtTenths = 0, lastDealtTenths = 0
 let swordPriority, stagingHand=false
@@ -147,7 +144,7 @@ function observe(tick=false){
     equipment={best_sword:bestSword(items)?.name ?? null,has_shield:shield.state().equipped || items.some(i=>i.name==='shield'),
       has_bow:items.some(i=>i.name==='bow'),arrows:bowState.arrows}
   }
-  return {observation:{...(equipment && {equipment}),...(bowState && {bow_state:bowState}),position:point(p.toArray()),local_map:{radius:4,origin:origin.toArray(),layers},nearby_entities:mobs,...(shield && {shield_state:shield.state()}),...(food && {food_state:food.state()})},targets}
+  return {observation:{block_mask:blocks.mask(origin),...(equipment && {equipment}),...(bowState && {bow_state:bowState}),position:point(p.toArray()),local_map:{radius:4,origin:origin.toArray(),layers},nearby_entities:mobs,...(shield && {shield_state:shield.state()}),...(food && {food_state:food.state()})},targets}
 }
 function settle(now,dead=false){
   if(!current) return
@@ -215,39 +212,7 @@ function dispatch(a){
     current.meleeItem=bot.heldItem?.name ?? 'empty_hand'
     bot.attack(e);return 'attack_sent'
   }
-  const [,op,d,h]=/^<([挖放])([东西南北])([+-]\d)>$/.exec(a)
-  const [dx,dz]=dirs[d]
-  const pos=current.origin.offset(dx,Number(h),dz)
-  const block=bot.blockAt(pos)
-  if(op==='挖'){
-    if(!block || block.boundingBox==='empty' || !bot.canDigBlock(block))return 'no_diggable_block'
-    if(bot.targetDigBlock?.position.equals(pos))return 'continued_dig'
-    if(bot.targetDigBlock)bot.stopDigging()
-    shield?.lower()
-    food?.interrupt()
-    bow?.cancel()
-    bot.setQuickBarSlot(0)
-    bot.dig(block,'ignore').catch(()=>{})
-    return 'dig_started'
-  }
-  if(!block || block.boundingBox!=='empty' || pendingPlace || intersectsPlayerCell(pos,bot.entity))return 'place_unavailable'
-  const face=faces.find(f=>bot.blockAt(pos.minus(f))?.boundingBox==='block')
-  const stack=buildingStack(bot.inventory.items(),stones)
-  if(!face || !stack)return 'no_support_or_item'
-  const first=bot.QUICK_BAR_START
-  if(stack.slot < first || stack.slot >= first+9){
-    pendingPlace=true
-    bot.moveSlotItem(stack.slot,first+1).catch(()=>{}).finally(()=>{pendingPlace=false})
-    return 'staging_block'
-  }
-  shield?.lower()
-  food?.interrupt()
-  if(bot.targetDigBlock)bot.stopDigging()
-  bow?.cancel()
-  bot.setQuickBarSlot(stack.slot-first);pendingPlace=true
-  bot._placeBlockWithOptions(bot.blockAt(pos.minus(face)),face,{forceLook:'ignore',swingArm:'right'})
-    .catch(()=>{}).finally(()=>{pendingPlace=false})
-  return 'place_sent'
+  return blocks.dispatch(a,current.origin)
 }
 bot.on('death',()=>finish(true))
 bot.on('physicsTick',()=>{
@@ -266,6 +231,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     actions=m.actions
     swordPriority=m.swordPriority
     stones=new Set(m.stoneNames)
+    blocks=blockController(bot,actions,stones,()=>{shield?.lower();food?.interrupt();bow?.cancel()})
     if(actions.includes('<射01>'))bow=bowController(bot)
     if(actions.includes('<举盾>')){
       shield=shieldController(bot)

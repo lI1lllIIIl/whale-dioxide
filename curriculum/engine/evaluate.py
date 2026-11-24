@@ -115,8 +115,14 @@ def _eval_one_world(
                 shutil.copyfile(server / 'console.log', dest / 'minecraft.log')
             shutil.rmtree(server, ignore_errors=True)
 
+    return read_world_metrics(dest, seed, difficulty)
+
+
+def read_world_metrics(dest: Path, seed: int, difficulty: str) -> dict:
     result = json.loads((dest / 'result.json').read_text()) if (dest / 'result.json').is_file() else {}
-    prog = json.loads((dest / 'ppo-final-progress.json').read_text()) if (dest / 'ppo-final-progress.json').is_file() else {}
+    prog = json.loads((dest / 'ppo-final-progress.json').read_text()) if (dest / 'ppo-final-progress.json').is_file() else result.get('global_progress', {})
+    event_progress = {}
+    observed_deaths = 0
     inv = {}
     crafted_items = []
     tool_counts = {}
@@ -128,7 +134,9 @@ def _eval_one_world(
             et = e.get('type')
             d = e.get('data') or {}
             if et == 'global_reward' and isinstance(d, dict):
-                prog = d
+                event_progress = d
+                if 'deaths' in d and d['deaths'] is not None:
+                    observed_deaths = max(observed_deaths, int(d['deaths']))
             elif et == 'game_tool_result':
                 tn = d.get('tool', '')
                 tool_counts[tn] = tool_counts.get(tn, 0) + 1
@@ -153,16 +161,23 @@ def _eval_one_world(
                                 break
                         except Exception:
                             pass
+    deaths = prog.get('deaths')
+    death_count_source = 'final_progress' if deaths is not None else None
+    if deaths is None and observed_deaths:
+        deaths = observed_deaths
+        death_count_source = 'events'
+    prog = prog or event_progress
     completed = prog.get('completed') or []
     advs = (prog.get('actual_progress') or {}).get('completed_advancements') or []
     all_done = set(completed) | set(advs) | set(crafted_items)
     return dict(
-        tag=tag,
+        tag=dest.name,
         seed=seed,
         difficulty=difficulty,
         reason=result.get('reason'),
         turns=result.get('turns'),
-        deaths=prog.get('deaths', 0),
+        deaths=deaths,
+        death_count_source=death_count_source,
         total_reward=prog.get('total_reward', 0.0),
         completed=completed,
         crafted_items=crafted_items,
@@ -185,7 +200,7 @@ async def _run_worker(run_dir: Path, tag: str, port: int, username: str, slot: i
     for k in ('AIMC_TASK_API_KEY', 'AIMC_THINKING_API_KEY', 'AIMC_INTERRUPT_API_KEY'):
         os.environ.pop(k, None)
     with official_backend(run_dir, tag, port, username, slot):
-        res = await run(run_dir / f'{tag}.json', goal, run_dir / tag, native_interrupt=False)
+        res = await run(run_dir / f'{tag}.json', goal, run_dir / tag, native_interrupt=False, record_final_progress=True)
     print(f'[EVAL {tag}] done reason={res.get("reason")} turns={res.get("turns")} err={res.get("error")}', flush=True)
 
 
@@ -253,8 +268,9 @@ def main(argv=None):
         ], run_dir / 'vllm-4b.log')
         wait_vllm(m4, rt.port_4b, '4B')
 
-        print(f'[EVAL] launching {len(seeds)} worlds in parallel...', flush=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(seeds)) as pool:
+        concurrency = min(4, len(seeds))
+        print(f'[EVAL] launching {len(seeds)} worlds (up to {concurrency} in parallel)...', flush=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
             futs = [
                 pool.submit(
                     _eval_one_world, run_dir, slot, seed,
@@ -273,11 +289,12 @@ def main(argv=None):
             worlds=results,
             stone_pickaxe_rate=f'{sum(1 for r in results if r["stone_pickaxe"])}/{len(results)}',
             iron_pickaxe_rate=f'{sum(1 for r in results if r["iron_pickaxe"])}/{len(results)}',
-            total_deaths=sum(r['deaths'] for r in results),
+            total_deaths=sum(r['deaths'] for r in results if r['deaths'] is not None),
+            unknown_death_worlds=sum(r['deaths'] is None for r in results),
             mean_reward=round(sum(r['total_reward'] for r in results) / max(1, len(results)), 3),
         )
         save(run_dir / 'eval-summary.json', summary)
-        print('[EVAL] DONE:', json.dumps({k: summary[k] for k in ('stone_pickaxe_rate', 'iron_pickaxe_rate', 'total_deaths', 'mean_reward')}), flush=True)
+        print('[EVAL] DONE:', json.dumps({k: summary[k] for k in ('stone_pickaxe_rate', 'iron_pickaxe_rate', 'total_deaths', 'unknown_death_worlds', 'mean_reward')}), flush=True)
     finally:
         stop(m4)
         stop(m9)

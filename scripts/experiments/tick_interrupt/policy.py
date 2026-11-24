@@ -18,6 +18,7 @@ sys.path.insert(0,str(BENCH))
 from bench import ACTIONS as OLD_ACTIONS, MODEL, REV, frame
 from fused import install
 
+FIRST_BLOCK=OLD_ACTIONS.index('<挖东-1>')
 ATTACK=OLD_ACTIONS.index('<攻击A>')
 COMBAT_ACTIONS=[*OLD_ACTIONS[:ATTACK], *(f'<攻击{i:02d}>' for i in range(1,25)), '<nop>']
 NOP=len(COMBAT_ACTIONS)-1
@@ -30,6 +31,13 @@ EAT=NOP+1
 FOOD_BIT=1 << 24
 RAISE_BIT=1 << 25
 LOWER_BIT=1 << 26
+
+
+def mask_words(mask):
+    # Older trajectories stored only combat legality and sampled every block token.
+    if isinstance(mask,int):
+        return [mask,(1 << (ATTACK-FIRST_BLOCK))-1]
+    return mask
 
 
 class TickPolicy(nn.Module):
@@ -105,9 +113,10 @@ class TickPolicy(nn.Module):
         text='\n'.join(rows)
         ids=self.tok.encode(text,add_special_tokens=False)
         assert [i-self.first for i in ids if self.first<=i<self.first+len(self.actions)]==[self.actions.index(a) for a in history]
-        return ids,slots
+        return ids,([slots,obs['block_mask']] if 'block_mask' in obs else slots)
 
-    def forward(self,x,last,slots):
+    def forward(self,x,last,mask):
+        slots,block_mask=mask.unbind()
         expanded=x-self.first
         use=(expanded>=0)&(expanded<len(self.actions))
         source=self.net.embed_tokens(x.masked_fill(use,0))
@@ -123,7 +132,9 @@ class TickPolicy(nn.Module):
         eat=(self.action_indices==EAT)&((slots & FOOD_BIT)!=0)
         raise_shield=(self.action_indices==EAT+1)&((slots & RAISE_BIT)!=0)
         lower_shield=(self.action_indices==EAT+2)&((slots & LOWER_BIT)!=0)
-        valid=(self.action_indices<ATTACK)|(self.action_indices==NOP)|attack|eat|raise_shield|lower_shield
+        block_bit=(self.action_indices-FIRST_BLOCK).clamp(0,ATTACK-FIRST_BLOCK-1)
+        block=(self.action_indices>=FIRST_BLOCK)&(self.action_indices<ATTACK)&(((block_mask >> block_bit)&1).bool())
+        valid=(self.action_indices<FIRST_BLOCK)|block|(self.action_indices==NOP)|attack|eat|raise_shield|lower_shield
         if len(self.actions)>SHOTS:
             shot_slot=(self.action_indices-SHOTS).clamp(0,23)
             shoot=(self.action_indices>=SHOTS)&(((slots >> (SHOT_SHIFT+shot_slot)) & 1).bool())
@@ -137,12 +148,12 @@ class TickPolicy(nn.Module):
     def inputs(self,ids,count):
         width=self.width(len(ids))
         return (torch.tensor(ids+[0]*(width-len(ids)),device='cuda').view(1,-1),
-                torch.tensor([len(ids)-1],device='cuda'),torch.tensor(count,device='cuda'))
+                torch.tensor([len(ids)-1],device='cuda'),torch.tensor(mask_words(count),device='cuda'))
 
     @torch.no_grad()
     def warm(self,width):
         x=torch.zeros((1,width),device='cuda',dtype=torch.long)
-        last=torch.tensor([width-1],device='cuda');slots=torch.tensor(1,device='cuda')
+        last=torch.tensor([width-1],device='cuda');slots=torch.tensor(mask_words(1),device='cuda')
         stream=torch.cuda.Stream();stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(3):self(x,last,slots)
@@ -152,15 +163,19 @@ class TickPolicy(nn.Module):
         self.graphs[width]=(graph,x,last,slots,logp,v)
 
     @torch.no_grad()
-    def decide(self,ids,count,rng):
+    def decide(self,ids,count,rng=None):
+        """Sample at T=1 with a rollout RNG, otherwise take the best legal action."""
         w=self.width(len(ids))
         if w not in self.graphs:self.warm(w)
         graph,x,last,slots,lp,v=self.graphs[w]
-        data=torch.tensor(ids+[0]*(w-len(ids))+[len(ids)-1,count],dtype=torch.long).to('cuda',non_blocking=True)
-        x.copy_(data[:w].view(1,-1));last.copy_(data[w:w+1]);slots.copy_(data[-1])
+        data=torch.tensor(ids+[0]*(w-len(ids))+[len(ids)-1,*mask_words(count)],dtype=torch.long).to('cuda',non_blocking=True)
+        x.copy_(data[:w].view(1,-1));last.copy_(data[w:w+1]);slots.copy_(data[w+1:])
         graph.replay()
         result=torch.cat([lp,v.view(1)]).tolist()
-        action=rng.choices(range(len(self.actions)),weights=[math.exp(x) for x in result[:-1]])[0]
+        if rng is None:
+            action=max(range(len(self.actions)),key=result.__getitem__)
+        else:
+            action=rng.choices(range(len(self.actions)),weights=[math.exp(x) for x in result[:-1]])[0]
         return dict(a=action,lp=result[action],v=result[-1])
 
     def learned(self):

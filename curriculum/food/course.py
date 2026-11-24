@@ -116,7 +116,7 @@ def plan(checkpoint_manifest, stage_name):
 def apply(world, episodes, role, cutoff=None):
     best_raw = 0
     best_ready = 0
-    best_hunger = 20
+    best_hunger = 0
     completed = False
 
     def gain(data):
@@ -126,11 +126,11 @@ def apply(world, episodes, role, cutoff=None):
         hunger_now = int(data.get('food_level', 20))
         raw_gain = max(0, min(TARGET_READY_FOOD, raw_now) - best_raw)
         ready_gain = max(0, min(TARGET_READY_FOOD, ready_now) - best_ready)
-        hunger_gain = max(0, min(TARGET_HUNGER, hunger_now) - best_hunger) if best_hunger < TARGET_HUNGER else 0
+        hunger_gain = max(0, min(TARGET_HUNGER, hunger_now) - best_hunger)
         new_complete = bool(data.get('complete')) and not completed
         best_raw = max(best_raw, min(TARGET_READY_FOOD, raw_now))
         best_ready = max(best_ready, min(TARGET_READY_FOOD, ready_now))
-        best_hunger = hunger_now if not completed and hunger_now < best_hunger else max(best_hunger, min(TARGET_HUNGER, hunger_now))
+        best_hunger = max(best_hunger, min(TARGET_HUNGER, hunger_now))
         completed |= bool(data.get('complete'))
         reward = (
             0.15 * (raw_gain / TARGET_READY_FOOD)

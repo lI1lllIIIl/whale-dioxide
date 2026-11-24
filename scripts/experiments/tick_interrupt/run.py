@@ -104,7 +104,7 @@ def percent(values,q):
     return sorted(values)[math.ceil(len(values)*q)-1] if values else None
 
 
-def episode(rt,policy,folder,idx,limit,version,scene=None,seed=None):
+def episode(rt,policy,folder,idx,limit,version,scene=None,seed=None,*,evaluation=False):
     actions=policy.actions
     shield_rules='<举盾>' in actions
     kill_objective='it_kills' if shield_rules else 'ik_husk'
@@ -132,7 +132,7 @@ def episode(rt,policy,folder,idx,limit,version,scene=None,seed=None):
         return json.loads(line)
     def send(**msg):
         node.stdin.write(json.dumps(msg,ensure_ascii=False)+'\n');node.stdin.flush()
-    steps=[]; pending={}; starts=[]; elapsed=[]; history=['<nop>']*10; rng=random.Random(19122+idx if seed is None else seed)
+    steps=[]; pending={}; starts=[]; elapsed=[]; history=['<nop>']*10; rng=None if evaluation else random.Random(19122+idx if seed is None else seed)
     try:
         init=read();assert init['kind']=='ready'
         send(cmd='config',palette={i:character(n) for i,n in init['registry']},actions=actions,foodPriority=FOOD,stoneNames=sorted(STONE),swordPriority=list(MELEE_SWORDS) if loadout is not None else None,limit=limit)
@@ -208,7 +208,7 @@ def episode(rt,policy,folder,idx,limit,version,scene=None,seed=None):
     intervals=[b-a for a,b in zip(starts,starts[1:])]
     wall=(starts[-1]-starts[0])/1000
     spans=[sum(not s['forced'] for s in steps[i:i+100]) for i in range(0,len(steps)-99,100)]
-    report=dict(version=version,ticks=len(steps),seconds=wall,frame_hz=(len(steps)-1)/wall,
+    report=dict(version=version,action_selection='argmax' if evaluation else 'sample_t1',ticks=len(steps),seconds=wall,frame_hz=(len(steps)-1)/wall,
                 dispatched=len(elapsed),forced=len(steps)-len(elapsed),p50_ms=statistics.median(elapsed) if elapsed else None,
                 p95_ms=percent(elapsed,.95),p99_ms=percent(elapsed,.99),max_ms=max(elapsed,default=None),
                 callbacks_under_5ms=sum(v<5 for v in intervals),callbacks_over_75ms=sum(v>75 for v in intervals),
@@ -265,7 +265,7 @@ def main():
             for w in (320,384,448,512,576):policy.warm(w)
             total=0
             for idx in range(2,14):
-                _,r=episode(rt,policy,out/f'post-{idx-2}',idx,min(1200,2400-total),1)
+                _,r=episode(rt,policy,out/f'post-{idx-2}',idx,min(1200,2400-total),1,evaluation=True)
                 total+=r['ticks'];report['episodes'].append(r);atomic_json(out/'result.json',report)
                 if total>=2400:break
             report['status']='finished';report['post_ticks']=total

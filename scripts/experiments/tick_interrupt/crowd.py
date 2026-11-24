@@ -40,7 +40,7 @@ def run(out):
         columns.sort(key=lambda col:(col[0]**2+col[1]**2,col))
         scene['mobs']=[f'{x+.5} 100 {z+.5}' for x,z in columns[:32]]
         atomic_json(folder/'scene.json',scene)
-        _,report=collect(rt,policy,folder/'rollout',400,180,3,scene,91122)
+        _,report=collect(rt,policy,folder/'rollout',400,180,3,scene,91122,evaluation=True)
         record['episode']=report
         record['names']=check([folder/'rollout/trajectory.jsonl'],policy.actions,melee_only=True)
         assert record['names']['peak_mobs']>=25

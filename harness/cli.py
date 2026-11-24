@@ -107,7 +107,7 @@ def manage_cli_tasks(options, runtime, goal):
     return tasks
 
 
-async def run(config_path, payload, output, *, native_interrupt=False, record_role=None, observe_objective=None, pois=None):
+async def run(config_path, payload, output, *, native_interrupt=False, record_role=None, observe_objective=None, pois=None, record_final_progress=False):
     class ObjectiveReached(Exception):
         pass
     config, environment_path, environment, prompts, specs = read_config(config_path)
@@ -273,11 +273,12 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
         if game:
             try:
                 try:
-                    if record_role is not None or native_interrupt:
+                    if record_role is not None or native_interrupt or record_final_progress:
                         progress = result.get('global_progress')
                         if progress is None:
                             progress = await asyncio.wait_for(game.progress(finalize=True), 8)
                         (directory/'ppo-final-progress.json').write_text(json.dumps(progress))
+                    if record_role is not None or native_interrupt:
                         state = result.get('final_observation')
                         if state is None:
                             state = await asyncio.wait_for(game.observe(), 8)
