@@ -83,6 +83,7 @@ def serve_world(stage: Path, w: dict, course_name: str, course, eula: Path, runt
             prompt = base_prompt
         spec['prompt_file'] = os.path.relpath(prompt, stage)
         spec['model']['timeout_ms'] = 240_000
+        spec['model']['fit_context_tokens'] = True
     task_tools = config['modes']['task']['tools']
     config['modes']['task']['tools'] = [name for name in task_tools if name not in course.excluded_task_tools]
     for role, tools in course.extra_tools:

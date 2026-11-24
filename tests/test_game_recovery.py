@@ -102,6 +102,14 @@ class DeathDropTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, 'wrong_dimension')
         self.assertEqual(game.moves, [])
 
+    async def test_legacy_death_without_dimension_does_not_assume_current_dimension(self):
+        game = RecoveryAPI()
+        game.death.pop('dimension')
+        with self.assertRaises(HarnessError) as error:
+            await execute(game, 'recover_drops', {})
+        self.assertEqual(error.exception.code, 'unknown_death_dimension')
+        self.assertEqual(game.moves, [])
+
     async def test_unknown_death_inventory_still_collects_observed_drops_without_claiming_a_known_total(self):
         game=RecoveryAPI();game.death.pop('items')
         result=await execute(game,'recover_drops',{})

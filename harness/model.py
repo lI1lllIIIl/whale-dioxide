@@ -15,7 +15,7 @@ from .runner import HarnessError, validate_message
 def validate_model_options(options):
     """Validate HTTP settings without reading credentials or opening a connection."""
     required = {'endpoint_env', 'model_env', 'timeout_ms', 'max_completion_tokens'}
-    optional = {'provider', 'thinking', 'reasoning_effort', 'enable_thinking', 'cancellation', 'api_key_env', 'api_key_file', 'transient_retries', 'retry_backoff_ms'}
+    optional = {'provider', 'thinking', 'reasoning_effort', 'enable_thinking', 'cancellation', 'api_key_env', 'api_key_file', 'transient_retries', 'retry_backoff_ms', 'fit_context_tokens'}
     if not isinstance(options, dict) or not required <= set(options) or set(options)-required-optional:
         raise ValueError('Invalid model configuration fields')
     provider = options.get('provider', 'openai')
@@ -46,6 +46,9 @@ def validate_model_options(options):
         raise ValueError('Invalid DeepSeek reasoning_effort')
     if options.get('thinking') == 'enabled' and options.get('reasoning_effort') == 'none':
         raise ValueError('Enabled thinking conflicts with reasoning_effort=none')
+    if 'fit_context_tokens' in options and (
+            provider != 'openai' or type(options['fit_context_tokens']) is not bool):
+        raise ValueError('model.fit_context_tokens must be a boolean for provider=openai')
     if options.get('cancellation', 'acknowledged') not in ('acknowledged', 'client'):
         raise ValueError('model.cancellation must be acknowledged or client')
 
@@ -187,6 +190,48 @@ class ChatModel:
             await self._cancel_generation(registration, identity)
         return response
 
+    def _openai_context(self, messages, tools, enabled):
+        body = {'model': self.model, 'messages': messages,
+                'tools': [{'type': 'function', 'function': {**tool, 'strict': tool.get('strict', True) and
+                    set(tool['parameters']['required']) == set(tool['parameters']['properties'])}}
+                    for tool in tools]}
+        if enabled is not None:
+            body['chat_template_kwargs'] = {'enable_thinking': enabled}
+        return body
+
+    async def fit_context(self, messages, tools, history):
+        if not self.options.get('fit_context_tokens'):
+            return messages, None
+
+        import httpx
+        start, turns = history
+        enabled = reasoning_enabled(self.options.get('enable_thinking'))
+        reserved = self.options['max_completion_tokens']
+        url = urlsplit(self.endpoint)
+        endpoint = urlunsplit((url.scheme, url.netloc, '/tokenize', '', ''))
+        end = start
+        for dropped in range(len(turns) + 1):
+            prompt = messages if not dropped else messages[:start] + messages[end:]
+            try:
+                response = await self._client().post(
+                    endpoint, json=self._openai_context(prompt, tools, enabled),
+                    headers=self._headers(), timeout=self.options['timeout_ms']/1000,
+                )
+                response.raise_for_status()
+                size = response.json()
+                count, limit = size['count'], size['max_model_len']
+            except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
+                raise HarnessError('model_tokenize_error', 'Could not count tokens with the model service') from error
+            if dropped == 0:
+                original = count
+            if count + reserved <= limit:
+                trim = dict(dropped_turns=dropped, original_prompt_tokens=original, prompt_tokens=count,
+                            completion_tokens=reserved, max_model_len=limit) if dropped else None
+                return prompt, trim
+            if dropped < len(turns):
+                end += turns[dropped]
+        raise HarnessError('context_budget', f'Prompt without history needs {count + reserved} tokens, limit is {limit}')
+
     async def complete(self, messages, tools):
         import httpx  # Offline config/runner imports need no HTTP dependency.
         self._client()
@@ -207,16 +252,9 @@ class ChatModel:
                 if not enabled or body.get('reasoning_effort') == {'type': 'none'}:
                     body.pop('reasoning_effort', None)
         else:
-            body = {'model': self.model, 'messages': messages,
-                # Optional Agent API controls use ordinary JSON Schema;
-                # the game bridge still validates all supplied arguments.
-                'tools': [{'type': 'function', 'function': {**tool, 'strict': tool.get('strict', True) and
-                    set(tool['parameters']['required']) == set(tool['parameters']['properties'])}}
-                    for tool in tools],
-                'tool_choice': 'auto', 'parallel_tool_calls': False,
-                'max_completion_tokens': self.options['max_completion_tokens']}
-            if enabled is not None:
-                body['chat_template_kwargs'] = {'enable_thinking': enabled}
+            body = self._openai_context(messages, tools, enabled)
+            body.update(tool_choice='auto', parallel_tool_calls=False,
+                        max_completion_tokens=self.options['max_completion_tokens'])
         if self.ppo_trace is not None:
             self.discard()
             body.update(return_token_ids=True, return_tokens_as_token_ids=True, logprobs=True,

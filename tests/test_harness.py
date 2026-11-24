@@ -176,7 +176,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 events, requests = [], []
 
                 async def model(messages, tools):
-                    _, public = model_request(messages, log=lambda *_: None, mode='task', turn=len(requests))
+                    _, public = await model_request(messages, log=lambda *_: None, mode='task', turn=len(requests))
                     requests.append(public)
                     if len(requests) == 1:
                         return reply(call('scan', 'find_blocks', {'block': 'stone', 'radius': 4, 'limit': 1}))
@@ -686,6 +686,54 @@ class HttpModelTests(unittest.IsolatedAsyncioTestCase):
             settings.max_turns = 3
             await run_harness(settings)
         self.assertEqual(seen, [False, True, False])
+
+    async def test_token_budget_drops_oldest_complete_turn_before_generation(self):
+        import httpx
+        from harness.game_tools import BY_NAME
+        from harness.model_coordinates import WorldCoordinateModel
+
+        tokenized, sent, events = [], [], []
+
+        def handle(request):
+            body = json.loads(request.content)
+            if request.url.path == '/tokenize':
+                tokenized.append(body)
+                results = sum(msg['role'] == 'tool' for msg in body['messages'])
+                return httpx.Response(200, json=dict(count=65 if results > 1 else 64, max_model_len=128))
+            sent.append(body)
+            answer = reply(call(f'look-{len(sent)}', 'inspect_block', {'position': {'x': 0, 'y': 63, 'z': 0}})) if len(sent) <= 2 else reply()
+            return httpx.Response(200, json={'choices': [{'message': answer['message']}]})
+
+        async def execute(tool_call, _):
+            return dict(call_id=tool_call['id'], tool='inspect_block', status='succeeded',
+                        data={'result': {'count': len(sent)}})
+
+        async def observe():
+            return dict(position={'x': 0, 'y': 64, 'z': 0}, dimension='overworld', alive=True)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            model = ChatModel(dict(endpoint_env='E', model_env='M', api_key_env='K', timeout_ms=500,
+                                   max_completion_tokens=64, enable_thinking=False, fit_context_tokens=True),
+                              {'E': 'http://test/v1/chat/completions', 'M': 'task'}, client)
+            settings = options(task=WorldCoordinateModel(model, mode='task', log=lambda *row: events.append(row)))
+            settings.max_context_chars = None
+            settings.modes[Mode.TASK].tools = [BY_NAME['inspect_block']]
+            settings.modes[Mode.TASK].execute = execute
+            settings.modes[Mode.TASK].observe = observe
+            await run_harness(settings, 'keep this goal')
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(len(tokenized), 4)
+        self.assertEqual(sent[-1]['messages'], tokenized[-1]['messages'])
+        self.assertEqual(sent[-1]['tools'], tokenized[-1]['tools'])
+        self.assertEqual(sent[-1]['chat_template_kwargs'], tokenized[-1]['chat_template_kwargs'])
+        final = sent[-1]['messages']
+        self.assertIn('keep this goal', json.dumps(final))
+        self.assertEqual([msg['role'] for msg in final if msg['role'] in ('assistant', 'tool')],
+                         ['assistant', 'tool'])
+        assistant, result = [msg for msg in final if msg['role'] in ('assistant', 'tool')]
+        self.assertEqual(assistant['tool_calls'][0]['id'], result['tool_call_id'])
+        self.assertEqual(json.loads(result['content'])['data']['result']['count'], 2)
+        self.assertEqual([event['dropped_turns'] for kind, event in events if kind == 'harness_context_trim'], [1])
 
     async def test_three_http_profiles_receive_only_their_mode_context(self):
         import httpx

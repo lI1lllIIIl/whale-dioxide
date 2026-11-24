@@ -9,7 +9,7 @@ from .thinking_gate import ACTIVATE_THINK, activation_result, thinking_request
 from .coordinates import COORDINATE_VERSION
 from .presentation import compact_messages
 from .identifiers import ModelIdentifiers
-from .context import ContextMemory, clean, compact_turn
+from .context import ContextMemory, clean, compact_turn, request_history
 from typing import Any, Awaitable, Callable, Protocol
 
 
@@ -533,11 +533,16 @@ async def _run(options, payload, runtime, handoffs):
                     break
         if not fitted:
             raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
+        # Formatting and model wrappers preserve message order. Keep the
+        # whole-turn boundaries for fitting the final, rendered request.
+        history = (1 + len(session.initial) + len(skill_messages), tuple(map(len, retained)))
         if saved:
             messages, tools = copy.deepcopy(saved['messages']), copy.deepcopy(saved['tools'])
+            history = saved.get('history', (0, ()))
         messages = compact_messages(messages)
         runtime.global_progress = copy.deepcopy(global_progress)
-        runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools, observation=state))
+        runtime.pending_request = copy.deepcopy(dict(mode=mode.value, messages=messages, tools=tools,
+                                                    observation=state, history=history))
         reflex = None
         if options.controller_assistance and handoffs and mode == Mode.INTERRUPT and handoffs.frame:
             first = handoffs.frame.setdefault('first_harness_turn', turn)
@@ -558,8 +563,12 @@ async def _run(options, payload, runtime, handoffs):
             options.log('harness_model_request', {'mode': mode.value, 'turn': turn,
                         'messages': copy.deepcopy(messages), 'tools': copy.deepcopy(tools),
                         **({'coordinate_space': 'world', 'coordinate_version': COORDINATE_VERSION} if options.coordinate_binding else {})})
-            with thinking_request(activated if mode == Mode.THINKING else None):
-                return await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
+            history_token = request_history.set(history)
+            try:
+                with thinking_request(activated if mode == Mode.THINKING else None):
+                    return await config.model.complete(copy.deepcopy(messages), copy.deepcopy(tools))
+            finally:
+                request_history.reset(history_token)
         try:
             reply = await manager.guard(generate, mode=mode, phase='generation') if manager else await generate()
         except InterruptRequested as interruption:

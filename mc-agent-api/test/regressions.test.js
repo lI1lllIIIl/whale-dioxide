@@ -91,12 +91,19 @@ test('repeated deaths preserve the session and emit the usual death events', asy
   configure({ config: DEFAULTS, createReadiness: () => ({ attach() {} }) })
   const session = new Session('test', 'DeathProbe', { name: 'DeathProbe' }, {})
   session.connect()
-  for (let i = 0; i < 4; i++) {
+  const dimensions = ['overworld', 'the_nether', 'the_end', 'overworld']
+  bot.game = {}
+  for (const dimension of dimensions) {
+    bot.game.dimension = dimension
     session.alive = true
     bot.emit('death')
     assert.equal(session.alive, false)
     assert.equal(session.bot, bot)
+    assert.equal(session.lastDeath.dimension, dimension)
   }
+  bot.game.dimension = 'the_end'
+  assert.equal(session.lastDeath.dimension, 'overworld')
+  assert.deepEqual(session.events.map(event => event.dimension), dimensions)
   assert.equal(bot.quit.mock.callCount(), 0)
   assert.deepEqual(session.events.map(event => event.type), ['death', 'death', 'death', 'death'])
   session.bot = null

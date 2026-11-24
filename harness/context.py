@@ -1,4 +1,5 @@
 """Bounded, session-private facts from actual tool feedback; no model/oracle summaries."""
+from contextvars import ContextVar
 import copy
 import json
 import math
@@ -6,6 +7,7 @@ from .entity_observation import summarize_entities
 from .presentation import compact_data, redundant_fields, model_data
 
 CONTEXT_VERSION = 'private-facts-navigation-feedback-v5'
+request_history = ContextVar('request_history', default=(0, ()))
 RUNTIME_FIELDS = {'observed_at', 'started_at', 'elapsed_ms', 'call_id', 'tick'}
 READ_ONLY = {'observe', 'inspect_inventory', 'inspect_block', 'inspect_container', 'find_blocks', 'query_recipe', 'read_skill', 'switch_mode', 'activate_think'}
 

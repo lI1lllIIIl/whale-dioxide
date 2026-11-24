@@ -22,6 +22,8 @@ async def _recover_drops(game, timeout):
     death = status.get('last_death')
     if not death:
         raise HarnessError('no_death_location', 'No recorded death location; observe before choosing a recovery route')
+    if not death.get('dimension'):
+        raise HarnessError('unknown_death_dimension', 'The game did not record the death dimension')
     if death['dimension'] != status['dimension']:
         raise HarnessError('wrong_dimension', 'Death drops are in another dimension; no cross-dimension route is known')
     before = inventory_counts(await game._request('GET', '/inventory'))

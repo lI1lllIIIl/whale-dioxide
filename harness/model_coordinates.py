@@ -206,9 +206,13 @@ class DecisionCoordinates:
         return resolved
 
 
-def model_request(messages, *, log, mode, turn, identifiers=None):
+async def model_request(messages, *, log, mode, turn, identifiers=None, fit=None):
     decision = DecisionCoordinates(messages, mode=mode, identifiers=identifiers)
     public = decision.messages()
+    if fit is not None:
+        public, trim = await fit(public)
+        if trim:
+            log('harness_context_trim', dict(mode=mode, **trim))
     log('harness_model_request_world', dict(mode=mode, turn=turn, messages=copy.deepcopy(public),
         coordinate_version=COORDINATE_VERSION, coordinate_space='world'))
     return decision, public
@@ -239,9 +243,13 @@ class WorldCoordinateModel:
         return getattr(self.model, name)
 
     async def complete(self, messages, tools):
+        from .context import request_history
         from .runner import HarnessError
-        decision, public = model_request(messages, log=self.log, mode=self.mode, turn=None,
-                                        identifiers=self.identifiers)
+        fit_context = getattr(self.model, 'fit_context', None)
+        decision, public = await model_request(
+            messages, log=self.log, mode=self.mode, turn=None, identifiers=self.identifiers,
+            fit=None if fit_context is None else lambda prompt: fit_context(prompt, tools, request_history.get()),
+        )
         try:
             reply = await self.model.complete(public, tools)
         except HarnessError as error:

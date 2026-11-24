@@ -512,7 +512,7 @@ class Session {
     s.bot.on('death', () => {
       s.alive = false
       if (s.readiness.guardsWorld && !s.readiness.isReady()) return
-      s.lastDeath = { pos: fmt(s.bot.entity.position), t: Date.now(), dropped_items_at: fmt(s.bot.entity.position) }
+      s.lastDeath = { pos: fmt(s.bot.entity.position), dimension: s.bot.game.dimension, t: Date.now(), dropped_items_at: fmt(s.bot.entity.position) }
       s.pushEvent('death', s.lastDeath); s.releaseHeld(); s.interrupt('death')
       s.clearPosture()
     })
