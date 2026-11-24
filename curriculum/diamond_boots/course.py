@@ -1,0 +1,202 @@
+"""Hybrid v9 survival-to-diamond-boots curriculum course (all composite skills enabled)."""
+import asyncio
+from functools import partial
+import time
+from pathlib import Path
+
+from curriculum import BLIND_SEEDS, Course
+from curriculum.armor import holdings
+from curriculum.reward import score_objective
+from harness.hybrid_skills import READY_FOODS
+
+GOAL = (
+    'Survive in this natural world, progress through wood, stone, and iron gear '
+    '(iron_pickaxe, lava_bucket, shield, iron armor), descend safely to Y=-54, '
+    'mine 4 diamonds, and craft and equip diamond_boots.'
+)
+
+IRON_ARMOR_ITEMS = ('iron_helmet', 'iron_chestplate', 'iron_leggings', 'iron_boots')
+
+# Four balanced scenarios per stage batch (all non-blind seeds; fresh + post-iron starts).
+SCENARIOS = (
+    (
+        'post_iron_deep_mine',
+        dict(
+            iron_pickaxe=2, shield=1, bucket=1, iron_chestplate=1,
+            crafting_table=1, torch=24, cooked_beef=10, cobblestone=32, oak_planks=8,
+        ),
+        720_000,
+    ),
+    (
+        'raw_iron_to_diamond',
+        dict(
+            stone_pickaxe=1, raw_iron=14, coal=8, furnace=1,
+            crafting_table=1, oak_log=8, beef=6, cobblestone=16,
+        ),
+        840_000,
+    ),
+    (
+        'stone_to_diamond',
+        dict(
+            stone_pickaxe=1, stone_sword=1, furnace=1,
+            crafting_table=1, oak_log=6, bread=4,
+        ),
+        900_000,
+    ),
+    (
+        'fresh_survival_full',
+        {},
+        960_000,
+    ),
+)
+
+
+def objective(inventory):
+    counts = holdings(inventory)
+    armor_slots = inventory.get('armor') or {}
+    feet_item = armor_slots.get('feet')
+    feet_name = feet_item.get('name') if isinstance(feet_item, dict) else (feet_item if isinstance(feet_item, str) else None)
+    offhand = inventory.get('offhand')
+    offhand_name = offhand.get('name') if isinstance(offhand, dict) else (offhand if isinstance(offhand, str) else None)
+
+    has_iron_pick = counts.get('iron_pickaxe', 0) > 0 or counts.get('diamond_pickaxe', 0) > 0
+    has_lava_bucket = counts.get('lava_bucket', 0) > 0
+    has_shield = counts.get('shield', 0) > 0 or offhand_name == 'shield'
+    iron_armor_count = sum(1 for piece in IRON_ARMOR_ITEMS if counts.get(piece, 0) > 0)
+    ready_food = sum(counts.get(item, 0) for item in READY_FOODS)
+    diamonds = counts.get('diamond', 0)
+    has_diamond_boots = counts.get('diamond_boots', 0) > 0 or feet_name == 'diamond_boots'
+    equipped_diamond_boots = feet_name == 'diamond_boots'
+    diamond_progress = min(4, diamonds + (4 if has_diamond_boots else 0))
+
+    return dict(
+        has_iron_pick=bool(has_iron_pick),
+        has_lava_bucket=bool(has_lava_bucket),
+        has_shield=bool(has_shield),
+        iron_armor_count=int(iron_armor_count),
+        ready_food=int(min(8, ready_food)),
+        diamond_progress=int(diamond_progress),
+        has_diamond_boots=bool(has_diamond_boots),
+        equipped_diamond_boots=bool(equipped_diamond_boots),
+        complete=bool(has_diamond_boots),
+    )
+
+
+def plan(checkpoint_manifest, stage_name):
+    number, role = stage_name.split('-')
+    stage = int(number)
+    seed_base = 20266000 + stage * 10
+    worlds = []
+    for slot, (kind, starter, timeout_ms) in enumerate(SCENARIOS):
+        seed = seed_base + slot
+        assert seed not in BLIND_SEEDS, f'Blind seed leak: {seed}'
+        world = dict(
+            tag=f'{role}-db{slot + 1:02d}',
+            batch=0,
+            slot=slot,
+            port=25920 + slot,
+            difficulty='normal',
+            seed=seed,
+            username=f'DiaV9_{stage}_{slot}',
+            start='fresh',
+            ckpt_kind=kind,
+            run_timeout_ms=timeout_ms,
+        )
+        if starter:
+            world['starter_inventory'] = dict(starter)
+        worlds.append(world)
+    return worlds
+
+
+def apply(world, episodes, role, cutoff=None):
+    seen_iron_pick = False
+    seen_lava = False
+    seen_shield = False
+    best_armor = 0
+    best_food = 0
+    best_diamonds = 0
+    seen_boots = False
+    seen_equipped = False
+
+    def gain(data):
+        nonlocal seen_iron_pick, seen_lava, seen_shield
+        nonlocal best_armor, best_food, best_diamonds, seen_boots, seen_equipped
+
+        reward = 0.0
+        details = {}
+
+        if data.get('has_iron_pick') and not seen_iron_pick:
+            seen_iron_pick = True
+            reward += 0.20
+            details['iron_pickaxe'] = True
+        if data.get('has_lava_bucket') and not seen_lava:
+            seen_lava = True
+            reward += 0.25
+            details['lava_bucket'] = True
+        if data.get('has_shield') and not seen_shield:
+            seen_shield = True
+            reward += 0.10
+            details['shield'] = True
+
+        armor_now = int(data.get('iron_armor_count', 0))
+        if armor_now > best_armor:
+            if best_armor == 0:
+                reward += 0.15 + 0.05 * max(0, armor_now - 1)
+            else:
+                reward += 0.05 * (armor_now - best_armor)
+            details['armor_gain'] = armor_now - best_armor
+            best_armor = armor_now
+
+        food_now = int(data.get('ready_food', 0))
+        if food_now > best_food:
+            reward += 0.10 * (food_now - best_food) / 8.0
+            details['food_gain'] = food_now - best_food
+            best_food = food_now
+
+        dia_now = int(data.get('diamond_progress', 0))
+        if dia_now > best_diamonds:
+            reward += 0.25 * (dia_now - best_diamonds)
+            details['diamond_gain'] = dia_now - best_diamonds
+            best_diamonds = dia_now
+
+        if data.get('has_diamond_boots') and not seen_boots:
+            seen_boots = True
+            reward += 1.50
+            details['diamond_boots'] = True
+
+        if data.get('equipped_diamond_boots') and not seen_equipped:
+            seen_equipped = True
+            reward += 0.30
+            details['equipped_diamond_boots'] = True
+
+        return reward, details
+
+    score_objective(world, episodes, role, cutoff, 'diamond_boots', gain)
+
+
+def objective_for(world, pois):
+    async def observe(game, turn):
+        inventory = await game.rpc('inventory')
+        starter = world.get('starter_inventory') if turn is None else None
+        if starter:
+            deadline = time.monotonic() + 5
+            while any(holdings(inventory).get(item, 0) < count for item, count in starter.items()):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('Diamond-boots start inventory was not delivered')
+                await asyncio.sleep(0.1)
+                inventory = await game.rpc('inventory')
+        return objective(inventory)
+
+    return observe
+
+
+def create_course(checkpoint_manifest):
+    return Course(
+        goal=GOAL,
+        plan=partial(plan, checkpoint_manifest),
+        reward=apply,
+        objective=objective_for,
+        prompt=Path(__file__).with_name('prompt.txt'),
+        excluded_task_tools=(),
+        metric='diamond_boots',
+    )

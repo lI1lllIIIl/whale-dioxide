@@ -3,7 +3,7 @@ import asyncio
 import math
 from pathlib import Path
 
-from .game_tools import FACES, POSITION, choices, integer, point, tool, validate
+from .game_tools import FACES, POSITION, choices, coords, integer, point, tool, validate
 from .local_map import SOIL, STONE
 from .runner import HarnessError, TransportError
 
@@ -71,6 +71,14 @@ async def execute_game_skill(game, name, args):
         if 'all' in args:
             body['all'] = bool(args['all'])
         return await game._post('/drop', **body)
+    if name == 'interact_with_item':
+        if not isinstance(args, dict) or not isinstance(args.get('position'), dict) or not isinstance(args.get('item'), str):
+            raise HarnessError('invalid_arguments', 'interact_with_item requires position and string item')
+        return await game._post(
+            '/interact',
+            pos=coords(args['position']),
+            item=args['item'].removeprefix('minecraft:'),
+        )
     if name == 'navigate_1321':
         if not isinstance(args, dict):
             raise HarnessError('invalid_arguments', 'navigate_1321 requires dict args')
@@ -97,6 +105,9 @@ async def execute_game_skill(game, name, args):
             if k in args:
                 body[k] = args[k].removeprefix('minecraft:') if k == 'weapon' and isinstance(args[k], str) else args[k]
         return await game._post('/attack', **body)
+    if name == 'mine_diamonds_step':
+        from .mine_diamonds import mine_diamonds_step
+        return await mine_diamonds_step(game, args or {})
     if name == 'read_skill':
         validate(READ_SKILL['parameters'], args)
         files = guides()
@@ -168,7 +179,7 @@ async def cut_block(game, pos, block, *, clear_falling, landing_y):
     return len(falling) + 1
 
 
-async def excavate(game, name, args, *, protect=None):
+async def excavate(game, name, args, *, protect=None, ores=ORES):
     status = await game._request('GET', '/status')
     x, y, z = map(math.floor, status['pos'])
     dx, _, dz = FACES[args['direction']]
@@ -208,11 +219,12 @@ async def excavate(game, name, args, *, protect=None):
             for h in range(y + 1, ny - 1, -1):
                 pos = [nx, h, nz]
                 block = column[h]
-                if block in ORES:
+                if block in ores:
                     # The pickup can move the bot to the ore before we resume this cut.
                     if protect:
                         await seal()
-                    result = dict(stopped='iron_exposed', ore=block, ore_position=point(pos),
+                    stop_tag = 'iron_exposed' if ores == ORES else 'ore_exposed'
+                    result = dict(stopped=stop_tag, ore=block, ore_position=point(pos),
                                   steps_completed=completed, blocks_dug=dug, last_completed_position=point([x, y, z]))
                     if protect:
                         result['protected_landing'] = point((nx, ny, nz))

@@ -1,0 +1,370 @@
+"""Comprehensive CPU unit tests for Hybrid v9 survival + diamond_boots upgrades."""
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from curriculum import load_course
+from curriculum.registry import BLIND_SEEDS, get_spec, validate_no_blind_seed_leak
+from harness.game_tools import TOOLS, execute
+from harness.hybrid_skills import (
+    HYBRID_BY_NAME,
+    HybridSkillExecutor,
+    _SkillContext,
+    _total_food_portions,
+)
+from harness.mine_diamonds import mine_diamonds_step
+
+
+class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
+    def test_internal_tools_hidden_from_base_tools_and_diamond_boots_registered(self):
+        base_names = {t['name'] for t in TOOLS}
+        self.assertNotIn('interact_with_item', base_names)
+        self.assertNotIn('mine_diamonds_step', base_names)
+        self.assertIn('skill_mine_diamond_boots', HYBRID_BY_NAME)
+        spec = get_spec('diamond_boots')
+        self.assertEqual(spec.metric, 'diamond_boots')
+
+    async def test_interact_with_item_posts_bucket_payload(self):
+        game = AsyncMock()
+        game._post.return_value = {'bucket': 'lava_bucket'}
+        await execute(game, 'interact_with_item', {'position': {'x': 1, 'y': -54, 'z': 2}, 'item': 'minecraft:bucket'})
+        game._post.assert_awaited_with('/interact', pos=[1, -54, 2], item='bucket')
+
+    async def test_hay_block_to_wheat_to_bread_conversion(self):
+        inv = {'hay_block': 2, 'oak_planks': 4}
+        calls = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            calls.append((name, args))
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'nearby_entities': [],
+                }}}
+            if name == 'craft' and args['item'] == 'wheat':
+                cnt = args['count']
+                hay_used = (cnt + 8) // 9
+                inv['hay_block'] = max(0, inv.get('hay_block', 0) - hay_used)
+                inv['wheat'] = inv.get('wheat', 0) + hay_used * 9
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            if name == 'craft' and args['item'] == 'bread':
+                cnt = args['count']
+                inv['wheat'] -= cnt * 3
+                inv['bread'] = inv.get('bread', 0) + cnt
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'h1'}, {'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'nearby_entities': []}, dict(inv))
+        self.assertEqual(_total_food_portions(inv), 6)
+        made = await ex._craft_bread_from_hay_and_wheat(ctx)
+        self.assertEqual(made, 6)
+        self.assertEqual(inv['bread'], 6)
+        self.assertEqual(inv['hay_block'], 0)
+        self.assertEqual(inv['wheat'], 0)
+
+    async def test_safe_auto_eat_skips_combat_and_hostiles_and_unsafe_foods(self):
+        inv = {'cooked_beef': 2, 'beef': 2, 'chicken': 2, 'rotten_flesh': 3}
+        eaten = []
+        state = {'food': 12, 'health': 18, 'hostiles': [{'type': 'hostile', 'name': 'zombie', 'id': 1, 'position': {'x': 4, 'y': 64, 'z': 0}}]}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 64, 'z': 0}, 'health': state['health'], 'food': state['food'],
+                    'inventory': dict(inv), 'nearby_entities': list(state['hostiles']),
+                }}}
+            if name == 'use_item':
+                item = args['item']
+                eaten.append(item)
+                inv[item] -= 1
+                state['food'] = min(20, state['food'] + 6)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'used': item}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'e1'}, {
+            'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 18, 'food': 12,
+            'inventory': dict(inv), 'nearby_entities': list(state['hostiles']),
+        }, dict(inv))
+
+        # 1) Hostile within 4 blocks (<= 6.0) -> MUST NOT eat!
+        self.assertFalse(await ex._safe_auto_eat(ctx))
+        self.assertEqual(eaten, [])
+
+        # 2) Clear hostiles, but in_combat=True -> MUST NOT eat!
+        state['hostiles'] = []
+        ctx.obs['nearby_entities'] = []
+        self.assertFalse(await ex._safe_auto_eat(ctx, in_combat=True))
+        self.assertEqual(eaten, [])
+
+        # 3) Safe out of combat & food=12 <= 14 -> eats READY_FOODS (cooked_beef)!
+        self.assertTrue(await ex._safe_auto_eat(ctx))
+        self.assertEqual(eaten, ['cooked_beef'])
+
+        # 4) Only raw chicken & rotten_flesh when starving (food=4) -> NEVER eats them!
+        inv.clear()
+        inv.update({'chicken': 2, 'rotten_flesh': 3})
+        state['food'] = 4
+        ctx.obs['food'] = 4
+        ctx.obs['inventory'] = dict(inv)
+        self.assertFalse(await ex._safe_auto_eat(ctx))
+
+        # 5) Safe raw beef when starving (food=4 <= 6) -> allowed emergency eat!
+        inv['beef'] = 1
+        ctx.obs['inventory'] = dict(inv)
+        self.assertTrue(await ex._safe_auto_eat(ctx))
+        self.assertEqual(eaten[-1], 'beef')
+
+    async def test_surface_food_patrol_guards_exit_rules_and_no_mid_collection_abort(self):
+        # Test A: Underground (y=16) with 0 food -> MUST NEVER trigger!
+        g_mock = AsyncMock()
+        ex = HybridSkillExecutor(g_mock, g_mock.execute)
+        ctx_ug = _SkillContext({'id': 'p_ug'}, {'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20, 'inventory': {}, 'nearby_entities': []}, {})
+        res_ug = await ex._run_surface_food_patrol(ctx_ug)
+        self.assertFalse(res_ug['triggered'])
+        self.assertEqual(res_ug['reason'], 'underground')
+
+        # Test B: Surface with food > 0 -> MUST NEVER trigger!
+        ctx_has = _SkillContext({'id': 'p_has'}, {'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20, 'inventory': {'bread': 1}, 'nearby_entities': []}, {'bread': 1})
+        res_has = await ex._run_surface_food_patrol(ctx_has)
+        self.assertFalse(res_has['triggered'])
+        self.assertEqual(res_has['reason'], 'already_has_food')
+
+        # Test C: Surface with 0 food, hay_blocks nearby -> reaches >= 8 bread (3 hay -> 9 bread) and exits with target_reached!
+        inv_c = {}
+        hay_blocks = [
+            {'name': 'hay_block', 'position': {'x': 2, 'y': 64, 'z': 0}},
+            {'name': 'hay_block', 'position': {'x': 3, 'y': 64, 'z': 0}},
+            {'name': 'hay_block', 'position': {'x': 4, 'y': 64, 'z': 0}},
+            {'name': 'hay_block', 'position': {'x': 5, 'y': 64, 'z': 0}},
+        ]
+
+        async def fake_exec_c(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv_c), 'nearby_entities': [],
+                }}}
+            if name == 'find_blocks' and args['block'] == 'hay_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': list(hay_blocks)}}
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'dig_block':
+                pos = args['position']
+                hay_blocks[:] = [b for b in hay_blocks if b['position'] != pos]
+                inv_c['hay_block'] = inv_c.get('hay_block', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'hay_block'}}}
+            if name == 'craft' and args['item'] == 'wheat':
+                used = inv_c.pop('hay_block', 0)
+                inv_c['wheat'] = inv_c.get('wheat', 0) + used * 9
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv_c)}}}
+            if name == 'craft' and args['item'] == 'bread':
+                cnt = args['count']
+                inv_c['wheat'] -= cnt * 3
+                inv_c['bread'] = inv_c.get('bread', 0) + cnt
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv_c)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_c = AsyncMock(); g_c.execute = fake_exec_c
+        ex_c = HybridSkillExecutor(g_c, fake_exec_c, food_patrol_budget_sec=75.0, food_patrol_target=8)
+        ctx_c = _SkillContext({'id': 'p_c'}, {'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20, 'inventory': {}, 'nearby_entities': []}, {})
+        res_c = await ex_c._run_surface_food_patrol(ctx_c)
+        self.assertTrue(res_c['triggered'])
+        self.assertEqual(res_c['reason'], 'target_reached')
+        self.assertGreaterEqual(inv_c['bread'], 8)
+        self.assertEqual(len(hay_blocks), 1)  # Stopped right after 3rd hay_block (9 bread >= 8), left 4th untouched!
+
+        # Cooldown prevents immediate re-trigger even if food were 0 again.
+        ctx_cd = _SkillContext({'id': 'p_cd'}, {'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20, 'inventory': {}, 'nearby_entities': []}, {})
+        res_cd = await ex_c._run_surface_food_patrol(ctx_cd)
+        self.assertFalse(res_cd['triggered'])
+        self.assertEqual(res_cd['reason'], 'cooldown')
+
+        # Test D: Countdown expires WHILE collecting an animal -> MUST finish collecting it,
+        # then see no more targets + expired timer -> exit cleanly with expired_no_targets!
+        inv_d = {}
+        animals = [{'type': 'animal', 'name': 'cow', 'id': 101, 'position': {'x': 3, 'y': 64, 'z': 0}}]
+        fake_clock = [1000.0]
+
+        async def fake_exec_d(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv_d), 'nearby_entities': list(animals),
+                }}}
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'attack_entity':
+                # Simulate countdown expiring mid-hunt (advance clock past 75s budget!)
+                fake_clock[0] += 80.0
+                animals.clear()
+                inv_d['beef'] = 3
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'killed': True}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_d = AsyncMock(); g_d.execute = fake_exec_d
+        ex_d = HybridSkillExecutor(g_d, fake_exec_d, food_patrol_budget_sec=75.0, food_patrol_target=8)
+        ctx_d = _SkillContext({'id': 'p_d'}, {'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20, 'inventory': {}, 'nearby_entities': list(animals)}, {})
+        with patch('harness.hybrid_skills.time.monotonic', side_effect=lambda: fake_clock[0]):
+            res_d = await ex_d._run_surface_food_patrol(ctx_d)
+        self.assertTrue(res_d['triggered'])
+        self.assertEqual(res_d['reason'], 'expired_no_targets')
+        self.assertEqual(inv_d.get('beef'), 3)  # Finished collecting the cow even though timer expired mid-hunt!
+
+    async def test_smelt_iron_gear_cooks_meat_and_follows_progressive_iron_order(self):
+        inv = {
+            'stone_pickaxe': 1, 'raw_iron': 15, 'coal': 4, 'furnace': 1,
+            'oak_planks': 12, 'stick': 4, 'beef': 5, 'crafting_table': 1,
+        }
+        state = {'offhand': None, 'armor': {}, 'held': 'stone_pickaxe'}
+        crafted_order = []
+        smelted_items = []
+        lava_calls = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': state['held'],
+                    'offhand_item': state['offhand'], 'armor': dict(state['armor']),
+                    'nearby_entities': [],
+                }}}
+            if name == 'find_blocks':
+                if args['block'] == 'lava':
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [
+                        {'name': 'lava', 'position': {'x': 4, 'y': 16, 'z': 0}, 'properties': {'level': 0}},
+                    ]}}
+                if args['block'] == 'furnace':
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [
+                        {'name': 'furnace', 'position': {'x': 1, 'y': 16, 'z': 0}},
+                    ]}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'smelt':
+                item, cnt = args['item'], args['count']
+                smelted_items.append((item, cnt))
+                inv[item] -= cnt
+                inv[args['fuel']] -= args.get('fuel_count', 1)
+                out_name = 'iron_ingot' if item == 'raw_iron' else f'cooked_{item}'
+                inv[out_name] = inv.get(out_name, 0) + cnt
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'item': out_name, 'produced': cnt}}}
+            if name == 'craft':
+                item = args['item']
+                costs = {'iron_pickaxe': 3, 'bucket': 3, 'shield': 1, 'iron_chestplate': 8, 'iron_leggings': 7, 'iron_helmet': 5, 'iron_boots': 4, 'iron_sword': 2}
+                if item in costs:
+                    inv['iron_ingot'] -= costs[item]
+                    inv[item] = inv.get(item, 0) + 1
+                    crafted_order.append(item)
+                elif item == 'stick':
+                    inv['oak_planks'] -= 2
+                    inv['stick'] = inv.get('stick', 0) + 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            if name == 'interact_with_item':
+                lava_calls.append(args)
+                inv['bucket'] -= 1
+                inv['lava_bucket'] = inv.get('lava_bucket', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'bucket': 'lava_bucket'}}}
+            if name == 'equip':
+                item, slot = args['item'], args['slot']
+                if slot == 'off-hand':
+                    state['offhand'] = item
+                elif slot in ('head', 'torso', 'legs', 'feet'):
+                    state['armor'][slot] = item
+                else:
+                    state['held'] = item
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'equipped': item}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        res = await ex({'id': 's1', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 15})
+        self.assertEqual(res['status'], 'succeeded')
+        # 15 iron = iron_pickaxe (3) + bucket (3) + shield (1) + iron_chestplate (8) = 15 in EXACT order!
+        self.assertEqual(crafted_order, ['iron_pickaxe', 'bucket', 'shield', 'iron_chestplate'])
+        self.assertEqual(len(lava_calls), 1)
+        self.assertEqual(inv.get('lava_bucket'), 1)  # Keeps lava_bucket (user A2)!
+        self.assertEqual(state['offhand'], 'shield')
+        self.assertEqual(state['armor'].get('torso'), 'iron_chestplate')
+        # Cooked raw beef underground using spare coal in the same furnace!
+        self.assertTrue(any(item == 'beef' for item, _ in smelted_items))
+        self.assertEqual(inv.get('cooked_beef'), 5)
+
+    async def test_skill_mine_diamond_boots_requires_iron_pick_and_crafts_equips_at_4_diamonds(self):
+        # 1) Rejects stone_pickaxe only
+        inv_stone = {'stone_pickaxe': 1}
+
+        async def fake_exec_stone(call, args):
+            if call['function']['name'] == 'observe':
+                return {'call_id': call['id'], 'tool': 'observe', 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv_stone), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+                }}}
+            return {'call_id': call['id'], 'tool': call['function']['name'], 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_s = AsyncMock(); g_s.execute = fake_exec_stone
+        ex_s = HybridSkillExecutor(g_s, fake_exec_stone)
+        res_s = await ex_s({'id': 'd0', 'function': {'name': 'skill_mine_diamond_boots'}}, {})
+        self.assertEqual(res_s['status'], 'failed')
+        self.assertEqual(res_s['error']['code'], 'need_iron_pickaxe')
+
+        # 2) With iron_pickaxe: mines segments -> hits 4 diamonds -> immediately crafts & equips diamond_boots!
+        inv = {'iron_pickaxe': 1, 'shield': 1, 'crafting_table': 1, 'cooked_beef': 4, 'torch': 8}
+        state = {'pos': {'x': 0, 'y': -40, 'z': 0}, 'offhand': None, 'armor': {}, 'seg': 0}
+
+        async def fake_exec_dia(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'iron_pickaxe',
+                    'offhand_item': state['offhand'], 'armor': dict(state['armor']),
+                    'nearby_entities': [],
+                }}}
+            if name == 'mine_diamonds_step':
+                state['seg'] += 1
+                state['pos']['y'] = -54
+                inv['diamond'] = inv.get('diamond', 0) + 2
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'diamonds_in_inv': inv['diamond'], 'direction': 'north', 'steps_completed': 12,
+                }}}
+            if name == 'craft' and args['item'] == 'diamond_boots':
+                inv['diamond'] -= 4
+                inv['diamond_boots'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            if name == 'equip':
+                if args['slot'] == 'feet':
+                    state['armor']['feet'] = args['item']
+                elif args['slot'] == 'off-hand':
+                    state['offhand'] = args['item']
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'equipped': args['item']}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_d = AsyncMock(); g_d.execute = fake_exec_dia
+        ex_d = HybridSkillExecutor(g_d, fake_exec_dia)
+        res_d = await ex_d({'id': 'd1', 'function': {'name': 'skill_mine_diamond_boots'}}, {'target_y': -54, 'max_segments': 10})
+        self.assertEqual(res_d['status'], 'succeeded')
+        self.assertTrue(res_d['data']['result']['diamond_boots'])
+        self.assertEqual(state['seg'], 2)  # Stopped IMMEDIATELY after 2nd segment (4 diamonds)!
+        self.assertEqual(state['armor'].get('feet'), 'diamond_boots')
+        self.assertEqual(state['offhand'], 'shield')
+
+    def test_diamond_boots_course_plan_no_blind_leak_and_all_skills_enabled(self):
+        from pathlib import Path
+        course = load_course('diamond_boots', Path('/tmp/fake-run'))
+        self.assertEqual(course.excluded_task_tools, ())
+        for stage in ('22-thinking', '23-task', '24-thinking', '25-task'):
+            worlds = course.plan(stage)
+            self.assertEqual(len(worlds), 4)
+            validate_no_blind_seed_leak(worlds)
+            for w in worlds:
+                self.assertNotIn(int(w['seed']), BLIND_SEEDS)
+
+
+if __name__ == '__main__':
+    unittest.main()

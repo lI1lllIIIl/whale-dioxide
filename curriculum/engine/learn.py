@@ -255,10 +255,12 @@ def main(argv=None):
         update=update,
     ))
     tmp.rename(stage / 'checkpoint')
+    def _fmt(val, spec='.4f'):
+        return format(val, spec) if isinstance(val, (int, float)) else str(val)
     print(
-        f'[{stage.name}] PPO SAVED v={pol.version} EV={update.get("old_value_explained_variance"):.4f} '
-        f'vloss={u0.get("value_loss"):.4f} approx_kl={u0.get("approx_kl"):.6f} '
-        f'ref_kl={u0.get("reference_kl")} clip={u0.get("clip_fraction"):.4f} '
+        f'[{stage.name}] PPO SAVED v={pol.version} EV={_fmt(update.get("old_value_explained_variance"))} '
+        f'vloss={_fmt(u0.get("value_loss"))} approx_kl={_fmt(u0.get("approx_kl"), ".6f")} '
+        f'ref_kl={u0.get("reference_kl")} clip={_fmt(u0.get("clip_fraction"))} '
         f'critic_norm={vh_norm_before:.4f}->{vh_norm_after:.4f}',
         flush=True,
     )

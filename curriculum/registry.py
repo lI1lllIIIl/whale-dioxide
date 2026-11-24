@@ -27,6 +27,14 @@ REGISTRY: dict[str, CourseSpec] = {
         description='Pure survival progression from bare hands through wood, stone, smelting, and iron pickaxe (v8).',
         course_module='curriculum.iron_pickaxe.course',
     ),
+    'diamond_boots': CourseSpec(
+        name='diamond_boots',
+        backend='cycle',
+        roles=('thinking', 'task'),
+        metric='diamond_boots',
+        description='Hybrid v9 survival progression through wood/food, stone, iron/lava/shield/armor, Y=-54 deep mining, and diamond_boots.',
+        course_module='curriculum.diamond_boots.course',
+    ),
     'food': CourseSpec(
         name='food',
         backend='cycle',

@@ -16,10 +16,12 @@ MELEE_SWORDS = ('netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword',
 MELEE_AXES = ('netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe')
 MELEE_WEAPONS = MELEE_SWORDS + MELEE_AXES
 PICKAXES = ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe', 'wooden_pickaxe')
+DIAMOND_PICKAXES = ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe')
 AXES = ('netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe')
 VALUABLE_DROP_ITEMS = frozenset((
     'raw_iron', 'iron_ingot', 'diamond', 'coal', 'charcoal', 'crafting_table', 'furnace',
     'beef', 'porkchop', 'mutton', 'chicken', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken',
+    'hay_block', 'wheat', 'bread', 'apple', 'sweet_berries', 'bucket', 'lava_bucket', 'shield',
 ))
 JUNK_DROP_PRIORITY = (
     'rotten_flesh', 'wheat_seeds', 'melon_seeds', 'pumpkin_seeds', 'beetroot_seeds',
@@ -27,9 +29,13 @@ JUNK_DROP_PRIORITY = (
     'oxeye_daisy', 'spider_eye', 'bone', 'string', 'gravel', 'flint', 'diorite', 'granite',
     'andesite', 'tuff', 'dirt', 'cobbled_deepslate', 'raw_copper',
 )
-BASIC_2X2_ITEMS = frozenset((*PLANK_TYPES, 'stick', 'crafting_table', 'torch'))
+BASIC_2X2_ITEMS = frozenset((*PLANK_TYPES, 'stick', 'crafting_table', 'torch', 'wheat'))
 COAL_TARGET_SURFACE = 10
 COAL_TARGET_UNDERGROUND = 12
+SURFACE_FOOD_PATROL_MIN_Y = 56.0
+SURFACE_FOOD_PATROL_DEFAULT_SEC = 75.0
+SURFACE_FOOD_PATROL_TARGET = 8
+SURFACE_FOOD_PATROL_COOLDOWN_SEC = 300.0
 
 READY_FOODS = (
     'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken',
@@ -38,11 +44,20 @@ READY_FOODS = (
     'pumpkin_pie',
 )
 RAW_MEATS = ('beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'cod', 'salmon')
+# Emergency raw meats safe to eat when starving (food <= 6): excludes raw chicken (hunger effect) and rotten_flesh.
+SAFE_EMERGENCY_RAW_MEATS = ('beef', 'porkchop', 'mutton', 'rabbit', 'cod', 'salmon')
 HUNT_MEAT = {
     'cow': ('beef', 'cooked_beef'), 'sheep': ('mutton', 'cooked_mutton'),
     'pig': ('porkchop', 'cooked_porkchop'), 'chicken': ('chicken', 'cooked_chicken'),
 }
-EDIBLE_FOODS = READY_FOODS + RAW_MEATS + ('potato',)
+EDIBLE_FOODS = READY_FOODS + SAFE_EMERGENCY_RAW_MEATS + ('potato',)
+SURFACE_FOOD_DROPS = frozenset(READY_FOODS + RAW_MEATS + ('hay_block', 'wheat', 'potato'))
+IRON_ARMOR_PLAN = (
+    ('iron_chestplate', 8, 'torso'),
+    ('iron_leggings', 7, 'legs'),
+    ('iron_helmet', 5, 'head'),
+    ('iron_boots', 4, 'feet'),
+)
 
 HYBRID_TOOLS = [
     {
@@ -59,7 +74,7 @@ HYBRID_TOOLS = [
     },
     {
         'name': 'skill_gather_wood_and_tools',
-        'description': 'Composite skill: collect nearby wood logs, craft planks and sticks, place a crafting table if needed, and craft basic wooden tools (wooden_pickaxe, wooden_sword, wooden_axe).',
+        'description': 'Composite skill: collect nearby wood logs, craft planks and sticks, place a crafting table if needed, craft basic wooden tools (wooden_pickaxe, wooden_sword, wooden_axe), and if on the surface with zero food perform one bounded surface food patrol (animals, hay_block->bread, sweet berries, apples).',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -83,16 +98,16 @@ HYBRID_TOOLS = [
     },
     {
         'name': 'skill_hunt_food',
-        'description': 'Hunt one nearby cow, sheep, pig or chicken and collect its meat. Chooses the nearest observed eligible animal and verifies meat gained in inventory.',
+        'description': 'Collect nearby food from animals (cow, sheep, pig, chicken), hay_block (crafted into bread), sweet_berry_bush, or dropped food items and verify food gained.',
         'parameters': {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False},
     },
     {
         'name': 'skill_smelt_iron_gear',
-        'description': 'Composite skill: use existing raw iron or ingots, gather fuel if needed, place/use a furnace to smelt iron ingots, and craft iron_pickaxe, iron_sword, shield, or iron_chestplate.',
+        'description': 'Composite skill: mine iron ore if needed, gather fuel, smelt iron ingots and cook raw meat with spare fuel, then craft progressively: iron_pickaxe, bucket (and scoop nearby lava_bucket), shield (off-hand), progressive iron armor pieces, and backup iron tools.',
         'parameters': {
             'type': 'object',
             'properties': {
-                'target_ingots': {'type': 'integer', 'minimum': 1, 'maximum': 12, 'description': 'Target iron ingot count (default 6).'},
+                'target_ingots': {'type': 'integer', 'minimum': 1, 'maximum': 24, 'description': 'Target iron ingot count (default 8).'},
             },
             'required': [],
             'additionalProperties': False,
@@ -100,10 +115,23 @@ HYBRID_TOOLS = [
     },
     {
         'name': 'skill_safe_camp',
-        'description': 'Composite stabilization skill: handle immediate lone melee threat or evade creepers, place owned crafting_table/furnace nearby, craft torches, and smelt raw meat if hungry.',
+        'description': 'Composite stabilization skill: handle immediate lone melee threat or evade creepers, place owned crafting_table/furnace nearby, craft torches, convert hay_block to bread, and smelt raw meat if hungry.',
         'parameters': {
             'type': 'object',
             'properties': {},
+            'required': [],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'skill_mine_diamond_boots',
+        'description': 'Composite deep-mining skill: requires iron_pickaxe (or better). Safely descends via liquid-checked staircase to Y=-54, fishbone-mines diamond_ore/deepslate_diamond_ore (with safe non-combat auto-eat, torches, junk cleanup, and opportunistic lava_bucket), and immediately crafts and equips diamond_boots once 4 diamonds are collected.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'target_y': {'type': 'integer', 'minimum': -58, 'maximum': -32, 'description': 'Target deep mining Y level (default -54).'},
+                'max_segments': {'type': 'integer', 'minimum': 1, 'maximum': 40, 'description': 'Max bounded mining segments (default 24).'},
+            },
             'required': [],
             'additionalProperties': False,
         },
@@ -133,6 +161,16 @@ def _count_matching(inv, names):
     return sum(int(inv.get(name, 0)) for name in names if int(inv.get(name, 0)) > 0)
 
 
+def _total_food_portions(inv):
+    """Count total usable food portions, including craftable bread from hay_block (3 each) and wheat (1 per 3)."""
+    if not isinstance(inv, dict):
+        return 0
+    direct = _count_matching(inv, READY_FOODS) + _count_matching(inv, RAW_MEATS) + int(inv.get('potato', 0))
+    from_hay = int(inv.get('hay_block', 0)) * 3
+    from_wheat = int(inv.get('wheat', 0)) // 3
+    return direct + from_hay + from_wheat
+
+
 def _best_item(inv, ordered_names):
     if not isinstance(inv, dict):
         return None
@@ -146,6 +184,21 @@ def _has_any(inv, held_item, ordered_names):
     if held_item in ordered_names:
         return held_item
     return _best_item(inv, ordered_names)
+
+
+def _has_equipped_or_inv(obs, inv, item_name):
+    if int((inv or {}).get(item_name, 0)) > 0:
+        return True
+    if (obs or {}).get('held_item') == item_name or (obs or {}).get('offhand_item') == item_name:
+        return True
+    armor = (obs or {}).get('armor')
+    if isinstance(armor, dict):
+        for slot_val in armor.values():
+            if isinstance(slot_val, str) and slot_val == item_name:
+                return True
+            if isinstance(slot_val, dict) and slot_val.get('name') == item_name:
+                return True
+    return False
 
 
 def _inv_delta(before, after):
@@ -243,11 +296,18 @@ class _SkillContext:
 class HybridSkillExecutor:
     """Run configured composite skills over the existing game executor."""
 
-    def __init__(self, game, base_execute, *, log=None, chunk_navigation=False):
+    def __init__(self, game, base_execute, *, log=None, chunk_navigation=False,
+                 food_patrol_budget_sec=SURFACE_FOOD_PATROL_DEFAULT_SEC,
+                 food_patrol_target=SURFACE_FOOD_PATROL_TARGET,
+                 food_patrol_cooldown_sec=SURFACE_FOOD_PATROL_COOLDOWN_SEC):
         self.chunk_navigation = chunk_navigation
         self.game = game
         self.base_execute = base_execute
         self.log = log
+        self.food_patrol_budget_sec = max(60.0, min(90.0, float(food_patrol_budget_sec)))
+        self.food_patrol_target = int(food_patrol_target)
+        self.food_patrol_cooldown_sec = float(food_patrol_cooldown_sec)
+        self._food_patrol_cooldown_until = 0.0
 
     async def __call__(self, call, args):
         fn_name = (call.get('function') or {}).get('name')
@@ -344,7 +404,6 @@ class HybridSkillExecutor:
             return False
         return False
 
-
     async def _execute_navigate_chunked(self, call, args):
         started = stamped()
         t0 = time.monotonic()
@@ -395,6 +454,30 @@ class HybridSkillExecutor:
                 inv = ctx.inventory()
                 have_planks = _count_matching(inv, PLANK_TYPES)
         return _count_matching(ctx.inventory(), PLANK_TYPES)
+
+    async def _craft_bread_from_hay_and_wheat(self, ctx):
+        """Convert hay_block -> wheat (1->9 in 2x2 grid) and wheat -> bread (3->1 via crafting table)."""
+        crafted_bread = 0
+        for _ in range(4):
+            hay_cnt = int(ctx.inventory().get('hay_block', 0))
+            if hay_cnt <= 0:
+                break
+            want_wheat = min(hay_cnt, 3) * 9
+            ok, _, _ = await self._substep(ctx, 'craft', {'item': 'wheat', 'count': want_wheat})
+            await self._refresh_obs(ctx)
+            if not ok:
+                break
+        for _ in range(4):
+            wheat_cnt = int(ctx.inventory().get('wheat', 0))
+            if wheat_cnt < 3:
+                break
+            want_bread = min(wheat_cnt // 3, 16)
+            ok, _ = await self._safe_craft(ctx, 'bread', want_bread)
+            await self._refresh_obs(ctx)
+            if not ok:
+                break
+            crafted_bread += want_bread
+        return crafted_bread
 
     def _nearest_hostile_dist(self, ctx):
         pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
@@ -615,13 +698,313 @@ class HybridSkillExecutor:
         food = float(ctx.obs.get('food', 20))
         if food >= 20 or (not force_if_hungry and health >= max_health):
             return False
-        best_food = _best_item(ctx.inventory(), EDIBLE_FOODS)
+        best_food = _best_item(ctx.inventory(), READY_FOODS)
+        if not best_food and (food <= 6 or force_if_hungry):
+            best_food = _best_item(ctx.inventory(), SAFE_EMERGENCY_RAW_MEATS + ('potato',))
         if not best_food:
             return False
         ok, _, _ = await self._substep(ctx, 'use_item', {'item': best_food})
         if ok:
             await self._refresh_obs(ctx)
         return ok
+
+    async def _safe_auto_eat(self, ctx, *, in_combat=False):
+        """Safe out-of-combat auto-eat guard: NEVER eats mid-combat or when nearest_hostile <= 6.0."""
+        if in_combat or self._nearest_hostile_dist(ctx) <= 6.0:
+            return False
+        health = float(ctx.obs.get('health', 20))
+        food = float(ctx.obs.get('food', 20))
+        if not (food <= 14 or (health < 16 and food < 20)):
+            return False
+        inv = ctx.inventory()
+        if not _best_item(inv, READY_FOODS) and (int(inv.get('hay_block', 0)) > 0 or int(inv.get('wheat', 0)) >= 3):
+            await self._craft_bread_from_hay_and_wheat(ctx)
+            inv = ctx.inventory()
+        chosen = _best_item(inv, READY_FOODS)
+        if not chosen and food <= 6:
+            # Emergency starving fallback only; strictly excludes rotten_flesh and raw chicken.
+            chosen = _best_item(inv, SAFE_EMERGENCY_RAW_MEATS)
+        if not chosen:
+            return False
+        ok, _, _ = await self._substep(ctx, 'use_item', {'item': chosen})
+        if ok:
+            await self._refresh_obs(ctx)
+        return ok
+
+    async def _try_scoop_lava_bucket(self, ctx, *, radius=16):
+        """If carrying an empty bucket and no lava_bucket yet, safely scoop a nearby lava source and keep lava_bucket."""
+        inv = ctx.inventory()
+        if int(inv.get('bucket', 0)) <= 0 or int(inv.get('lava_bucket', 0)) > 0:
+            return False
+        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 10.0:
+            return False
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'lava', 'radius': radius, 'limit': 12}, record_step=False)
+        if not (ok and isinstance(found, list)):
+            return False
+        candidates = []
+        for entry in found:
+            if not isinstance(entry, dict) or not isinstance(entry.get('position'), dict):
+                continue
+            props = entry.get('properties') or {}
+            level = props.get('level')
+            if level is not None and str(level) != '0':
+                continue
+            pos = entry['position']
+            if abs(float(pos.get('y', cur_y)) - cur_y) > 4.0:
+                continue
+            candidates.append((_dist3d(cur, pos), pos))
+        for _, pos in sorted(candidates, key=lambda x: x[0])[:3]:
+            if self._nearest_hostile_dist(ctx) <= 6.5:
+                break
+            i_ok, _, _ = await self._substep(ctx, 'interact_with_item', {
+                'position': {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])},
+                'item': 'bucket',
+            })
+            await self._refresh_obs(ctx)
+            if i_ok and int(ctx.inventory().get('lava_bucket', 0)) > 0:
+                return True
+        return int(ctx.inventory().get('lava_bucket', 0)) > 0
+
+    async def _scan_surface_food_target(self, ctx, *, skip_positions=None, skip_entity_ids=None):
+        """Find nearest eligible surface food target: hay_block, food animal, sweet_berry_bush, or dropped food."""
+        skip_positions = skip_positions or set()
+        skip_entity_ids = skip_entity_ids or set()
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+
+        # 1) Hay blocks (highest value: 1 hay_block -> 9 wheat -> 3 bread!)
+        ok_h, found_h, _ = await self._substep(ctx, 'find_blocks', {'block': 'hay_block', 'radius': 24, 'limit': 8}, record_step=False)
+        if ok_h and isinstance(found_h, list):
+            hays = []
+            for entry in found_h:
+                pos = entry.get('position') if isinstance(entry, dict) else None
+                if not isinstance(pos, dict):
+                    continue
+                key = (int(pos['x']), int(pos['y']), int(pos['z']))
+                if key in skip_positions or abs(key[1] - cur_y) > 10:
+                    continue
+                hays.append((_dist3d(cur, pos), key, pos))
+            if hays:
+                _, key, pos = min(hays, key=lambda x: x[0])
+                return {'kind': 'hay_block', 'key': key, 'position': pos}
+
+        # 2) Observed surface food animals (cow, sheep, pig, chicken)
+        animals = []
+        for e in _iter_entities(ctx.obs.get('nearby_entities')):
+            if e.get('name') not in HUNT_MEAT or e.get('type') != 'animal' or e.get('id') is None:
+                continue
+            eid = int(e['id'])
+            if eid in skip_entity_ids:
+                continue
+            ep = e.get('position') or e.get('pos')
+            d = _dist3d(cur, ep)
+            if d <= 24.0 and (ep is None or abs(float(ep.get('y', cur_y)) - cur_y) <= 10.0):
+                animals.append((d, e))
+        if animals:
+            _, ent = min(animals, key=lambda x: x[0])
+            return {'kind': 'animal', 'entity': ent}
+
+        # 3) Sweet berry bushes (harvest via interact without damaging bush)
+        ok_b, found_b, _ = await self._substep(ctx, 'find_blocks', {'block': 'sweet_berry_bush', 'radius': 24, 'limit': 8}, record_step=False)
+        if ok_b and isinstance(found_b, list):
+            bushes = []
+            for entry in found_b:
+                pos = entry.get('position') if isinstance(entry, dict) else None
+                if not isinstance(pos, dict):
+                    continue
+                props = entry.get('properties') or {}
+                age = props.get('age')
+                if age is not None and int(age) < 2:
+                    continue
+                key = (int(pos['x']), int(pos['y']), int(pos['z']))
+                if key in skip_positions or abs(key[1] - cur_y) > 8:
+                    continue
+                bushes.append((_dist3d(cur, pos), key, pos))
+            if bushes:
+                _, key, pos = min(bushes, key=lambda x: x[0])
+                return {'kind': 'sweet_berry_bush', 'key': key, 'position': pos}
+
+        # 4) Dropped food items (apples from leaves, dropped meats/bread/berries)
+        drops = []
+        for e in _iter_entities(ctx.obs.get('nearby_entities')):
+            if e.get('type') not in ('item', 'object', 'drop') or e.get('id') is None:
+                continue
+            eid = int(e['id'])
+            if eid in skip_entity_ids:
+                continue
+            item_name = str(e.get('item') or e.get('item_name') or e.get('name') or '').removeprefix('minecraft:')
+            if item_name not in SURFACE_FOOD_DROPS:
+                continue
+            d = _dist3d(cur, e.get('position') or e.get('pos'))
+            if d <= 16.0:
+                drops.append((d, eid, item_name))
+        if drops:
+            _, eid, item_name = min(drops, key=lambda x: x[0])
+            return {'kind': 'drop', 'entity_id': eid, 'item': item_name}
+
+        return None
+
+    async def _collect_surface_food_target(self, ctx, target, *, skip_positions, skip_entity_ids):
+        """Collect one food target to completion (never aborted mid-collection by patrol countdown)."""
+        kind = target['kind']
+        if kind == 'hay_block':
+            pos = target['position']
+            key = target['key']
+            d_ok, _, _ = await self._substep(ctx, 'dig_block', {
+                'position': {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])},
+                'collect': True,
+            })
+            await self._refresh_obs(ctx)
+            if d_ok:
+                if int(ctx.inventory().get('hay_block', 0)) <= 0:
+                    await self._pickup_valuable_drops(ctx, max_dist=5.0, targets=frozenset(('hay_block',)))
+                await self._craft_bread_from_hay_and_wheat(ctx)
+            else:
+                skip_positions.add(key)
+            return d_ok
+
+        if kind == 'animal':
+            ent = target['entity']
+            eid = int(ent['id'])
+            await self._equip_best_weapon(ctx)
+            before_inv = dict(ctx.inventory())
+            # Bounded 12s timeout per single animal prevents hanging on cliff/water animals.
+            a_ok, _, _ = await self._substep(ctx, 'attack_entity', {'entity_id': eid, 'timeout': 12000})
+            deadline = time.monotonic() + 1.0
+            meat_names = HUNT_MEAT.get(ent.get('name'), RAW_MEATS)
+            gained_meat = False
+            while True:
+                await self._refresh_obs(ctx)
+                delta = _inv_delta(before_inv, ctx.inventory())
+                if any(item in delta for item in meat_names):
+                    gained_meat = True
+                    break
+                if not a_ok or time.monotonic() >= deadline:
+                    if a_ok:
+                        await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(meat_names))
+                        delta = _inv_delta(before_inv, ctx.inventory())
+                        gained_meat = any(item in delta for item in meat_names)
+                    break
+                await asyncio.sleep(0.1)
+            skip_entity_ids.add(eid)
+            return gained_meat
+
+        if kind == 'sweet_berry_bush':
+            pos = target['position']
+            key = target['key']
+            before_berries = int(ctx.inventory().get('sweet_berries', 0))
+            i_ok, _, _ = await self._substep(ctx, 'interact', {
+                'position': {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])},
+            })
+            await self._refresh_obs(ctx)
+            if int(ctx.inventory().get('sweet_berries', 0)) <= before_berries:
+                await self._pickup_valuable_drops(ctx, max_dist=4.5, targets=frozenset(('sweet_berries',)))
+            skip_positions.add(key)
+            return i_ok or int(ctx.inventory().get('sweet_berries', 0)) > before_berries
+
+        if kind == 'drop':
+            eid = int(target['entity_id'])
+            ok, _, _ = await self._substep(ctx, 'navigate_1321', {'entity_id': eid, 'range': 0.5, 'timeout': 3000}, record_step=False)
+            await self._refresh_obs(ctx)
+            skip_entity_ids.add(eid)
+            if ok and (int(ctx.inventory().get('hay_block', 0)) > 0 or int(ctx.inventory().get('wheat', 0)) >= 3):
+                await self._craft_bread_from_hay_and_wheat(ctx)
+            return ok
+
+        return False
+
+    async def _run_surface_food_patrol(self, ctx, *, budget_sec=None, target_food=None):
+        """One-shot surface-only zero-food patrol after wood gathering.
+        Rules:
+        - NEVER runs underground (requires y >= 56.0).
+        - Triggers ONLY when total_food_portions == 0 and not on cooldown.
+        - NEVER exits mid-collection while harvesting/hunting an active target.
+        - Exits immediately when total_food_portions >= target_food (default 8).
+        - Exits when no more food targets remain nearby AND countdown has expired.
+        """
+        budget = float(self.food_patrol_budget_sec if budget_sec is None else budget_sec)
+        target_cnt = int(self.food_patrol_target if target_food is None else target_food)
+        pos = ctx.obs.get('position') or {}
+        if float(pos.get('y', 0.0)) < SURFACE_FOOD_PATROL_MIN_Y:
+            return {'triggered': False, 'reason': 'underground'}
+        if _total_food_portions(ctx.inventory()) > 0:
+            return {'triggered': False, 'reason': 'already_has_food'}
+        now = time.monotonic()
+        if now < self._food_patrol_cooldown_until:
+            return {'triggered': False, 'reason': 'cooldown'}
+        if self._nearest_hostile_dist(ctx) <= 8.0:
+            return {'triggered': False, 'reason': 'hostile_nearby'}
+
+        start_pos = dict(pos)
+        deadline = now + budget
+        hard_deadline = deadline + 45.0
+        waypoints = (
+            (16, 0), (0, 16), (-16, 0), (0, -16),
+            (24, 24), (-24, 24), (-24, -24), (24, -24),
+        )
+        wp_idx = 0
+        skip_positions = set()
+        skip_entity_ids = set()
+        collected_targets = 0
+        exit_reason = 'expired_no_targets'
+
+        try:
+            while collected_targets < 12 and time.monotonic() < hard_deadline:
+                cur_pos = ctx.obs.get('position') or start_pos
+                if float(cur_pos.get('y', 0.0)) < SURFACE_FOOD_PATROL_MIN_Y:
+                    exit_reason = 'left_surface'
+                    break
+                if self._nearest_hostile_dist(ctx) <= 6.5:
+                    exit_reason = 'hostile_nearby'
+                    break
+                if int(ctx.inventory().get('hay_block', 0)) > 0 or int(ctx.inventory().get('wheat', 0)) >= 3:
+                    await self._craft_bread_from_hay_and_wheat(ctx)
+                if _total_food_portions(ctx.inventory()) >= target_cnt:
+                    exit_reason = 'target_reached'
+                    break
+
+                target = await self._scan_surface_food_target(
+                    ctx, skip_positions=skip_positions, skip_entity_ids=skip_entity_ids,
+                )
+                if target is not None:
+                    # Active collection runs to completion even if countdown expires during collection.
+                    await self._collect_surface_food_target(
+                        ctx, target, skip_positions=skip_positions, skip_entity_ids=skip_entity_ids,
+                    )
+                    collected_targets += 1
+                    if _total_food_portions(ctx.inventory()) >= target_cnt:
+                        exit_reason = 'target_reached'
+                        break
+                    continue
+
+                # No visible food target nearby: exit if countdown has ended, else move to next patrol point.
+                if time.monotonic() >= deadline:
+                    exit_reason = 'expired_no_targets'
+                    break
+                if wp_idx < len(waypoints):
+                    dx, dz = waypoints[wp_idx]
+                    wp_idx += 1
+                    wp = {'x': int(round(float(start_pos['x']) + dx)), 'z': int(round(float(start_pos['z']) + dz))}
+                    await self._substep(ctx, 'navigate_1321', {'position': wp, 'allow_partial': True, 'timeout': 6000}, record_step=False)
+                    await self._refresh_obs(ctx)
+                else:
+                    # Finished all short-range patrol waypoints with no targets found; wait not needed.
+                    if time.monotonic() >= deadline:
+                        exit_reason = 'expired_no_targets'
+                        break
+                    wp_idx = 0
+                    break
+        finally:
+            self._food_patrol_cooldown_until = time.monotonic() + self.food_patrol_cooldown_sec
+
+        return {
+            'triggered': True,
+            'reason': exit_reason,
+            'food_portions': _total_food_portions(ctx.inventory()),
+            'targets_processed': collected_targets,
+        }
 
     async def _run_escape_and_heal(self, ctx, args):
         safe_dist = int(args.get('min_safe_distance', 12))
@@ -633,7 +1016,7 @@ class HybridSkillExecutor:
             await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'})
         nearest = min((_dist3d(pos, h.get('position')) for h in hostiles), default=float('inf'))
         ate = False
-        if nearest > 5.0:
+        if nearest > 6.0:
             ate = await self._eat_if_needed(ctx, max_health=16, force_if_hungry=True)
         weapon = _has_any(ctx.inventory(), ctx.obs.get('held_item'), MELEE_WEAPONS)
         close_non_creeper = [
@@ -651,7 +1034,7 @@ class HybridSkillExecutor:
         if not retreated:
             retreated = await self._stepwise_move(ctx, escape_pos, max_hop=10.0, arrival_dist=2.0)
         await self._refresh_obs(ctx)
-        if not ate:
+        if not ate and self._nearest_hostile_dist(ctx) > 6.0:
             ate = await self._eat_if_needed(ctx, max_health=18, force_if_hungry=True)
         pos_after = ctx.obs.get('position') or pos
         nearest_after = min(
@@ -745,8 +1128,15 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
         await self._reclaim_nearby_crafting_table(ctx)
         await self._equip_best_weapon(ctx)
+
+        # Trigger bounded one-shot surface food patrol ONLY after wood gathering, on surface, with zero food.
+        food_patrol = None
+        if float((ctx.obs.get('position') or {}).get('y', 0.0)) >= SURFACE_FOOD_PATROL_MIN_Y and _total_food_portions(ctx.inventory()) == 0:
+            food_patrol = await self._run_surface_food_patrol(ctx)
+        await self._safe_auto_eat(ctx)
+
         ok = bool(crafted or _count_matching(ctx.inventory(), WOOD_LOGS) > 0 or _count_matching(ctx.inventory(), PLANK_TYPES) > 0)
-        return ok, {'crafted_tools': crafted}
+        return ok, {'crafted_tools': crafted, **({'food_patrol': food_patrol} if food_patrol else {})}
 
     async def _quarry_for_stone(self, ctx, target_cobble):
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
@@ -903,44 +1293,136 @@ class HybridSkillExecutor:
             )
         await self._reclaim_nearby_crafting_table(ctx)
         await self._equip_best_weapon(ctx)
+        await self._safe_auto_eat(ctx)
         return int(ctx.inventory().get('cobblestone', 0)) > 0 or bool(crafted), {'crafted': crafted}
 
     async def _run_hunt_food(self, ctx, args):
+        # First convert any hay_block or wheat already carried into bread.
+        bread_made = await self._craft_bread_from_hay_and_wheat(ctx)
+        if bread_made > 0:
+            return True, {'source': 'hay_to_bread', 'bread_crafted': bread_made}
+
+        # Check observed animals first for full compatibility with existing hunt_food expectations.
         animals = (e for e in _iter_entities(ctx.obs.get('nearby_entities'))
                    if e.get('name') in HUNT_MEAT and e.get('type') == 'animal')
         target = min(animals, key=lambda e: _dist3d(ctx.obs.get('position'), e.get('position')), default=None)
-        if target is None:
-            return False, {'reason': 'no_food_animal_in_observation'}
-        attacked, _, _ = await self._substep(ctx, 'attack_entity', {'entity_id': target['id']})
-        # The attack can finish while the new drops are still waiting for pickup.
-        deadline = time.monotonic() + 1.0
-        while True:
-            await self._refresh_obs(ctx)
-            gained = _inv_delta(ctx.initial_inv, ctx.inventory())
-            meat = {item: gained[item] for item in HUNT_MEAT[target['name']] if item in gained}
-            if not meat and attacked and time.monotonic() >= deadline:
-                await self._pickup_valuable_drops(ctx, max_dist=5.0, targets=frozenset(HUNT_MEAT[target['name']]))
+        if target is not None:
+            attacked, _, _ = await self._substep(ctx, 'attack_entity', {'entity_id': target['id'], 'timeout': 12000})
+            deadline = time.monotonic() + 1.0
+            while True:
+                await self._refresh_obs(ctx)
                 gained = _inv_delta(ctx.initial_inv, ctx.inventory())
                 meat = {item: gained[item] for item in HUNT_MEAT[target['name']] if item in gained}
-                return bool(meat), {'animal': target['name'], 'entity_id': target['id'], 'meat_gained': meat}
-            if meat or not attacked:
-                return bool(meat), {'animal': target['name'], 'entity_id': target['id'], 'meat_gained': meat}
-            await asyncio.sleep(0.1)
+                if not meat and attacked and time.monotonic() >= deadline:
+                    await self._pickup_valuable_drops(ctx, max_dist=5.0, targets=frozenset(HUNT_MEAT[target['name']]))
+                    gained = _inv_delta(ctx.initial_inv, ctx.inventory())
+                    meat = {item: gained[item] for item in HUNT_MEAT[target['name']] if item in gained}
+                    return bool(meat), {'animal': target['name'], 'entity_id': target['id'], 'meat_gained': meat}
+                if meat or not attacked:
+                    return bool(meat), {'animal': target['name'], 'entity_id': target['id'], 'meat_gained': meat}
+                await asyncio.sleep(0.1)
+
+        # Fallback: forage nearby hay_block, sweet_berry_bush, or dropped food items.
+        alt = await self._scan_surface_food_target(ctx)
+        if alt is not None:
+            ok = await self._collect_surface_food_target(ctx, alt, skip_positions=set(), skip_entity_ids=set())
+            return ok, {'source': alt['kind'], 'food_portions': _total_food_portions(ctx.inventory())}
+
+        return False, {'reason': 'no_food_animal_in_observation'}
+
+    async def _cook_raw_meat_in_furnace(self, ctx, furnace_pos):
+        """Reuse an existing furnace to cook carried raw meats whenever spare fuel is available."""
+        cooked_total = 0
+        if not furnace_pos:
+            return 0
+        for _ in range(3):
+            if cooked_total >= 16 or self._nearest_hostile_dist(ctx) <= 6.5:
+                break
+            inv = ctx.inventory()
+            raw_meat = _best_item(inv, RAW_MEATS)
+            if not raw_meat:
+                break
+            raw_cnt = int(inv.get(raw_meat, 0))
+            coal_total = int(inv.get('coal', 0)) + int(inv.get('charcoal', 0))
+            planks_total = _count_matching(inv, PLANK_TYPES)
+            ready_total = _count_matching(inv, READY_FOODS)
+            fuel = None
+            fuel_cnt = 1
+            batch = min(8, raw_cnt, 16 - cooked_total)
+            # Only cook when spare fuel exists (preserve 1 coal for torches unless zero ready food and >=4 raw meat).
+            if coal_total >= 2 or (coal_total >= 1 and ready_total == 0 and raw_cnt >= 4):
+                fuel = 'coal' if int(inv.get('coal', 0)) > 0 else 'charcoal'
+                fuel_cnt = 1
+            elif int(inv.get('lava_bucket', 0)) > 0 and raw_cnt >= 4:
+                fuel = 'lava_bucket'
+                fuel_cnt = 1
+            elif planks_total >= 8:
+                fuel = _best_item(inv, PLANK_TYPES)
+                spare = min(int(inv.get(fuel, 0)), max(1, planks_total - 4))
+                batch = min(batch, spare)
+                fuel_cnt = batch
+            if not fuel or batch <= 0:
+                break
+            s_ok, _, _ = await self._substep(ctx, 'smelt', {
+                'item': raw_meat, 'fuel': fuel, 'count': batch,
+                'furnace_position': furnace_pos, 'fuel_count': fuel_cnt,
+            })
+            if not s_ok:
+                break
+            cooked_total += batch
+            if fuel == 'lava_bucket':
+                await self._substep(ctx, 'transfer_container_item', {
+                    'position': furnace_pos, 'direction': 'withdraw', 'item': 'bucket', 'count': 1, 'section': 'fuel',
+                }, record_step=False)
+            await self._refresh_obs(ctx)
+        return cooked_total
 
     async def _run_smelt_iron_gear(self, ctx, args):
-        target_ingots = int(args.get('target_ingots', 6))
+        target_ingots = int(args.get('target_ingots', 8))
         raw_iron = int(ctx.inventory().get('raw_iron', 0))
         ingots = int(ctx.inventory().get('iron_ingot', 0))
+        has_iron_pick = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+
+        # Ensure stone+ pickaxe if we need to mine iron first.
+        if not raw_iron and not ingots and not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+            if int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                if int(ctx.inventory().get('stick', 0)) < 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                if int(ctx.inventory().get('stick', 0)) >= 2:
+                    await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                    await self._refresh_obs(ctx)
+
+        # If carrying no iron yet (or <3 iron without iron_pickaxe) and holding stone+ pickaxe, mine iron first via mine_iron!
+        if ((raw_iron == 0 and ingots == 0) or (not has_iron_pick and raw_iron + ingots < 3)) and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+            cur_y = int(math.floor(float((ctx.obs.get('position') or {}).get('y', 64))))
+            need_raw = max(3, target_ingots - ingots - raw_iron)
+            await self._substep(ctx, 'mine_iron', {
+                'target_y': min(16, cur_y),
+                'count': min(24, need_raw),
+                'max_steps': 128,
+            })
+            await self._refresh_obs(ctx)
+            raw_iron = int(ctx.inventory().get('raw_iron', 0))
+            ingots = int(ctx.inventory().get('iron_ingot', 0))
+
         if not (raw_iron or ingots):
             return False, {'reason': 'need_raw_iron_or_ingots'}
+
         smelted = 0
+        meat_cooked = 0
+        furnace_pos = None
         await self._drop_junk_if_full(ctx, min_empty_slots=4, max_drops=3)
         if int(ctx.inventory().get('coal', 0)) + int(ctx.inventory().get('charcoal', 0)) < COAL_TARGET_UNDERGROUND and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
             await self._collect_dry_ore(
                 ctx, ('coal_ore', 'deepslate_coal_ore'), 10,
                 lambda: max(0, COAL_TARGET_UNDERGROUND - int(ctx.inventory().get('coal', 0)) - int(ctx.inventory().get('charcoal', 0))),
             )
-        if raw_iron > 0 and ingots < target_ingots:
+
+        # Smelt all carried raw_iron up to max(target_ingots, ingots + raw_iron) so extra raw iron is turned into progressive gear.
+        smelt_goal = max(target_ingots, ingots + raw_iron)
+        if raw_iron > 0 and ingots < smelt_goal:
             def _pick_fuel(need_raw):
                 inv_cur = ctx.inventory()
                 for cf in ('coal', 'charcoal'):
@@ -948,6 +1430,8 @@ class HybridSkillExecutor:
                     if cnt > 0:
                         b = min(8, need_raw, cnt * 8)
                         return cf, b, max(1, (b + 7) // 8)
+                if int(inv_cur.get('lava_bucket', 0)) > 0:
+                    return 'lava_bucket', min(8, need_raw), 1
                 for pf in PLANK_TYPES + WOOD_LOGS:
                     cnt = int(inv_cur.get(pf, 0))
                     if cnt > 0:
@@ -963,12 +1447,12 @@ class HybridSkillExecutor:
                     return 'stick', b, b * 2
                 return None, 0, 0
 
-            fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, target_ingots - ingots))
+            fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, smelt_goal - ingots))
             if not fuel:
                 await self._substep(ctx, 'collect_blocks', {'block': 'coal_ore', 'count': 4, 'radius': 40})
                 await self._refresh_obs(ctx)
                 await self._ensure_planks(ctx, 4)
-                fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, target_ingots - ingots))
+                fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, smelt_goal - ingots))
             ok_f, found_f, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 16, 'limit': 1}, record_step=False)
             furnace_pos = found_f[0]['position'] if (ok_f and isinstance(found_f, list) and found_f) else None
             if furnace_pos is None:
@@ -979,8 +1463,8 @@ class HybridSkillExecutor:
                     if p_ok and isinstance(placed, dict):
                         furnace_pos = placed.get('position')
             if furnace_pos and fuel and batch > 0:
-                while int(ctx.inventory().get('raw_iron', 0)) > 0 and int(ctx.inventory().get('iron_ingot', 0)) < target_ingots:
-                    need_now = min(int(ctx.inventory().get('raw_iron', 0)), target_ingots - int(ctx.inventory().get('iron_ingot', 0)))
+                while int(ctx.inventory().get('raw_iron', 0)) > 0 and int(ctx.inventory().get('iron_ingot', 0)) < smelt_goal:
+                    need_now = min(int(ctx.inventory().get('raw_iron', 0)), smelt_goal - int(ctx.inventory().get('iron_ingot', 0)))
                     fuel, batch, fuel_cnt = _pick_fuel(need_now)
                     if not fuel or batch <= 0:
                         break
@@ -991,20 +1475,243 @@ class HybridSkillExecutor:
                     if not s_ok:
                         break
                     smelted += batch
+                    if fuel == 'lava_bucket':
+                        await self._substep(ctx, 'transfer_container_item', {
+                            'position': furnace_pos, 'direction': 'withdraw', 'item': 'bucket', 'count': 1, 'section': 'fuel',
+                        }, record_step=False)
                     await self._refresh_obs(ctx)
+
+        # Reuse the same underground furnace to cook carried raw meats whenever spare fuel is available.
+        if furnace_pos is None and _best_item(ctx.inventory(), RAW_MEATS):
+            ok_f2, found_f2, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 12, 'limit': 1}, record_step=False)
+            if ok_f2 and isinstance(found_f2, list) and found_f2:
+                furnace_pos = found_f2[0]['position']
+        if furnace_pos and _best_item(ctx.inventory(), RAW_MEATS):
+            meat_cooked = await self._cook_raw_meat_in_furnace(ctx, furnace_pos)
+
         crafted = []
+        equipped = []
+        lava_scooped = False
         if int(ctx.inventory().get('stick', 0)) < 4 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
             await self._safe_craft(ctx, 'stick', 4)
-        for item_name, need_iron in (('iron_pickaxe', 3), ('iron_sword', 2), ('shield', 1), ('iron_chestplate', 8)):
-            if int(ctx.inventory().get(item_name, 0)) <= 0 and int(ctx.inventory().get('iron_ingot', 0)) >= need_iron:
-                c_ok, _ = await self._safe_craft(ctx, item_name, 1)
+
+        # Finalized progressive iron spending order:
+        # 1) iron_pickaxe (3 iron)
+        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+                c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
                 if c_ok:
-                    crafted.append(item_name)
+                    crafted.append('iron_pickaxe')
                     await self._refresh_obs(ctx)
+
+        # 2) bucket (3 iron) -> scan nearby lava to scoop lava_bucket (+15 pts & super-fuel) and keep lava_bucket.
+        has_any_bucket = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
+        if not has_any_bucket and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+            c_ok, _ = await self._safe_craft(ctx, 'bucket', 1)
+            if c_ok:
+                crafted.append('bucket')
+                await self._refresh_obs(ctx)
+        if int(ctx.inventory().get('bucket', 0)) > 0 and int(ctx.inventory().get('lava_bucket', 0)) <= 0:
+            lava_scooped = await self._try_scoop_lava_bucket(ctx, radius=16)
+
+        # 3) shield (1 iron + 6 planks) -> equip off-hand
+        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and int(ctx.inventory().get('iron_ingot', 0)) >= 1:
+            await self._ensure_planks(ctx, 6)
+            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 6:
+                c_ok, _ = await self._safe_craft(ctx, 'shield', 1)
+                if c_ok:
+                    crafted.append('shield')
+                    await self._refresh_obs(ctx)
+        if int(ctx.inventory().get('shield', 0)) > 0 and ctx.obs.get('offhand_item') != 'shield':
+            e_ok, _, _ = await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'})
+            if e_ok:
+                equipped.append('shield')
+                await self._refresh_obs(ctx)
+
+        # 4) Progressive iron armor piece-by-piece (first piece triggers story/obtain_armor +5 pts!)
+        has_diamond_boots = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+        for piece, need_iron, slot in IRON_ARMOR_PLAN:
+            if piece == 'iron_boots' and has_diamond_boots:
+                continue
+            if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), piece) and int(ctx.inventory().get('iron_ingot', 0)) >= need_iron:
+                c_ok, _ = await self._safe_craft(ctx, piece, 1)
+                if c_ok:
+                    crafted.append(piece)
+                    await self._refresh_obs(ctx)
+            if int(ctx.inventory().get(piece, 0)) > 0:
+                e_ok, _, _ = await self._substep(ctx, 'equip', {'item': piece, 'slot': slot})
+                if e_ok:
+                    equipped.append(piece)
+                    await self._refresh_obs(ctx)
+
+        # 5) Surplus iron: backup iron_pickaxe (3 iron) for Y=-54 deep mining + iron_sword (2 iron)
+        if int(ctx.inventory().get('iron_pickaxe', 0)) == 1 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+                if int(ctx.inventory().get('stick', 0)) < 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
+                if c_ok:
+                    crafted.append('iron_pickaxe')
+                    await self._refresh_obs(ctx)
+        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_sword') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
+            if int(ctx.inventory().get('iron_ingot', 0)) >= 2:
+                if int(ctx.inventory().get('stick', 0)) < 1:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                c_ok, _ = await self._safe_craft(ctx, 'iron_sword', 1)
+                if c_ok:
+                    crafted.append('iron_sword')
+                    await self._refresh_obs(ctx)
+
         await self._maintain_and_place_torch(ctx, min_spacing=9)
         await self._reclaim_nearby_crafting_table(ctx)
         await self._equip_best_weapon(ctx)
-        return int(ctx.inventory().get('iron_ingot', 0)) > 0 or smelted > 0 or bool(crafted), {'smelted': smelted, 'crafted': crafted}
+        await self._safe_auto_eat(ctx)
+        return (
+            int(ctx.inventory().get('iron_ingot', 0)) > 0 or smelted > 0 or bool(crafted) or lava_scooped,
+            {
+                'smelted': smelted,
+                'meat_cooked': meat_cooked,
+                'crafted': crafted,
+                'equipped': equipped,
+                'lava_scooped': lava_scooped,
+            },
+        )
+
+    async def _craft_and_equip_diamond_boots(self, ctx):
+        """Immediately craft diamond_boots (4 diamonds) at a local crafting table and equip to feet."""
+        if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
+            if int(ctx.inventory().get('diamond_boots', 0)) > 0:
+                await self._substep(ctx, 'equip', {'item': 'diamond_boots', 'slot': 'feet'})
+                await self._refresh_obs(ctx)
+            return True
+        if int(ctx.inventory().get('diamond', 0)) < 4:
+            return False
+        c_ok, _ = await self._safe_craft(ctx, 'diamond_boots', 1)
+        await self._refresh_obs(ctx)
+        if not c_ok and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
+            return False
+        if int(ctx.inventory().get('diamond_boots', 0)) > 0:
+            await self._substep(ctx, 'equip', {'item': 'diamond_boots', 'slot': 'feet'})
+            await self._refresh_obs(ctx)
+        await self._reclaim_nearby_crafting_table(ctx)
+        return _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+
+    async def _run_mine_diamond_boots(self, ctx, args):
+        target_y = int(args.get('target_y', -54))
+        max_segments = int(args.get('max_segments', 24))
+
+        # 1) Already done or already holding 4 diamonds -> craft & equip immediately!
+        if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
+            await self._craft_and_equip_diamond_boots(ctx)
+            return True, {'diamond_boots': True, 'already_owned': True}
+        if int(ctx.inventory().get('diamond', 0)) >= 4:
+            done = await self._craft_and_equip_diamond_boots(ctx)
+            return done, {'diamond_boots': done, 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
+
+        # 2) Strictly require iron_pickaxe (or better) so diamond ore is never destroyed by stone_pickaxe.
+        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
+            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+                if int(ctx.inventory().get('stick', 0)) < 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                await self._safe_craft(ctx, 'iron_pickaxe', 1)
+                await self._refresh_obs(ctx)
+        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
+            return False, {'reason': 'need_iron_pickaxe'}
+
+        # 3) Ensure shield and owned iron armor are equipped before deep descent.
+        if int(ctx.inventory().get('shield', 0)) > 0 and ctx.obs.get('offhand_item') != 'shield':
+            await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'}, record_step=False)
+        for piece, _, slot in IRON_ARMOR_PLAN:
+            if int(ctx.inventory().get(piece, 0)) > 0:
+                await self._substep(ctx, 'equip', {'item': piece, 'slot': slot}, record_step=False)
+        await self._refresh_obs(ctx)
+
+        headings = ('north', 'east', 'south', 'west')
+        cur_dir = 'north'
+        segments_done = 0
+        lava_scooped = False
+        stop_reason = 'max_segments'
+        initial_diamonds = int(ctx.inventory().get('diamond', 0))
+
+        for seg in range(max_segments):
+            if self._nearest_hostile_dist(ctx) <= 6.0 or float(ctx.obs.get('health', 20)) < 8.0:
+                stop_reason = 'hostile_or_low_health'
+                break
+            await self._safe_auto_eat(ctx)
+            await self._drop_junk_if_full(ctx, min_empty_slots=5, max_drops=4)
+            await self._maintain_and_place_torch(ctx, min_spacing=9)
+            if int(ctx.inventory().get('bucket', 0)) > 0 and int(ctx.inventory().get('lava_bucket', 0)) <= 0:
+                if await self._try_scoop_lava_bucket(ctx, radius=10):
+                    lava_scooped = True
+            if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
+                if int(ctx.inventory().get('iron_ingot', 0)) >= 3 and int(ctx.inventory().get('stick', 0)) >= 2:
+                    await self._safe_craft(ctx, 'iron_pickaxe', 1)
+                    await self._refresh_obs(ctx)
+            if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
+                stop_reason = 'pickaxe_exhausted'
+                break
+
+            ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
+                'target_y': target_y,
+                'target_diamonds': 4,
+                'max_steps': 12,
+                'direction': cur_dir,
+                'segment': seg,
+            })
+            segments_done += 1
+            await self._refresh_obs(ctx)
+
+            if int(ctx.inventory().get('diamond', 0)) >= 4:
+                crafted = await self._craft_and_equip_diamond_boots(ctx)
+                return crafted, {
+                    'diamond_boots': crafted,
+                    'diamonds': int(ctx.inventory().get('diamond', 0)),
+                    'segments': segments_done,
+                    'lava_scooped': lava_scooped,
+                    'position': ctx.obs.get('position'),
+                }
+
+            if ok and isinstance(res, dict):
+                if res.get('direction') in headings:
+                    cur_dir = res['direction']
+            else:
+                code = res.get('code') if isinstance(res, dict) else None
+                if code == 'route_blocked':
+                    cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
+                    continue
+                if code == 'need_pickaxe':
+                    stop_reason = 'pickaxe_exhausted'
+                    break
+                stop_reason = code or 'mining_stopped'
+                break
+
+        if int(ctx.inventory().get('diamond', 0)) >= 4:
+            crafted = await self._craft_and_equip_diamond_boots(ctx)
+            return crafted, {
+                'diamond_boots': crafted,
+                'diamonds': int(ctx.inventory().get('diamond', 0)),
+                'segments': segments_done,
+                'lava_scooped': lava_scooped,
+                'position': ctx.obs.get('position'),
+            }
+
+        cur_y = float((ctx.obs.get('position') or {}).get('y', 64))
+        diamonds_now = int(ctx.inventory().get('diamond', 0))
+        made_progress = diamonds_now > initial_diamonds or cur_y <= target_y + 2 or lava_scooped
+        return made_progress, {
+            'diamond_boots': False,
+            'diamonds': diamonds_now,
+            'segments': segments_done,
+            'lava_scooped': lava_scooped,
+            'reason': stop_reason,
+            'position': ctx.obs.get('position'),
+        }
 
     async def _run_safe_camp(self, ctx, args):
         pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
@@ -1023,6 +1730,7 @@ class HybridSkillExecutor:
         for station in ('crafting_table', 'furnace'):
             if station not in nearby_names and int(ctx.inventory().get(station, 0)) > 0:
                 await self._substep(ctx, 'place_nearby', {'item': station})
+        await self._craft_bread_from_hay_and_wheat(ctx)
         await self._drop_junk_if_full(ctx, min_empty_slots=4, max_drops=3)
         await self._maintain_and_place_torch(ctx, min_spacing=9)
         if float(ctx.obs.get('food', 20)) <= 16 and not _best_item(ctx.inventory(), READY_FOODS):
@@ -1036,7 +1744,7 @@ class HybridSkillExecutor:
                     'furnace_position': found_f[0]['position'], 'fuel_count': 1,
                 })
                 await self._refresh_obs(ctx)
-        await self._eat_if_needed(ctx, max_health=18, force_if_hungry=True)
+        await self._safe_auto_eat(ctx)
         return True, {'health': ctx.obs.get('health'), 'food': ctx.obs.get('food')}
 
     async def _execute_skill(self, call, skill_name, args):
@@ -1046,6 +1754,9 @@ class HybridSkillExecutor:
         try:
             obs = await self._refresh_obs(ctx)
             ctx.initial_inv = dict(obs.get('inventory') or {})
+            # Safe out-of-combat auto-eat at skill entry (never for escape_and_heal or when hostiles <= 6 blocks).
+            if skill_name != 'skill_escape_and_heal':
+                await self._safe_auto_eat(ctx)
             handlers = {
                 'skill_escape_and_heal': self._run_escape_and_heal,
                 'skill_gather_wood_and_tools': self._run_gather_wood_and_tools,
@@ -1053,6 +1764,7 @@ class HybridSkillExecutor:
                 'skill_hunt_food': self._run_hunt_food,
                 'skill_smelt_iron_gear': self._run_smelt_iron_gear,
                 'skill_safe_camp': self._run_safe_camp,
+                'skill_mine_diamond_boots': self._run_mine_diamond_boots,
             }
             ok, details = await handlers[skill_name](ctx, args)
             final_obs = ctx.obs if skill_name == 'skill_hunt_food' else await self._refresh_obs(ctx)

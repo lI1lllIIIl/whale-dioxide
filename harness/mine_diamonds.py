@@ -1,0 +1,137 @@
+"""Bounded deep-descent and Y=-54 fishbone diamond mining using liquid-checked cuts."""
+
+from .game_tools import coords, inventory_counts, point
+from .mining import HEADINGS, cut_section, equip_pick, feet, mine_ore_at
+from .runner import HarnessError, TransportError
+
+DIAMOND_ORES = ('diamond_ore', 'deepslate_diamond_ore')
+SIDE_HEADINGS = {
+    'north': ('east', 'west'),
+    'south': ('west', 'east'),
+    'east': ('south', 'north'),
+    'west': ('north', 'south'),
+}
+
+
+async def scan_diamond_face(game, stand):
+    hits = []
+    for ore in DIAMOND_ORES:
+        result = await game._post('/find_blocks', types=[ore], radius=8, limit=8)
+        for b in result.get('blocks') or ():
+            x, y, z = b['pos']
+            dx, dy, dz = x - stand[0], y - stand[1], z - stand[2]
+            # Never quarry the floor directly under the player's feet.
+            if (dx, dz) == (0, 0) and dy < 0:
+                continue
+            distance_squared = dx * dx + (dy - 1) ** 2 + dz * dz
+            if distance_squared <= 9 and dy >= -1:
+                hits.append((distance_squared, tuple(b['pos']), ore))
+    return sorted(hits)
+
+
+async def _diamond_count(game):
+    return inventory_counts(await game._request('GET', '/inventory')).get('diamond', 0)
+
+
+async def mine_diamonds_step(game, args):
+    """Execute one bounded segment of liquid-checked descent to Y=-54 or fishbone diamond mining."""
+    target_y = max(-58, min(-32, int(args.get('target_y', -54))))
+    target_diamonds = max(1, int(args.get('target_diamonds', 4)))
+    budget = max(1, min(32, int(args.get('max_steps', 12))))
+    direction = args.get('direction', 'north')
+    if direction not in HEADINGS:
+        direction = 'north'
+    segment = int(args.get('segment', 0))
+
+    steps = 0
+    pickups = []
+    pos = await feet(game)
+    await equip_pick(game, iron=True, diamond=True)
+
+    def progress(stopped='segment_done', cur_dir=direction):
+        return {
+            'diamonds_mined': sum(p.get('diamond', 0) for p in pickups),
+            'pickups': pickups,
+            'steps_completed': steps,
+            'position': point(pos),
+            'direction': cur_dir,
+            'reached_target_y': pos[1] <= target_y,
+            'stopped': stopped,
+        }
+
+    if await _diamond_count(game) >= target_diamonds:
+        out = progress('target_reached')
+        out['diamonds_in_inv'] = await _diamond_count(game)
+        return out
+
+    # Fishbone pattern at Y=-54: every 3rd segment pokes a perpendicular side branch (alternating left/right).
+    active_dir = direction
+    if pos[1] <= target_y and segment > 0 and segment % 3 == 2:
+        sides = SIDE_HEADINGS[direction]
+        active_dir = sides[(segment // 3) % 2]
+
+    try:
+        while steps < budget:
+            if await _diamond_count(game) >= target_diamonds:
+                out = progress('target_reached', active_dir)
+                out['diamonds_in_inv'] = await _diamond_count(game)
+                return out
+
+            hits = await scan_diamond_face(game, pos)
+            mined = False
+            for _, at, ore in hits:
+                try:
+                    await mine_ore_at(game, at, ore, 'diamond', pos, pickups, require_diamond_pick=True)
+                except TransportError:
+                    raise
+                except HarnessError as error:
+                    if (
+                        error.code not in ('liquid_at_cut', 'out_of_reach', 'path_not_found', 'nothing_to_dig')
+                        or getattr(error, 'details', {}).get('dug')
+                        or await feet(game) != pos
+                    ):
+                        raise
+                else:
+                    mined = True
+                    break
+            if mined:
+                continue
+
+            await equip_pick(game, iron=True, diamond=True)
+            descending = pos[1] > target_y
+            n = min(4, budget - steps, pos[1] - target_y if descending else 4)
+            if n <= 0:
+                break
+            try:
+                active_dir, receipt = await cut_section(game, active_dir, descending, n, ores=DIAMOND_ORES)
+            except HarnessError as error:
+                partial = getattr(error, 'details', {}) or {}
+                if 'last_completed_position' in partial:
+                    steps += partial['steps_completed']
+                    pos = tuple(coords(partial['last_completed_position']))
+                    active_dir = partial.get('direction', active_dir)
+                raise
+
+            steps += receipt.get('steps_completed', 0)
+            landed = await feet(game)
+            if descending and landed[1] < -58:
+                pos = landed
+                break
+            pos = landed
+            if receipt.get('stopped') == 'ore_exposed':
+                next_step = tuple(coords(receipt['protected_landing']))
+                if await mine_ore_at(
+                    game, coords(receipt['ore_position']), receipt['ore'], 'diamond',
+                    pos, pickups, require_diamond_pick=True, protected_landing=next_step,
+                ):
+                    steps += 1
+                    pos = next_step
+            elif receipt.get('steps_completed', 0) == 0:
+                break
+    except HarnessError as error:
+        error.details = {**(getattr(error, 'details', {}) or {}), 'mining': progress(error.code, active_dir)}
+        raise
+
+    out = progress('target_reached' if await _diamond_count(game) >= target_diamonds else 'segment_done', active_dir)
+    out['diamonds_in_inv'] = await _diamond_count(game)
+    return out

@@ -1,11 +1,13 @@
-"""Scripted descent and iron mining, using the same checked cuts as the Task tools."""
+"""Scripted descent, iron mining, and deep diamond mining using checked cuts."""
 
 import math
 
-from .game_skills import AIR, check_cut_liquids, confirm_landing, excavate
+from .game_skills import AIR, ORES, check_cut_liquids, confirm_landing, excavate
 from .game_tools import FACES, inventory_counts, point
 from .hybrid_skills import PICKAXES
 from .runner import HarnessError, TransportError
+
+DIAMOND_PICKAXES = ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe')
 
 COVER_MATERIALS = (
     'dirt',
@@ -44,16 +46,19 @@ async def return_to_landing(game, landing):
         raise HarnessError('step_incomplete', f'Could not return to the supported landing at {landing}.')
 
 
-async def equip_pick(game, iron):
+async def equip_pick(game, iron, *, diamond=False):
     stock = inventory_counts(await game._request('GET', '/inventory'))
-    picks = [p for p in PICKAXES if not iron or p != 'wooden_pickaxe']
+    if diamond:
+        picks = DIAMOND_PICKAXES
+        msg = 'Diamond ore requires an iron or better pickaxe.'
+    else:
+        picks = [p for p in PICKAXES if not iron or p != 'wooden_pickaxe']
+        msg = 'Iron requires a stone or better pickaxe.' if iron else 'A pickaxe is needed to descend.'
     pick = next((p for p in picks if stock.get(p, 0)), None)
     if not pick:
-        raise HarnessError(
-            'need_pickaxe',
-            'Iron requires a stone or better pickaxe.' if iron else 'A pickaxe is needed to descend.',
-        )
+        raise HarnessError('need_pickaxe', msg)
     await game._post('/equip', item=pick, slot='hand')
+    return pick
 
 
 async def cover_opening(game, x, y, z, direction, descending, column):
@@ -132,7 +137,7 @@ async def cover_opening(game, x, y, z, direction, descending, column):
         await game._post('/dig', pos=[x, y, z], collection_target=scaffold, collect=False)
 
 
-async def cut_section(game, direction, descending, steps):
+async def cut_section(game, direction, descending, steps, *, ores=ORES):
     start = HEADINGS.index(direction)
     attempts = []
     origin = await feet(game)
@@ -143,6 +148,7 @@ async def cut_section(game, direction, descending, steps):
                 'dig_staircase' if descending else 'dig_tunnel',
                 {'direction': heading, 'steps': steps},
                 protect=cover_opening,
+                ores=ores,
             )
             return heading, receipt
         except TransportError:
@@ -164,21 +170,21 @@ async def cut_section(game, direction, descending, steps):
     raise e
 
 
-async def mine_at(game, pos, ore, stand, pickups, *, protected_landing=None):
+async def mine_ore_at(game, pos, ore, drop_item, stand, pickups, *, require_diamond_pick=False, protected_landing=None):
     await check_cut_liquids(game, pos)
-    await equip_pick(game, iron=True)
+    await equip_pick(game, iron=True, diamond=require_diamond_pick)
     try:
         mined = await game._post('/dig', pos=list(pos), collection_target=ore, collect=True)
     except HarnessError as error:
         receipt = getattr(error, 'details', {}) or {}
-        if receipt.get('dug') == ore and (gained := receipt.get('gained', {}).get('raw_iron', 0)):
-            pickups.append({'ore': ore, 'position': point(pos), 'raw_iron': gained})
+        if receipt.get('dug') == ore and (gained := receipt.get('gained', {}).get(drop_item, 0)):
+            pickups.append({'ore': ore, 'position': point(pos), drop_item: gained})
         raise
     if mined['dug'] != ore:
         raise HarnessError('ore_changed', f'Expected {ore} at {pos}, dug {mined["dug"]}')
-    gained = mined['gained'].get('raw_iron', 0)
+    gained = mined['gained'].get(drop_item, 0)
     if not gained:
-        # 1.3.21 sweep: if raw_iron rolled 1-4 blocks away, step onto the item entity before failing.
+        # 1.3.21 sweep: if ore drop rolled 1-4 blocks away, step onto the item entity before failing.
         try:
             entities = await game._request('GET', '/get_entities')
             items = entities if isinstance(entities, list) else (entities.get('entities') if isinstance(entities, dict) else [])
@@ -186,18 +192,18 @@ async def mine_at(game, pos, ore, stand, pickups, *, protected_landing=None):
                 if not isinstance(ent, dict) or ent.get('type') not in ('item', 'object', 'drop'):
                     continue
                 iname = str(ent.get('item') or ent.get('item_name') or ent.get('name') or '').removeprefix('minecraft:')
-                if iname == 'raw_iron' and ent.get('id') is not None:
-                    before_raw = inventory_counts(await game._request('GET', '/inventory')).get('raw_iron', 0)
+                if iname == drop_item and ent.get('id') is not None:
+                    before_cnt = inventory_counts(await game._request('GET', '/inventory')).get(drop_item, 0)
                     await game._post('/move_to', entity_id=int(ent['id']), range=0.5, timeout=2500)
-                    after_raw = inventory_counts(await game._request('GET', '/inventory')).get('raw_iron', 0)
-                    gained = max(0, after_raw - before_raw)
+                    after_cnt = inventory_counts(await game._request('GET', '/inventory')).get(drop_item, 0)
+                    gained = max(0, after_cnt - before_cnt)
                     if gained:
                         break
         except Exception:
             pass
     if not gained:
-        raise HarnessError('pickup_unconfirmed', f'Broke {ore} at {pos} without a confirmed raw iron pickup.')
-    pickups.append({'ore': ore, 'position': point(pos), 'raw_iron': gained})
+        raise HarnessError('pickup_unconfirmed', f'Broke {ore} at {pos} without a confirmed {drop_item} pickup.')
+    pickups.append({'ore': ore, 'position': point(pos), drop_item: gained})
     # Pickup can finish the step itself. Accept only the exact protected cell on the ground.
     current = await feet(game)
     if protected_landing is not None and current == protected_landing:
@@ -208,3 +214,10 @@ async def mine_at(game, pos, ore, stand, pickups, *, protected_landing=None):
         if await feet(game) != stand:
             raise HarnessError('step_incomplete', 'Could not return to the mining face after pickup.')
     return False
+
+
+async def mine_at(game, pos, ore, stand, pickups, *, protected_landing=None):
+    return await mine_ore_at(
+        game, pos, ore, 'raw_iron', stand, pickups,
+        require_diamond_pick=False, protected_landing=protected_landing,
+    )
