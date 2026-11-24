@@ -50,6 +50,21 @@ test('createSafeGoto rejects noPath and timeout even when results.path is empty,
   }
 })
 
+test('createSafeGoto clears partial paths and reports the observed hazard', async () => {
+  for (const hazard of ['deep water', 'lava']) {
+    const bot = mockBot([0.5, 64, 0.5])
+    const movements = { routeHazards: new Set() }
+    bot.pathfinder.setMovements(movements)
+    const pending = bot.pathfinder.goto(new goals.GoalBlock(10, 64, 0), { allowPartial: true })
+    movements.routeHazards.add(hazard)
+    const partial = [{ x: 1, y: 64, z: 0 }]
+    bot.emit('path_update', { status: 'noPath', path: partial })
+    await assert.rejects(pending, { code: 'unsafe_route', message: `Unsafe route: ${hazard}.` })
+    assert.deepEqual(partial, [])
+    assert.equal(bot.pathfinder.goal, null)
+  }
+})
+
 test('createSafeGoto clears non-empty path on noPath reject so monitorMovement cannot step 1 tick', async () => {
   const bot = mockBot([0.5, 64, 0.5])
   const goal = new goals.GoalBlock(10, 64, 0)
@@ -222,16 +237,17 @@ test('createMovements avoids hazardous blocks like cactus, sweet_berry_bush, mag
   assert.deepEqual(m.scafoldingBlocks, [])
 })
 
-test('shared pathfinder keeps shallow footing and bridges available while rejecting deep water', () => {
+test('shared pathfinder blocks deep water and lava while keeping shallow footing and bridges available', async () => {
   const bot = mockBot()
   const Block = require('prismarine-block')('1.21.11')
   const water = new Set()
+  let liquid = 'water'
   let bridge = false
   bot.blockAt = position => {
     const p = position.floored()
     const isChannel = p.x === 1 && p.z === 0
     const name = isChannel && bridge && p.y === 64 ? 'stone'
-      : isChannel && water.has(p.y) ? 'water'
+      : isChannel && water.has(p.y) ? liquid
         : p.y <= 63 ? 'stone' : 'air'
     const block = Block.fromStateId(mcData.blocksByName[name].defaultState, 0)
     block.position = p
@@ -247,6 +263,13 @@ test('shared pathfinder keeps shallow footing and bridges available while reject
   assert.equal(canStep(node(0, 64, 0), 1, 64, 0), false, 'surface of a two-block water column')
   assert.equal(canStep(node(1, 64, 0), 0, 64, 0), true, 'leave water for confirmed dry ground')
   assert.equal(canStep(node(0, 65, 0), 1, 64, 0), false, 'drop from above into deep water')
+
+  await assert.rejects(api.move_to({ bot }, { x: 1, y: 64, z: 0 }),
+    { code: 'unsafe_route', message: 'Unsafe route: deep water.' })
+  liquid = 'lava'
+  assert.equal(canStep(node(0, 64, 0), 1, 64, 0), false, 'lava even at the surface')
+  await assert.rejects(api.move_to({ bot }, { x: 1, y: 64, z: 0 }),
+    { code: 'unsafe_route', message: 'Unsafe route: lava.' })
 
   bridge = true
   assert.equal(canStep(node(0, 64, 0), 1, 65, 0), true, 'dry bridge over the same channel')

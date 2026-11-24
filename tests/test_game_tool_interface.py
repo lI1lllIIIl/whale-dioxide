@@ -374,7 +374,7 @@ class ToolInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_collection_fatal_errors_propagate_with_confirmed_partials_without_more_digs(self):
         for error_type,code in [(HarnessError,code) for code in (
-                'interrupted','dead','death','damage','timeout','run_budget','world_time_budget','execution_error')
+                'interrupted','dead','death','damage','timeout','run_budget','world_time_budget','execution_error','unsafe_route')
                 ]+[(TransportError,'game_transport'),(TransportError,'path_not_found')]:
             with self.subTest(code=code,error_type=error_type):
                 error=error_type(code,'Stop immediately')

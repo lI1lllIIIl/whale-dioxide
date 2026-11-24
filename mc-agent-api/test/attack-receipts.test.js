@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
+const { EventEmitter } = require('node:events')
 const { Vec3 } = require('vec3')
 const { api } = require('../src/session')
 
@@ -11,7 +12,7 @@ function makeSession({ targetPos, blockAtCursor = () => null }) {
   const events = []
   const lookTargets = []
   const cursorDists = []
-  const bot = {
+  const bot = Object.assign(new EventEmitter(), {
     health: 18.4,
     heldItem: { name: 'iron_sword' },
     entity: { position: new Vec3(0, 64, 0), eyeHeight: 1.62 },
@@ -27,7 +28,7 @@ function makeSession({ targetPos, blockAtCursor = () => null }) {
       return blockAtCursor(maxDist, lookTargets[lookTargets.length - 1])
     },
     pathfinder: { setGoal: () => { goalCalls++ } },
-  }
+  })
   const s = {
     bot,
     interruptedBy: null,
@@ -44,6 +45,22 @@ test('explicit attacks reject dropped items before aiming or pursuit', async () 
   assert.equal(getGoalCalls(), 0)
   assert.equal(getAttacks(), 0)
   assert.deepEqual(lookTargets, [])
+})
+
+test('pursuit stops with a hazard receipt when no route avoids lava', async () => {
+  const { s, bot, getAttacks } = makeSession({ targetPos: new Vec3(8, 64, 0) })
+  const movements = { routeHazards: new Set() }
+  bot.pathfinder.movements = movements
+  const partial = [{ x: 1, y: 64, z: 0 }]
+  bot.pathfinder.setGoal = goal => {
+    if (!goal) return
+    movements.routeHazards.add('lava')
+    bot.emit('path_update', { status: 'noPath', path: partial })
+  }
+  await assert.rejects(api.attack(s, { entity_id: 42 }), { code: 'unsafe_route', message: 'Unsafe route: lava.' })
+  assert.deepEqual(partial, [])
+  assert.equal(getAttacks(), 0)
+  assert.equal(bot.listenerCount('path_update'), 0)
 })
 
 test('attack with chase=false and feedback=true stands ground, records hit_log, and emits attack_hit', async () => {

@@ -354,6 +354,24 @@ class HybridSkillExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('y', nav_hops[0])
         self.assertEqual(nav_hops[-1], {'x': 50, 'y': 64, 'z': 0})
 
+    async def test_chunked_navigation_reports_a_hazard_without_retrying(self):
+        class HazardWorld(_FakeWorldGame):
+            async def execute(self, call, args):
+                name = call['function']['name']
+                if name == 'navigate':
+                    self.calls.append((name, args, False))
+                    return {'tool': name, 'status': 'failed',
+                            'error': {'code': 'unsafe_route', 'message': 'Unsafe route: lava.'}}
+                return await super().execute(call, args)
+
+        game = HazardWorld()
+        executor = HybridSkillExecutor(game, game.execute, chunk_navigation=True)
+        result = await executor({'id': 'nav', 'function': {'name': 'navigate'}},
+                                {'position': {'x': 50, 'y': 64, 'z': 0}})
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['error'], {'code': 'unsafe_route', 'message': 'Unsafe route: lava.'})
+        self.assertEqual([name for name, _, _ in game.calls].count('navigate'), 1)
+
     async def test_skill_stops_cleanly_on_cancellation_and_stale_frame(self):
         cancelled_game = _FakeWorldGame(cancel_on_step=3)
         async def base_exec1(call, args):

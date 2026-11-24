@@ -365,9 +365,12 @@ class HybridSkillExecutor:
                     'data': {'result': {'position': obs.get('position'), 'chunked': True, 'hops': len(ctx.steps)}},
                     'elapsed_ms': elapsed,
                 }
+            hazard = next((error for error in reversed(ctx.errors)
+                           if error['tool'] == 'navigate' and error['code'] == 'unsafe_route'), None)
             return {
                 'call_id': call['id'], 'tool': 'navigate', 'started_at': started, 'status': 'failed',
-                'error': {'code': 'path_not_found', 'message': 'Chunked navigation did not reach destination'},
+                'error': {'code': hazard['code'], 'message': hazard['message']} if hazard else
+                         {'code': 'path_not_found', 'message': 'Chunked navigation did not reach destination'},
                 'elapsed_ms': elapsed,
             }
         except _SkillCancelled as exc:

@@ -754,11 +754,37 @@ function createMovements(bot, { parkour = true, sprint = true } = {}) {
       if (blocksByName[name]) m.blocksToAvoid.add(blocksByName[name].id)
     }
   }
+  m.routeHazards = new Set()
+  const getBlock = m.getBlock.bind(m)
+  m.getBlock = (pos, dx, dy, dz) => {
+    const block = getBlock(pos, dx, dy, dz)
+    // The base planner can reject lava before it generates a landing step.
+    if (isLavaBlock(block)) m.routeHazards.add('lava')
+    return block
+  }
   const getNeighbors = m.getNeighbors.bind(m)
-  m.getNeighbors = node => getNeighbors(node).filter(
-    next => !entersDeepWater(bot, new Vec3(node.x, node.y, node.z), new Vec3(next.x, next.y, next.z))
-  )
+  m.getNeighbors = node => {
+    const from = new Vec3(node.x, node.y, node.z)
+    return getNeighbors(node).filter(next => {
+      const hazard = stepHazard(bot, from, new Vec3(next.x, next.y, next.z))
+      if (!hazard) return true
+      m.routeHazards.add(hazard)
+      return false
+    })
+  }
   return m
+}
+
+function unsafeRoute(hazards) {
+  return new ApiError('unsafe_route', `Unsafe route: ${[...hazards].join(' and ')}.`)
+}
+
+function unsafePathFailure(bot, results) {
+  const hazards = bot.pathfinder.movements?.routeHazards
+  if (!hazards?.size || !['noPath', 'timeout'].includes(results?.status)) return null
+  // The movement tick consumes the same result after emitting path_update.
+  if (Array.isArray(results.path)) results.path.length = 0
+  return unsafeRoute(hazards)
 }
 
 // 替换 mineflayer-pathfinder/lib/goto.js 的默认实现：
@@ -797,9 +823,15 @@ function createSafeGoto(bot) {
         if (newGoal !== goal) finish(makeErr('GoalChanged', 'The goal was changed before it could be completed!'))
       }
       const onStop = () => finish(makeErr('PathStopped', 'Path was stopped before it could be completed! Thus, the desired goal was not reached.'))
-      const onReset = () => { partialPending = false }
+      const onReset = () => {
+        partialPending = false
+        bot.pathfinder.movements?.routeHazards?.clear()
+      }
       const onUpdate = results => {
         if (!results) return
+        const danger = unsafePathFailure(bot, results)
+        if (danger) return finish(danger)
+        if (results.status === 'success') bot.pathfinder.movements?.routeHazards?.clear()
         if (results.status === 'partial') {
           partialPending = false
           return
@@ -839,6 +871,7 @@ function createSafeGoto(bot) {
       bot.on('goal_updated', onGoalUpdated)
       bot.on('path_reset', onReset)
       bot.on('physicsTick', onTick)
+      bot.pathfinder.movements?.routeHazards?.clear()
       bot.pathfinder.setGoal(goal)
     })
   }
@@ -873,9 +906,8 @@ async function alignToPoint(s, aimX, aimZ, { tol = 0.15, maxMs = 600, stopWhen =
       if (d < bestDist - 0.01) { bestDist = d; staleTicks = 0 }
       else if (++staleTicks >= 4) break
       const target = new Vec3(aimX, p.y, aimZ)
-      if (entersDeepWater(bot, p, target)) {
-        fail('deep_water', 'Cannot step into water more than one block deep', { position: fmt(target.floored()) })
-      }
+      const hazard = stepHazard(bot, p, target)
+      if (hazard) throw unsafeRoute([hazard])
       bot.look(Math.atan2(-dx, -dz), 0, true)
       bot.setControlState('forward', true)
       bot.setControlState('sprint', false)
@@ -973,6 +1005,7 @@ async function goNear(s, pos, range, timeout = 60000, reach = null) {
   } catch (e) {
     requireConnected(s, bot)
     const from = bot.entity.position
+    if (e.code === 'unsafe_route') throw e
     if (e instanceof ApiError) { e.extra = { pos: fmt(from), dist_left: +from.distanceTo(pos).toFixed(1), resets }; throw e }
     fail('path_not_found', e.message, { from: fmt(from), to: fmt(pos) })
   } finally { bot.removeListener('path_reset', onReset) }
@@ -1219,22 +1252,30 @@ const isWaterBlock = blk => {
   if (blk.name === 'water' || blk.name === 'bubble_column' || WATER_PLANTS.has(blk.name)) return true
   try { return !!(blk.getProperties && blk.getProperties().waterlogged) } catch { return false }
 }
-function deepWaterFooting(bot, position) {
+const isLavaBlock = block => block?.name === 'lava'
+
+function footingHazard(bot, position) {
   const feet = position.floored()
   const at = bot.blockAt(feet)
   const below = bot.blockAt(feet.offset(0, -1, 0))
-  if (isWaterBlock(at)) {
-    return isWaterBlock(below) || isWaterBlock(bot.blockAt(feet.offset(0, 1, 0)))
+  const head = bot.blockAt(feet.offset(0, 1, 0))
+  if (isLavaBlock(at) || isLavaBlock(head) || (at?.boundingBox === 'empty' && isLavaBlock(below))) {
+    return 'lava'
   }
-  // An air cell immediately above deep water has no dry support. A bridge
-  // block beneath the feet, including a solid waterlogged block, has support.
+  if (isWaterBlock(at)) {
+    return isWaterBlock(below) || isWaterBlock(head) ? 'deep water' : null
+  }
+  // A solid support block is dry footing even if the water underneath is deep.
   return at?.boundingBox === 'empty' && below?.boundingBox === 'empty' &&
-    isWaterBlock(below) && isWaterBlock(bot.blockAt(feet.offset(0, -2, 0)))
+    isWaterBlock(below) && isWaterBlock(bot.blockAt(feet.offset(0, -2, 0))) ? 'deep water' : null
 }
 
-function entersDeepWater(bot, from, to) {
-  return deepWaterFooting(bot, to) &&
-    (Math.floor(to.y) < Math.floor(from.y) || !deepWaterFooting(bot, from))
+function stepHazard(bot, from, to) {
+  const hazard = footingHazard(bot, to)
+  // Allow the same-level or rising steps needed to retreat from deep water.
+  if (hazard === 'deep water' && Math.floor(to.y) >= Math.floor(from.y) &&
+      footingHazard(bot, from) === 'deep water') return null
+  return hazard
 }
 
 // 一次"用一下手上物品"里可以投掷的东西
@@ -1357,7 +1398,9 @@ async function collectDrops(s, near, radius = 4) {
       .filter(e => e.name === 'item' && e.position.distanceTo(near) < radius)
       .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
     if (!drop) return
-    try { await goNear(s, drop.position, 0.5, 8000) } catch { return }
+    try { await goNear(s, drop.position, 0.5, 8000) } catch (error) {
+      return error.code === 'unsafe_route' ? error : undefined
+    }
     await sleep(300)
   }
 }
@@ -2669,6 +2712,10 @@ const api = {
     const exact = effRange < 1
     const alignTol = Math.max(effRange, 0.15)
     const p0 = bot.entity.position
+    if (entity_id === undefined && hasY && typeof bot.blockAt === 'function') {
+      const hazard = footingHazard(bot, new Vec3(bx, by, bz))
+      if (hazard) throw unsafeRoute([hazard])
+    }
     const inTargetBlock = Math.floor(p0.x) === bx && Math.floor(p0.z) === bz && (!hasY || Math.abs(p0.y - by) <= 0.55)
     const alreadyAt = exact
       ? (inTargetBlock && Math.hypot(p0.x - aimX, p0.z - aimZ) <= alignTol)
@@ -2703,6 +2750,7 @@ const api = {
       if (bot.game.dimension !== dimensionBefore) {
         return { pos: fmt(bot.entity.position), dimension_changed: { from: dimensionBefore, to: bot.game.dimension } }
       }
+      if (e.code === 'unsafe_route') throw e
       const from = bot.entity.position
       const diag = { pos: fmt(from), dist_left: +distTo(from).toFixed(1), ms: Date.now() - t0 }
       if (hasY && typeof bot.blockAt === 'function') {
@@ -2773,9 +2821,13 @@ const api = {
       fail('dig_unconfirmed', `server did not confirm breaking ${block.name}; it is still there (usually: server thinks the bot is too far away / position out of sync)`, diag)
     }
     await sleep(100)
-    if (collect) await collectDrops(s, p)
+    const pickupError = collect ? await collectDrops(s, p) : null
     const gained = {}
     for (const [k, v] of Object.entries(invCounts(s.bot))) if (v > (before[k] || 0)) gained[k] = v - (before[k] || 0)
+    if (pickupError) {
+      pickupError.extra = { dug: block.name, gained, incomplete_stage: 'pickup' }
+      throw pickupError
+    }
     return { dug: block.name, dig_ms: digMs, tool: tool ? tool.name : 'hand', gained, ...(harvestable ? {} : { warning: 'no proper tool: block drops nothing' }) }
   },
   async place(s, { item, x, y, z }) {
@@ -2910,9 +2962,19 @@ const api = {
     const hit_log = feedback ? [] : null
     let stop_reason = null
     let blocking_block = null
-    if (chase) bot.pathfinder.setGoal(new goals.GoalFollow(e, 1.5), true)
+    let routeError = null
+    const onPathUpdate = results => {
+      routeError ||= unsafePathFailure(bot, results)
+      if (results?.status === 'success') bot.pathfinder.movements?.routeHazards?.clear()
+    }
+    if (chase) {
+      bot.pathfinder.movements?.routeHazards?.clear()
+      bot.on('path_update', onPathUpdate)
+      bot.pathfinder.setGoal(new goals.GoalFollow(e, 1.5), true)
+    }
     try {
       while (s.bot === bot && bot.entities[entity_id] && e.isValid && Date.now() - t0 < effTimeout && !s.interruptedBy) {
+        if (routeError) throw routeError
         requireConnected(s, bot)
         const dist = e.position.distanceTo(bot.entity.position)
         if (dist < 3.2) {
@@ -2952,6 +3014,7 @@ const api = {
               }
             }
           }
+          if (routeError) throw routeError
           bot.attack(e); hits++
           if (feedback) {
             const hitDist = e.position.distanceTo(bot.entity.position)
@@ -2977,8 +3040,12 @@ const api = {
         const waitMs = (dist < 3.2 || chase) ? interval : Math.min(interval, 100)
         await sleep(Math.min(waitMs, rem))
       }
+      if (routeError) throw routeError
     } finally {
-      if (chase && bot.pathfinder) bot.pathfinder.setGoal(null)
+      if (chase) {
+        bot.removeListener('path_update', onPathUpdate)
+        if (bot.pathfinder) bot.pathfinder.setGoal(null)
+      }
     }
     requireConnected(s, bot)
     const killed = !bot.entities[entity_id] || !e.isValid
@@ -2988,8 +3055,12 @@ const api = {
       else if (!chase && hits === 0) stop_reason = 'out_of_reach'
       else stop_reason = 'timeout'
     }
-    if (killed && chase) await collectDrops(s, e.position, 5)
+    const pickupError = killed && chase ? await collectDrops(s, e.position, 5) : null
     requireConnected(s, bot)
+    if (pickupError) {
+      pickupError.extra = { killed, hits, incomplete_stage: 'pickup' }
+      throw pickupError
+    }
     const base = { killed, hits, interval_ms: interval, ms: Date.now() - t0, inventory: invCounts(bot) }
     if (!feedback && chase) return base
     return {
