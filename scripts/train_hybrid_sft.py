@@ -15,6 +15,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import time
 from typing import Any
 
@@ -102,51 +103,52 @@ def _encode_multi_turn_masked(
     full_text = tokenizer.apply_chat_template(
         msgs, tools=tools, tokenize=False, add_generation_prompt=False, enable_thinking=False
     )
+    asst_msg_indices = [i for i, m in enumerate(msgs) if m.get("role") == "assistant"]
+    matches = list(re.finditer(r"<\|im_start\|>assistant\n(.*?<\|im_end\|>)", full_text, flags=re.S))
+    if len(matches) != len(asst_msg_indices):
+        return None
+
     input_ids: list[int] = []
     labels: list[int] = []
-    prev_text = ""
+    cursor = 0
     masked_asst = 0
 
-    for i, m in enumerate(msgs):
-        if m.get("role") == "assistant":
-            prefix_text = tokenizer.apply_chat_template(
-                msgs[:i], tools=tools, tokenize=False, add_generation_prompt=True, enable_thinking=False
-            )
-            after_text = tokenizer.apply_chat_template(
-                msgs[:i + 1], tools=tools, tokenize=False, add_generation_prompt=False, enable_thinking=False
-            )
-            if not prefix_text.startswith(prev_text) or not after_text.startswith(prefix_text):
-                return None
-            pre_chunk = prefix_text[len(prev_text):]
-            comp_chunk = after_text[len(prefix_text):]
-            if pre_chunk:
-                pre_ids = tokenizer.encode(pre_chunk, add_special_tokens=False)
-                input_ids.extend(pre_ids)
-                labels.extend([-100] * len(pre_ids))
-            comp_ids = tokenizer.encode(comp_chunk, add_special_tokens=False)
-            input_ids.extend(comp_ids)
-            if i in train_indices:
-                labels.extend(comp_ids)
-                if log_sample:
-                    print(f"=== MASKED ACTIVE TURN [{i}] ===", flush=True)
-                    print(comp_chunk, flush=True)
-            else:
-                labels.extend([-100] * len(comp_ids))
-                masked_asst += 1
-            prev_text = after_text
-    if len(full_text) > len(prev_text):
-        tail_ids = tokenizer.encode(full_text[len(prev_text):], add_special_tokens=False)
+    for m_idx, match in zip(asst_msg_indices, matches):
+        comp_start, comp_end = match.start(1), match.end(1)
+        if comp_start > cursor:
+            pre_ids = tokenizer.encode(full_text[cursor:comp_start], add_special_tokens=False)
+            input_ids.extend(pre_ids)
+            labels.extend([-100] * len(pre_ids))
+        comp_text = full_text[comp_start:comp_end]
+        think_prefix = "<think>\n\n</think>\n\n"
+        if comp_text.startswith(think_prefix):
+            tp_ids = tokenizer.encode(think_prefix, add_special_tokens=False)
+            input_ids.extend(tp_ids)
+            labels.extend([-100] * len(tp_ids))
+            comp_text = comp_text[len(think_prefix):]
+        comp_ids = tokenizer.encode(comp_text, add_special_tokens=False)
+        input_ids.extend(comp_ids)
+        if m_idx in train_indices:
+            labels.extend(comp_ids)
+            if log_sample:
+                print(f"=== MASKED ACTIVE TURN [{m_idx}] ===", flush=True)
+                print(comp_text, flush=True)
+        else:
+            labels.extend([-100] * len(comp_ids))
+            masked_asst += 1
+        cursor = comp_end
+
+    if cursor < len(full_text):
+        tail_ids = tokenizer.encode(full_text[cursor:], add_special_tokens=False)
         input_ids.extend(tail_ids)
         labels.extend([-100] * len(tail_ids))
 
     if not any(v != -100 for v in labels):
         return None
     if len(input_ids) > max_length:
-        # Preserve system prompt head + active tail (keep all unmasked tokens intact)
         first_active = next(idx for idx, v in enumerate(labels) if v != -100)
         active_tail = len(input_ids) - first_active
         if active_tail >= max_length - 256:
-            # Truncate from the front while keeping at least the tail within max_length
             input_ids = input_ids[-max_length:]
             labels = labels[-max_length:]
         else:
@@ -157,7 +159,6 @@ def _encode_multi_turn_masked(
         if not any(v != -100 for v in labels):
             return None
     return input_ids, labels, masked_asst
-
 
 def encode_dataset(
     jsonl_path: Path,
