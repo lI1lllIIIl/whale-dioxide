@@ -71,11 +71,14 @@ async def cover_opening(game, x, y, z, direction, descending, column):
     async def block(at):
         return (await game._post('/get_block', pos=list(at)))['name']
 
+    # On open dry hillside/surface (solid floor below, open sky above), don't waste blocks walling open sky.
+    top2 = column[y + 2] if y + 2 in column else await block((x, y + 2, z))
+    if column[y - 1] not in AIR and top2 in AIR and await block((x, y + 3, z)) in AIR:
+        return
     exposed = column[y - 1] in AIR or all(column[h] in AIR for h in (y, y + 1))
     side_feet = [await block((sx, y, sz)) for sx, sz in sides]
     if not exposed and not any(b in AIR for b in side_feet):
-        top = column[y + 2] if y + 2 in column else await block((x, y + 2, z))
-        if top in AIR:  # open sky at the start of the staircase
+        if top2 in AIR:  # open sky at the start of the staircase
             return
         side_heads = [await block((sx, y + 1, sz)) for sx, sz in sides]
         if not any(b in AIR for b in side_heads):

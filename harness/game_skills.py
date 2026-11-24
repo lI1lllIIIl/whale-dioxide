@@ -11,7 +11,8 @@ GUIDES = Path(__file__).resolve().parents[1] / 'configs/harness/skills'
 MINING_GUIDE_ALIASES = {'iron_mining', 'mining_survey', 'cave_passage'}
 AIR = {'air', 'cave_air', 'void_air'}
 FLOOR = STONE | (SOIL - {'mud', 'farmland', 'dirt_path'}) | {
-    'bedrock', 'sandstone', 'red_sandstone', 'dripstone_block', 'gravel', 'sand', 'red_sand'}
+    'bedrock', 'sandstone', 'red_sandstone', 'dripstone_block', 'gravel', 'sand', 'red_sand',
+    'snow_block', 'calcite', 'terracotta', 'podzol', 'rooted_dirt', 'moss_block', 'clay', 'packed_ice'}
 ORES = ('iron_ore', 'deepslate_iron_ore')
 DIRECTIONS = choices('north', 'east', 'south', 'west')
 CUTS = {

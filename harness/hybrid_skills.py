@@ -668,21 +668,25 @@ class HybridSkillExecutor:
             c_ok, _, _ = await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
             if not c_ok:
                 return False
-        p_ok, p_err, _ = await self._substep(ctx, 'place_nearby', {'item': 'crafting_table'})
-        if not p_ok and isinstance(p_err, dict) and p_err.get('code') == 'no_support':
+        p_ok, _ = await self._place_station_nearby(ctx, 'crafting_table')
+        return p_ok
+
+    async def _place_station_nearby(self, ctx, item):
+        p_ok, p_res, _ = await self._substep(ctx, 'place_nearby', {'item': item})
+        if not p_ok and isinstance(p_res, dict) and p_res.get('code') == 'no_support':
             cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
-            for dx, dz in ((2, 0), (0, 2), (-2, 0)):
+            for dx, dz in ((2, 0), (0, 2), (-2, 0), (0, -2), (4, 0)):
                 await self._substep(ctx, 'navigate_1321', {
                     'position': {'x': int(round(float(cur['x']) + dx)), 'z': int(round(float(cur['z']) + dz))},
-                    'allow_partial': True, 'timeout': 3000,
+                    'allow_partial': True, 'timeout': 3500,
                 }, record_step=False)
                 await self._refresh_obs(ctx)
-                p_ok, _, _ = await self._substep(ctx, 'place_nearby', {'item': 'crafting_table'})
+                p_ok, p_res, _ = await self._substep(ctx, 'place_nearby', {'item': item})
                 if p_ok:
                     break
         if p_ok:
             await self._refresh_obs(ctx)
-        return p_ok
+        return p_ok, p_res
 
     async def _safe_craft(self, ctx, item, count=1):
         # If carrying a pocket table and crafting a 3x3 recipe, place it right here so /craft never runs back to surface.
@@ -1414,16 +1418,31 @@ class HybridSkillExecutor:
 
         # If carrying no iron yet (or <3 iron without iron_pickaxe) and holding stone+ pickaxe, mine iron first via mine_iron!
         if ((raw_iron == 0 and ingots == 0) or (not has_iron_pick and raw_iron + ingots < 3)) and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
-            cur_y = int(math.floor(float((ctx.obs.get('position') or {}).get('y', 64))))
-            need_raw = max(3, target_ingots - ingots - raw_iron)
-            await self._substep(ctx, 'mine_iron', {
-                'target_y': min(16, cur_y),
-                'count': min(24, need_raw),
-                'max_steps': 128,
-            })
-            await self._refresh_obs(ctx)
-            raw_iron = int(ctx.inventory().get('raw_iron', 0))
-            ingots = int(ctx.inventory().get('iron_ingot', 0))
+            for _mine_attempt in range(2):
+                cur_y = int(math.floor(float((ctx.obs.get('position') or {}).get('y', 64))))
+                need_raw = max(3, target_ingots - ingots - raw_iron)
+                m_ok, m_res, _ = await self._substep(ctx, 'mine_iron', {
+                    'target_y': min(16, cur_y),
+                    'count': min(24, need_raw),
+                    'max_steps': 128,
+                })
+                await self._refresh_obs(ctx)
+                raw_iron = int(ctx.inventory().get('raw_iron', 0))
+                ingots = int(ctx.inventory().get('iron_ingot', 0))
+                if m_ok or raw_iron + ingots >= 3:
+                    break
+                # If our stone_pickaxe broke mid-descent, craft a fresh one from mined cobblestone and continue!
+                if isinstance(m_res, dict) and m_res.get('code') == 'need_pickaxe' and int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                    if int(ctx.inventory().get('stick', 0)) < 2:
+                        await self._ensure_planks(ctx, 2)
+                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                            await self._safe_craft(ctx, 'stick', 4)
+                    if int(ctx.inventory().get('stick', 0)) >= 2:
+                        c_ok, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                        await self._refresh_obs(ctx)
+                        if c_ok:
+                            continue
+                break
 
         if not (raw_iron or ingots):
             return False, {'reason': 'need_raw_iron_or_ingots'}
@@ -1477,7 +1496,7 @@ class HybridSkillExecutor:
                 if int(ctx.inventory().get('furnace', 0)) <= 0 and int(ctx.inventory().get('cobblestone', 0)) >= 8:
                     await self._safe_craft(ctx, 'furnace', 1)
                 if int(ctx.inventory().get('furnace', 0)) > 0:
-                    p_ok, placed, _ = await self._substep(ctx, 'place_nearby', {'item': 'furnace'})
+                    p_ok, placed = await self._place_station_nearby(ctx, 'furnace')
                     if p_ok and isinstance(placed, dict):
                         furnace_pos = placed.get('position')
             if furnace_pos and fuel and batch > 0:
