@@ -1510,8 +1510,10 @@ class HybridSkillExecutor:
         crafted = []
         equipped = []
         lava_scooped = False
-        if int(ctx.inventory().get('stick', 0)) < 4 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
-            await self._safe_craft(ctx, 'stick', 4)
+        if int(ctx.inventory().get('stick', 0)) < 4:
+            await self._ensure_planks(ctx, 4)
+            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                await self._safe_craft(ctx, 'stick', 4)
 
         # Finalized progressive iron spending order:
         # 1) iron_pickaxe (3 iron)
@@ -1707,7 +1709,17 @@ class HybridSkillExecutor:
                 if code == 'route_blocked':
                     consecutive_blocked += 1
                     cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
-                    if consecutive_blocked < 2:
+                    if consecutive_blocked < 4:
+                        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                        if float(cur.get('y', 64)) >= 48.0:
+                            # On uneven surface/coastline, step 6 blocks inland to find a clean staircase start.
+                            step_offs = ((6, 0), (0, 6), (-6, 0), (0, -6))
+                            ox, oz = step_offs[(consecutive_blocked - 1) % 4]
+                            await self._substep(ctx, 'navigate_1321', {
+                                'position': {'x': int(round(float(cur['x']) + ox)), 'z': int(round(float(cur['z']) + oz))},
+                                'allow_partial': True, 'timeout': 5000,
+                            }, record_step=False)
+                            await self._refresh_obs(ctx)
                         continue
                     stop_reason = 'route_blocked'
                     break

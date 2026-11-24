@@ -17,10 +17,12 @@ def bounded(value, minimum, maximum, label, integer=False):
 
 
 def local_path(value):
+    import os
     if not isinstance(value, str) or not value:
         raise ValueError('Expected a local path')
-    path = (ROOT / value).resolve()
-    if not path.is_relative_to(ROOT):
+    candidate = Path(os.path.normpath(str(ROOT / value)))
+    path = candidate.resolve()
+    if not (path.is_relative_to(ROOT) or candidate.is_relative_to(ROOT)):
         raise ValueError('Configuration paths must stay within the workspace')
     return path
 
