@@ -16,7 +16,7 @@ function makeSession({ targetPos, blockAtCursor = () => null }) {
     heldItem: { name: 'iron_sword' },
     entity: { position: new Vec3(0, 64, 0), eyeHeight: 1.62 },
     entities: {
-      42: { id: 42, name: 'zombie', isValid: true, height: 1.95, position: targetPos },
+      42: { id: 42, name: 'zombie', type: 'hostile', isValid: true, height: 1.95, position: targetPos },
     },
     inventory: { items: () => [{ name: 'iron_sword', count: 1 }] },
     equip: async () => {},
@@ -35,6 +35,16 @@ function makeSession({ targetPos, blockAtCursor = () => null }) {
   }
   return { s, bot, getGoalCalls: () => goalCalls, getAttacks: () => attacks, events, lookTargets, cursorDists }
 }
+
+test('explicit attacks reject dropped items before aiming or pursuit', async () => {
+  const { s, bot, getGoalCalls, getAttacks, lookTargets } = makeSession({ targetPos: new Vec3(1.8, 64, 0) })
+  Object.assign(bot.entities[42], { name: 'item', type: 'other' })
+  await assert.rejects(api.attack(s, { entity_id: 42 }), { code: 'invalid_target' })
+  await assert.rejects(api.shoot(s, { entity_id: 42 }), { code: 'invalid_target' })
+  assert.equal(getGoalCalls(), 0)
+  assert.equal(getAttacks(), 0)
+  assert.deepEqual(lookTargets, [])
+})
 
 test('attack with chase=false and feedback=true stands ground, records hit_log, and emits attack_hit', async () => {
   const { s, getGoalCalls, getAttacks, events } = makeSession({ targetPos: new Vec3(1.8, 64, 0) })

@@ -33,6 +33,13 @@ function requireConnected(s, bot = s.bot) {
   return bot
 }
 
+function requireAttackable(entity) {
+  // Match the attackable flag in the harness observation.
+  if (entity.type !== 'hostile' && entity.type !== 'animal') {
+    fail('invalid_target', 'Choose an entity marked attackable in the current observation', { entity_id: entity.id })
+  }
+}
+
 class Session {
   constructor(token, username, profile, botOptions, route) {
     this.token = token
@@ -2344,7 +2351,10 @@ const api = {
       const state = s.readiness.state()
       return { username: s.profile.name, server: s.readiness.server, ready: false, readiness_state: state === 'confirmed' ? 'loading_world' : state }
     }
-    if (!s.bot || !s.bot.entity) fail('not_connected', 'bot not connected')
+    if (!s.bot) fail('not_connected', 'bot not connected')
+    if (!s.bot.entity) {
+      return { username: s.profile.name, ready: false, readiness_state: 'loading_world' }
+    }
     const b = s.bot
     const e = b.entity
     const p = e.position
@@ -2852,13 +2862,14 @@ const api = {
     }
   },
   // 攻击：按手持物品的原版攻速挥击（空手 250ms、剑 625ms、斧 1000ms…），
-  // max_hits 用于"打一下就走"（风筝苦力怕、单次敲船/矿车）；
+  // max_hits 用于"打一下就走"（例如风筝苦力怕）；
   // chase=false 用于原地站桩挥击（1x2 窄矿道/门洞近战防身，不开 GoalFollow 乱跑）；
   // feedback=true 开启逐次挥击回执 hit_log、stop_reason 与 attack_hit 事件（默认 false 保持旧版返回完全兼容）。
   async attack(s, { entity_id, timeout, max_hits, interval_ms, chase = true, feedback = false }) {
     const bot = requireConnected(s)
     const e = bot.entities[entity_id]
     if (!e) fail('no_such_entity', `entity ${entity_id} not visible`)
+    requireAttackable(e)
     if (max_hits !== undefined && (!Number.isInteger(max_hits) || max_hits < 1)) fail('bad_args', 'max_hits must be a positive integer')
     if (interval_ms !== undefined && (!Number.isFinite(interval_ms) || interval_ms < 50 || interval_ms > 5000)) fail('bad_args', 'interval_ms must be between 50 and 5000')
     if (typeof chase !== 'boolean') fail('bad_args', 'chase must be a boolean')
@@ -2968,6 +2979,7 @@ const api = {
     if (!s.bot) fail('not_connected', 'bot not connected')
     const entity = entity_id === undefined ? null : s.bot.entities[entity_id]
     if (entity_id !== undefined && !entity) fail('no_such_entity', `entity ${entity_id} not visible`)
+    if (entity) requireAttackable(entity)
     if (!entity && ![x, y, z].every(Number.isFinite)) fail('bad_args', 'provide entity_id or numeric x, y and z')
 
     const available = s.bot.inventory.items().filter(i => PROJECTILE_PHYSICS[i.name])

@@ -79,6 +79,14 @@ test('keep the teleport ID guard when the protocol packet table is unavailable',
   assert.equal(session.nearestHostile(24), null)
 })
 
+test('status distinguishes a pending direct login from a closed connection', async () => {
+  const session = { profile: { name: 'ReconnectProbe' }, bot: { entity: undefined }, readiness: {} }
+  assert.deepEqual(await api.status(session),
+    { username: 'ReconnectProbe', ready: false, readiness_state: 'loading_world' })
+  session.bot = null
+  await assert.rejects(api.status(session), { code: 'not_connected' })
+})
+
 test('repeated deaths preserve the session and emit the usual death events', async t => {
   const client = Object.assign(new EventEmitter(), { state: 'play', write() {} })
   const bot = Object.assign(pathingBot(), {
@@ -144,7 +152,7 @@ test('attack does not hit or clear a replacement bot after disconnect during aim
   const bot = pathingBot()
   const replacement = pathingBot()
   const s = { bot }
-  const target = { position: new Vec3(1, 64, 0), height: 2, isValid: true }
+  const target = { type: 'hostile', position: new Vec3(1, 64, 0), height: 2, isValid: true }
   bot.entities = { 1: target }
   bot.inventory = { items: () => [] }
   bot.lookAt = async () => { s.bot = replacement }
