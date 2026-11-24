@@ -627,10 +627,10 @@ class HybridSkillExecutor:
             candidates = [place_pos]
         else:
             px, py, pz = int(math.floor(float(cur['x']))), cur_y, int(math.floor(float(cur['z'])))
-            # Try adjacent cells around feet first (avoids mc-agent-api blocked_by_self), then feet cell fallback.
+            # Try adjacent cells at feet Y or previous stair step at Y+1 (never bot's own occupied cell).
             candidates = [
                 (px - 1, py, pz), (px + 1, py, pz), (px, py, pz - 1), (px, py, pz + 1),
-                (px, py, pz),
+                (px - 1, py + 1, pz), (px + 1, py + 1, pz), (px, py + 1, pz - 1), (px, py + 1, pz + 1),
             ]
         for tx, ty, tz in candidates:
             ok_air, info_air, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
@@ -1653,6 +1653,7 @@ class HybridSkillExecutor:
         headings = ('north', 'east', 'south', 'west')
         cur_dir = 'north'
         segments_done = 0
+        consecutive_blocked = 0
         lava_scooped = False
         stop_reason = 'max_segments'
         initial_diamonds = int(ctx.inventory().get('diamond', 0))
@@ -1696,13 +1697,20 @@ class HybridSkillExecutor:
                 }
 
             if ok and isinstance(res, dict):
+                consecutive_blocked = 0
                 if res.get('direction') in headings:
                     cur_dir = res['direction']
             else:
                 code = res.get('code') if isinstance(res, dict) else None
-                if code in ('route_blocked', 'nothing_to_dig'):
-                    cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
+                if code == 'nothing_to_dig':
                     continue
+                if code == 'route_blocked':
+                    consecutive_blocked += 1
+                    cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
+                    if consecutive_blocked < 2:
+                        continue
+                    stop_reason = 'route_blocked'
+                    break
                 if code == 'need_pickaxe':
                     stop_reason = 'pickaxe_exhausted'
                     break

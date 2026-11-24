@@ -105,12 +105,16 @@ async def mine_diamonds_step(game, args):
             try:
                 active_dir, receipt = await cut_section(game, active_dir, descending, n, ores=DIAMOND_ORES)
             except HarnessError as error:
-                partial = getattr(error, 'details', {}) or {}
-                if 'last_completed_position' in partial:
-                    steps += partial['steps_completed']
-                    pos = tuple(coords(partial['last_completed_position']))
-                    active_dir = partial.get('direction', active_dir)
-                raise
+                if error.code == 'route_blocked' and descending:
+                    # Hazard/aquifer below all 4 descending headings: bypass horizontally 4 steps!
+                    active_dir, receipt = await cut_section(game, active_dir, False, min(4, budget - steps), ores=DIAMOND_ORES)
+                else:
+                    partial = getattr(error, 'details', {}) or {}
+                    if 'last_completed_position' in partial:
+                        steps += partial['steps_completed']
+                        pos = tuple(coords(partial['last_completed_position']))
+                        active_dir = partial.get('direction', active_dir)
+                    raise
 
             steps += receipt.get('steps_completed', 0)
             landed = await feet(game)
