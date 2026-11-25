@@ -1010,5 +1010,17 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pos['x'], 3)
         self.assertEqual(len(dug), 6)
 
+
+    async def test_v10_surface_food_patrol_skips_at_night(self):
+        g_mock = AsyncMock()
+        ex = HybridSkillExecutor(g_mock, g_mock.execute)
+        ctx = _SkillContext({'id': 'night1'}, {
+            'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20,
+            'is_day': False, 'time_of_day': 15000, 'inventory': {}, 'nearby_entities': [],
+        }, {})
+        res = await ex._run_surface_food_patrol(ctx)
+        self.assertFalse(res['triggered'])
+        self.assertEqual(res['reason'], 'night_time')
+
 if __name__ == '__main__':
     unittest.main()

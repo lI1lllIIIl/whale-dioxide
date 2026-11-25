@@ -808,6 +808,7 @@ class HybridSkillExecutor:
         cur_y = float(cur.get('y', 64))
         hazard = {'water', 'lava', 'flowing_water', 'flowing_lava'}
         mined = 0
+        fail_streak = 0
         for bname in block_names:
             if remaining_fn() <= 0 or self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
                 break
@@ -839,6 +840,11 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
                 if d_ok:
                     mined += 1
+                    fail_streak = 0
+                else:
+                    fail_streak += 1
+                    if fail_streak >= 2:
+                        break
         if mined > 0:
             await self._pickup_valuable_drops(ctx, max_dist=5.0, targets=frozenset(('coal', 'raw_iron', 'diamond')))
         return mined
@@ -1267,6 +1273,9 @@ class HybridSkillExecutor:
         pos = ctx.obs.get('position') or {}
         if float(pos.get('y', 0.0)) < SURFACE_FOOD_PATROL_MIN_Y:
             return {'triggered': False, 'reason': 'underground'}
+        tod = ctx.obs.get('time_of_day')
+        if (ctx.obs.get('is_day') is False) or (isinstance(tod, (int, float)) and 12500 <= float(tod) <= 23500):
+            return {'triggered': False, 'reason': 'night_time'}
         if _total_food_portions(ctx.inventory()) > 0:
             return {'triggered': False, 'reason': 'already_has_food'}
         now = time.monotonic()
@@ -1773,11 +1782,6 @@ class HybridSkillExecutor:
                     await self._safe_craft(ctx, 'stone_pickaxe', 1)
                     await self._refresh_obs(ctx)
                     await self._reclaim_nearby_crafting_table(ctx)
-            if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
-                cur_y0 = float((ctx.obs.get('position') or {}).get('y', 64))
-                if cur_y0 >= 48.0:
-                    await self._run_gather_wood_and_tools(ctx, {'target_logs': 5})
-                    await self._refresh_obs(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
                 cur_y0 = float((ctx.obs.get('position') or {}).get('y', 64))
                 if cur_y0 >= 48.0:
@@ -1812,7 +1816,7 @@ class HybridSkillExecutor:
         # Opportunistically mine exposed dry surface/mountain/cave iron before descending (v8 fast-path!).
         if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
             await self._collect_dry_ore(
-                ctx, ('iron_ore', 'deepslate_iron_ore'), 32,
+                ctx, ('iron_ore', 'deepslate_iron_ore'), 14,
                 lambda: max(0, max(6, target_ingots) - int(ctx.inventory().get('raw_iron', 0)) - int(ctx.inventory().get('iron_ingot', 0))),
                 surface=float((ctx.obs.get('position') or {}).get('y', 64)) >= 52.0,
             )

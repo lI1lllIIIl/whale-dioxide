@@ -66,7 +66,8 @@ class InterruptManager:
         matching = [t for t in self.triggers if t.matches(event)]
         if not matching: return False
         trigger = max(matching, key=lambda t: t.priority)
-        item = dict(trigger=trigger.name, priority=trigger.priority, event=copy.deepcopy(event), count=1)
+        normalized = _normalize_combat_event(event)
+        item = dict(trigger=trigger.name, priority=trigger.priority, event=normalized, count=1)
         self.last_event = self.clock()
         target = self.frame['events'] if self.frame else self.pending
         for index, previous in enumerate(target):
@@ -338,13 +339,108 @@ def configured_manager(game, value, **kwargs):
         quiet_seconds=value['quiet_ms']/1000, triggers=value['triggers'], **kwargs)
 
 
+COMBAT_DAMAGE_SOURCES = frozenset({
+    'mob_attack',
+    'mob_attack_no_aggro',
+    'mob_projectile',
+    'arrow',
+    'trident',
+    'player_attack',
+    'player_explosion',
+    'explosion',
+    'fireball',
+    'unattributed_fireball',
+    'wither_skull',
+    'sonic_boom',
+    'indirect_magic',
+    'magic',
+    'thorns',
+    'sting',
+    'spit',
+    'wind_charge',
+})
+
+NON_COMBAT_DAMAGE_SOURCES = frozenset({
+    'fall',
+    'starve',
+    'drown',
+    'in_wall',
+    'cramming',
+    'cactus',
+    'sweet_berry_bush',
+    'freeze',
+    'hot_floor',
+    'on_fire',
+    'in_fire',
+    'lava',
+    'dry_out',
+    'fly_into_wall',
+    'stalagmite',
+    'falling_block',
+    'falling_anvil',
+    'falling_stalactite',
+    'out_of_world',
+    'generic',
+})
+
+
+def _event_source(event):
+    src = event.get('source')
+    if not isinstance(src, str):
+        return ''
+    return src.strip().lower().removeprefix('minecraft:')
+
+
+def _is_entity_damage_event(event):
+    etype = event.get('type')
+    if etype == 'damage_source' and event.get('responsible_entity_id') is not None:
+        return True
+    if etype == 'hurt':
+        src_ent = event.get('source_entity')
+        if isinstance(src_ent, dict) and src_ent.get('id') is not None:
+            return True
+        if _event_source(event) in COMBAT_DAMAGE_SOURCES:
+            return True
+    return False
+
+
+def _is_hostile_hurt_event(event):
+    if event.get('type') != 'hurt':
+        return False
+    if event.get('monster_damage') is True:
+        return True
+    attacker = event.get('likely_attacker')
+    if isinstance(attacker, dict) and attacker.get('name'):
+        if _event_source(event) not in NON_COMBAT_DAMAGE_SOURCES:
+            return True
+    return False
+
+
+def _normalize_combat_event(event):
+    out = copy.deepcopy(event)
+    if out.get('type') == 'hurt':
+        src_ent = out.get('source_entity')
+        if isinstance(src_ent, dict):
+            if src_ent.get('id') is not None and out.get('responsible_entity_id') is None:
+                out['responsible_entity_id'] = src_ent['id']
+            if src_ent.get('name') and not out.get('attacker_name'):
+                out['attacker_name'] = src_ent['name']
+        attacker = out.get('likely_attacker')
+        if isinstance(attacker, dict):
+            if attacker.get('name') and not out.get('attacker_name'):
+                out['attacker_name'] = attacker['name']
+            if attacker.get('id') is not None and out.get('responsible_entity_id') is None:
+                out['responsible_entity_id'] = attacker['id']
+            if attacker.get('dist') is not None and out.get('attacker_distance') is None:
+                out['attacker_distance'] = attacker['dist']
+    return out
+
+
 def combat_manager(*, triggers=None, **kwargs):
     manager = InterruptManager(**kwargs)
     selected = ['entity_damage', 'hostile_hurt'] if triggers is None else triggers
     if 'entity_damage' in selected:
-        manager.register('entity_damage', lambda event: event['type'] == 'damage_source'
-            and event.get('responsible_entity_id') is not None, priority=100)
+        manager.register('entity_damage', _is_entity_damage_event, priority=100)
     if 'hostile_hurt' in selected:
-        manager.register('hostile_hurt', lambda event: event['type'] == 'hurt'
-            and event.get('monster_damage') is True, priority=90)
+        manager.register('hostile_hurt', _is_hostile_hurt_event, priority=90)
     return manager
