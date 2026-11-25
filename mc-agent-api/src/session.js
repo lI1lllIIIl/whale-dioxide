@@ -414,7 +414,7 @@ class Session {
       }, 4000).unref()
     })
     s.bot.once('spawn', () => {
-      s.bot.physics.playerHalfWidth = 0.3001
+      s.bot.physics.playerHalfWidth = Math.fround(0.6) / 2001
       s.mcData = require('minecraft-data')(s.bot.version)
       patchBrokenPickaxeMaterials(s.mcData)
       patchBrokenPickaxeMaterials(s.bot.registry)
@@ -2620,7 +2620,10 @@ const api = {
   },
   async advancements(s, { status = 'all', include_recipes = false, namespace, ids, include_criteria = true } = {}) {
     if (!s.bot) fail('not_connected', 'bot not connected')
-    if (!s.isReady()) fail('wrong_server', 'bot is not ready on the target server')
+    if (!s.isReady()) {
+      const err = readinessError(s)
+      fail(err.code, err.message)
+    }
     if (!s.advancementsReady) fail('not_ready', 'advancement data has not arrived yet')
     if (!['all', 'completed', 'in_progress', 'not_started'].includes(status)) fail('bad_args', 'status must be all, completed, in_progress, or not_started')
     if (namespace !== undefined && (typeof namespace !== 'string' || !namespace.length)) fail('bad_args', 'namespace must be a non-empty string')
@@ -3777,6 +3780,14 @@ function patchBrokenPickaxeMaterials(reg) {
 }
 
 // window_view 会走路并打开界面，要占动作锁，所以不放进只读集合
+// Unified readiness error semantics (shared by dispatch.js and direct-mode /advancements, synced from upstream b153265):
+function readinessError(session) {
+  const state = session.readiness?.guardsWorld ? session.readiness.state() : null
+  if (state === 'backend_unavailable') return { code: 'backend_unavailable', message: 'cannot confirm player presence on the target server' }
+  if (session.bot && session.readiness?.isReady() && !session.worldReady) return { code: 'not_ready', message: 'world is still loading; retry in a moment' }
+  return { code: 'wrong_server', message: 'bot is not ready on the target server' }
+}
+
 const READONLY = new Set(['status', 'inventory', 'find_blocks', 'get_entities', 'events', 'advancements', 'get_block', 'query_recipe', 'stop', 'connect', 'disconnect', 'posture', 'look'])
 
-module.exports = { configure, Session, sessions, api, READONLY, ApiError, fail, fmt, log, sleep, patchBrokenPickaxeMaterials, scanExposed, createSafeGoto, createMovements }
+module.exports = { configure, Session, sessions, api, READONLY, ApiError, fail, fmt, log, sleep, patchBrokenPickaxeMaterials, scanExposed, createSafeGoto, createMovements, readinessError }

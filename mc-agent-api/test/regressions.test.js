@@ -221,3 +221,28 @@ test('HTTP body limit covers declared and streamed sizes and preserves UTF-8', a
   const blocked = await login(port, [json], { 'Content-Length': json.length })
   assert.equal(blocked.status, 429)
 })
+
+test('advancements returns not_ready (not wrong_server) in direct mode while reloading chunks after respawn (b153265)', async () => {
+  const { Vec3 } = require('vec3')
+  const { configure, Session } = require('../src/session')
+  const { dispatch } = require('../src/dispatch')
+  configure({ config: {}, createReadiness: () => ({ guardsWorld: false, isReady: () => true }) })
+  const s = new Session('tok', 'DirectBot', { name: 'DirectBot', id: '0000' }, {})
+  s.bot = { entity: { position: new Vec3(0, 64, 0) } }
+  s.advancementsReady = true
+  s.worldReady = false
+
+  const res = await dispatch(s, 'advancements', {})
+  assert.equal(res.body.ok, false)
+  assert.equal(res.body.error.code, 'not_ready')
+
+  s.readiness = { guardsWorld: false, isReady: () => false }
+  const res2 = await dispatch(s, 'advancements', {})
+  assert.equal(res2.body.ok, false)
+  assert.equal(res2.body.error.code, 'wrong_server')
+
+  s.readiness = { guardsWorld: false, isReady: () => true }
+  s.worldReady = true
+  const res3 = await dispatch(s, 'advancements', {})
+  assert.equal(res3.body.ok, true)
+})
