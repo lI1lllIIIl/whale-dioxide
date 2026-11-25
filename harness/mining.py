@@ -33,6 +33,7 @@ BRANCHABLE = {
     'cover_unconfirmed',
     'unsafe_dig',
     'nothing_to_dig',
+    'dig_unconfirmed',
     'unsafe_route',
 }
 
@@ -231,8 +232,10 @@ async def mine_ore_at(game, pos, ore, drop_item, stand, pickups, *, require_diam
         except Exception:
             pass
     if not gained:
-        raise HarnessError('pickup_unconfirmed', f'Broke {ore} at {pos} without a confirmed {drop_item} pickup.')
-    pickups.append({'ore': ore, 'position': point(pos), drop_item: gained})
+        # Non-fatal: do not abort an entire mining trip if one ore drop rolled away; continue vein/tunnel.
+        pickups.append({'ore': ore, 'position': point(pos), drop_item: 0, 'unconfirmed': True})
+    else:
+        pickups.append({'ore': ore, 'position': point(pos), drop_item: gained})
     # Pickup can finish the step itself. Accept only the exact protected cell on the ground.
     current = await feet(game)
     if protected_landing is not None and current == protected_landing:
