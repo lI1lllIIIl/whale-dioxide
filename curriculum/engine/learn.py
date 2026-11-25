@@ -241,16 +241,19 @@ def main(argv=None):
     dump(stage / 'targets.json', [ppo_targets(ep, cfg['algorithm']) for ep in eps])
     dump(stage / 'episodes.json', eps)
     update = update_group(pol, optim, eps, cfg['optimizer'], None, cfg['algorithm'], seed=cfg['seed'])
-    assert update['optimizer_steps'] == 1 and pol.version == version + 1
+    expected_steps = int(cfg['optimizer'].get('epochs_per_group', 1))
+    assert update['optimizer_steps'] == expected_steps and pol.version == version + expected_steps, (
+        f"unexpected PPO update count: steps={update['optimizer_steps']} expected={expected_steps} pol.v={pol.version} v={version}"
+    )
     tmp = stage / 'checkpoint-tmp'
-    record = save_checkpoint(tmp, pol, optim, cfg, interface, version + 1)
+    record = save_checkpoint(tmp, pol, optim, cfg, interface, pol.version)
     for name, h in record['artifacts_sha256'].items():
         assert sha(tmp / name) == h
     assert record['artifacts_sha256']['adapter/adapter_model.safetensors'] != meta['hashes'][role]
     assert all(math.isfinite(v) for u in update['updates'] for v in u.values() if isinstance(v, float))
     vh_norm_after = float(pol.value_head.weight.norm().item())
     vh_bias_after = float(pol.value_head.bias.item())
-    u0 = update['updates'][0]
+    u0 = update['updates'][-1]
     dump(stage / 'update.json', dict(
         role=role, course=course_name, source_version=version, version=pol.version,
         decisions=len(steps), worlds=len(worlds), restore_eps=restore_eps, fresh_eps=fresh_eps,
