@@ -414,7 +414,7 @@ class Session {
       }, 4000).unref()
     })
     s.bot.once('spawn', () => {
-      s.bot.physics.playerHalfWidth = Math.fround(0.6) / 2001
+      s.bot.physics.playerHalfWidth = 0.3001
       s.mcData = require('minecraft-data')(s.bot.version)
       patchBrokenPickaxeMaterials(s.mcData)
       patchBrokenPickaxeMaterials(s.bot.registry)
