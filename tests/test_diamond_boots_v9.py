@@ -910,5 +910,105 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertGreaterEqual(len(navs), 2)
 
+
+    async def test_v95_never_spends_first_two_iron_ingots_on_sword_or_shield_before_iron_pickaxe(self):
+        # Exact world-01 / world-08 fix: holding 2 iron_ingot + 0 iron_pickaxe + 8 planks + 4 sticks -> MUST SAVE both ingots (no iron_sword, no shield!)
+        inv = {'iron_ingot': 2, 'oak_planks': 8, 'stick': 4, 'crafting_table': 1, 'stone_pickaxe': 1}
+        crafted = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'offhand_item': None, 'armor': {}, 'nearby_entities': [],
+                }}}
+            if name == 'craft':
+                crafted.append(args['item'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        res = await ex({'id': 'lock1', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 6})
+        self.assertNotIn('iron_sword', crafted)
+        self.assertNotIn('shield', crafted)
+        self.assertEqual(inv.get('iron_ingot'), 2)
+        # Also must NOT falsely report succeeded when 0 smelted and 0 crafted with <3 ingots!
+        self.assertEqual(res['status'], 'failed')
+
+    async def test_v95_pre_crafts_second_stone_pickaxe_before_descending_for_iron(self):
+        # v8 high-win-rate habit: when descending with 1 stone_pickaxe + cobblestone >= 3 + sticks >= 2, pre-craft 2nd stone_pickaxe!
+        inv = {'stone_pickaxe': 1, 'cobblestone': 12, 'stick': 4, 'oak_planks': 12, 'crafting_table': 1}
+        crafted = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'offhand_item': None, 'armor': {}, 'nearby_entities': [],
+                }}}
+            if name == 'craft':
+                item = args['item']
+                crafted.append(item)
+                if item == 'stone_pickaxe':
+                    inv['cobblestone'] -= 3
+                    inv['stick'] -= 2
+                    inv['stone_pickaxe'] += 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            if name == 'mine_iron':
+                # By the time mine_iron starts, bot should already hold 2 stone_pickaxes!
+                self.assertEqual(inv.get('stone_pickaxe'), 2)
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'route_blocked', 'message': 'stop'}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        await ex({'id': 'sp2', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 6})
+        self.assertIn('stone_pickaxe', crafted)
+        self.assertEqual(inv.get('stone_pickaxe'), 2)
+
+    async def test_v95_surface_food_patrol_default_budget_is_45s(self):
+        from harness.hybrid_skills import SURFACE_FOOD_PATROL_DEFAULT_SEC
+        self.assertEqual(SURFACE_FOOD_PATROL_DEFAULT_SEC, 45.0)
+
+    async def test_v95_step_into_solid_rock_fallback_creates_clean_landing_on_cliff(self):
+        # Exact world-07 Y=118 fix: solid stone in +x direction -> tunnels 3 steps into mountainside!
+        inv = {'stone_pickaxe': 1}
+        pos = {'x': 0, 'y': 118, 'z': 0}
+        dug = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': dict(pos), 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                p = args['position']
+                if p['x'] > 0 and p['z'] == 0:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'air'}}}
+            if name == 'dig_block':
+                dug.append(args['position'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            if name == 'navigate_1321':
+                pos.update(args['position'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': dict(pos)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'cliff1'}, {
+            'position': dict(pos), 'health': 20, 'food': 20,
+            'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+        }, dict(inv))
+        moved = await ex._step_into_solid_rock_fallback(ctx, max_steps=3)
+        self.assertTrue(moved)
+        self.assertEqual(pos['x'], 3)
+        self.assertEqual(len(dug), 6)
+
 if __name__ == '__main__':
     unittest.main()

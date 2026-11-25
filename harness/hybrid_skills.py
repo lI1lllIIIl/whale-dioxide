@@ -33,7 +33,7 @@ BASIC_2X2_ITEMS = frozenset((*PLANK_TYPES, 'stick', 'crafting_table', 'torch', '
 COAL_TARGET_SURFACE = 10
 COAL_TARGET_UNDERGROUND = 12
 SURFACE_FOOD_PATROL_MIN_Y = 56.0
-SURFACE_FOOD_PATROL_DEFAULT_SEC = 75.0
+SURFACE_FOOD_PATROL_DEFAULT_SEC = 45.0
 SURFACE_FOOD_PATROL_TARGET = 8
 SURFACE_FOOD_PATROL_COOLDOWN_SEC = 300.0
 
@@ -630,6 +630,84 @@ class HybridSkillExecutor:
             await self._quarry_for_stone(ctx, target)
             await self._refresh_obs(ctx)
         return _stone_material_count(ctx.inventory()) >= target
+
+    async def _step_into_solid_rock_fallback(self, ctx, max_steps=6):
+        """When mine_iron hits route_blocked on a steep cliff/shoreline, tunnel a few liquid-checked steps into solid rock to create a clean landing."""
+        if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
+            return False
+        pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4])
+        if not pick:
+            return False
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        bx, by, bz = int(math.floor(float(cur['x']))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur['z'])))
+        air = {'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow'}
+        hazard = {'water', 'lava', 'flowing_water', 'flowing_lava'}
+        unbreakable = hazard | {'bedrock', 'crafting_table', 'furnace', 'chest', 'barrel'}
+
+        # Find a heading with solid non-hazard floor and diggable rock/dirt at feet+head level.
+        chosen = None
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            ok_fl, fl, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx + dx, 'y': by - 1, 'z': bz + dz}}, record_step=False)
+            ok_lo, lo, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx + dx, 'y': by, 'z': bz + dz}}, record_step=False)
+            ok_hi, hi, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx + dx, 'y': by + 1, 'z': bz + dz}}, record_step=False)
+            if not (ok_fl and ok_lo and ok_hi and isinstance(fl, dict) and isinstance(lo, dict) and isinstance(hi, dict)):
+                continue
+            fl_n, lo_n, hi_n = str(fl.get('name', '')), str(lo.get('name', '')), str(hi.get('name', ''))
+            if fl_n in air or fl_n in hazard or lo_n in unbreakable or hi_n in unbreakable:
+                continue
+            if lo_n not in air or hi_n not in air:
+                chosen = (dx, dz)
+                break
+        if chosen is None:
+            return False
+
+        dx, dz = chosen
+        moved_steps = 0
+        for step in range(1, max_steps + 1):
+            if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
+                break
+            tx, ty, tz = bx + dx * step, by, bz + dz * step
+            # Verify solid non-liquid floor & safe neighbors around feet+head before digging.
+            ok_fl, fl, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
+            if not (ok_fl and isinstance(fl, dict)) or str(fl.get('name', '')) in (air | hazard):
+                break
+            safe = True
+            to_dig = []
+            for y_off in (1, 0):
+                i_ok, info, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty + y_off, 'z': tz}}, record_step=False)
+                if not (i_ok and isinstance(info, dict)):
+                    safe = False
+                    break
+                bn = str(info.get('name', ''))
+                if bn in unbreakable:
+                    safe = False
+                    break
+                if bn not in air:
+                    # Check 6 neighbors for water/lava
+                    for nx, ny, nz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                        n_ok, n_info, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx + nx, 'y': ty + y_off + ny, 'z': tz + nz}}, record_step=False)
+                        if n_ok and isinstance(n_info, dict) and str(n_info.get('name', '')) in hazard:
+                            safe = False
+                            break
+                    if not safe:
+                        break
+                    to_dig.append((tx, ty + y_off, tz))
+            if not safe:
+                break
+            if to_dig and ctx.obs.get('held_item') != pick:
+                await self._substep(ctx, 'equip', {'item': pick, 'slot': 'hand'}, record_step=False)
+            dug_all = True
+            for dpx, dpy, dpz in to_dig:
+                d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': dpx, 'y': dpy, 'z': dpz}, 'collect': False})
+                if not d_ok:
+                    dug_all = False
+                    break
+            if not dug_all:
+                break
+            await self._substep(ctx, 'navigate_1321', {'position': {'x': tx, 'y': ty, 'z': tz}, 'allow_partial': True, 'timeout': 2500}, record_step=False)
+            await self._refresh_obs(ctx)
+            moved_steps += 1
+        return moved_steps >= 2
 
     async def _pickup_valuable_drops(self, ctx, *, max_dist=5.0, targets=VALUABLE_DROP_ITEMS):
         if self._nearest_hostile_dist(ctx) <= 5.5:
@@ -1695,11 +1773,28 @@ class HybridSkillExecutor:
                     await self._safe_craft(ctx, 'stone_pickaxe', 1)
                     await self._refresh_obs(ctx)
                     await self._reclaim_nearby_crafting_table(ctx)
+            if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+                cur_y0 = float((ctx.obs.get('position') or {}).get('y', 64))
+                if cur_y0 >= 48.0:
+                    await self._run_gather_wood_and_tools(ctx, {'target_logs': 5})
+                    await self._refresh_obs(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
                 cur_y0 = float((ctx.obs.get('position') or {}).get('y', 64))
                 if cur_y0 >= 48.0:
                     await self._run_stone_age(ctx, {'target_cobblestone': 16})
                     await self._refresh_obs(ctx)
+
+        # v8 high-win-rate habit: carry 2x stone_pickaxe before descending so pick #1 never breaks halfway down!
+        if need_more_iron and not has_iron_pick and int(ctx.inventory().get('stone_pickaxe', 0)) < 2 and _stone_material_count(ctx.inventory()) >= 3:
+            if int(ctx.inventory().get('stick', 0)) < 2:
+                await self._ensure_planks(ctx, 2)
+                if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                    await self._safe_craft(ctx, 'stick', 4)
+            if int(ctx.inventory().get('stick', 0)) >= 2:
+                c_ok, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                if c_ok:
+                    await self._refresh_obs(ctx)
+                    await self._reclaim_nearby_crafting_table(ctx)
 
         # Before going deep underground, ensure pocket crafting_table + spare wood reserve (fixes world-07!).
         cur_pos0 = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
@@ -1717,7 +1812,7 @@ class HybridSkillExecutor:
         # Opportunistically mine exposed dry surface/mountain/cave iron before descending (v8 fast-path!).
         if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
             await self._collect_dry_ore(
-                ctx, ('iron_ore', 'deepslate_iron_ore'), 14,
+                ctx, ('iron_ore', 'deepslate_iron_ore'), 32,
                 lambda: max(0, max(6, target_ingots) - int(ctx.inventory().get('raw_iron', 0)) - int(ctx.inventory().get('iron_ingot', 0))),
                 surface=float((ctx.obs.get('position') or {}).get('y', 64)) >= 52.0,
             )
@@ -1786,6 +1881,9 @@ class HybridSkillExecutor:
                             moved = True
                             break
                     if moved:
+                        continue
+                    # If horizontal navigation failed on a steep cliff/shoreline (e.g. world-07 Y=118), step into solid rock!
+                    if await self._step_into_solid_rock_fallback(ctx, max_steps=5):
                         continue
                 break
 
@@ -1944,9 +2042,12 @@ class HybridSkillExecutor:
             crafted.append('iron_pickaxe')
             await self._refresh_obs(ctx)
 
+        # HARD IRON_PICKAXE-FIRST LOCK: never burn our first 1-2 iron_ingots on iron_sword/shield/bucket/armor before owning 1st iron_pickaxe!
+        has_iron_pick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+
         # 2) bucket (3 iron) -> scan nearby lava to scoop lava_bucket (+15 pts & super-fuel) and keep lava_bucket.
         has_any_bucket = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
-        if not has_any_bucket and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+        if has_iron_pick_now and not has_any_bucket and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
             c_ok, _ = await self._safe_craft(ctx, 'bucket', 1)
             if c_ok:
                 crafted.append('bucket')
@@ -1955,7 +2056,7 @@ class HybridSkillExecutor:
             lava_scooped = await self._try_scoop_lava_bucket(ctx, radius=16)
 
         # 3) shield (1 iron + 6 planks) -> equip off-hand
-        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and int(ctx.inventory().get('iron_ingot', 0)) >= 1:
+        if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and int(ctx.inventory().get('iron_ingot', 0)) >= 1:
             await self._ensure_planks(ctx, 6)
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 6:
                 c_ok, _ = await self._safe_craft(ctx, 'shield', 1)
@@ -1971,7 +2072,7 @@ class HybridSkillExecutor:
         # 4) First iron armor piece (immediately triggers story/obtain_armor +5 pts without waiting for 24 iron!)
         has_diamond_boots = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
         has_any_iron_armor = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), p) for p, _, _ in IRON_ARMOR_PLAN)
-        if not has_any_iron_armor:
+        if has_iron_pick_now and not has_any_iron_armor:
             for piece, need_iron, slot in IRON_ARMOR_PLAN:
                 if piece == 'iron_boots' and has_diamond_boots:
                     continue
@@ -1991,7 +2092,7 @@ class HybridSkillExecutor:
         for piece, need_iron, slot in IRON_ARMOR_PLAN:
             if piece == 'iron_boots' and has_diamond_boots:
                 continue
-            if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), piece) and int(ctx.inventory().get('iron_ingot', 0)) >= need_iron:
+            if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), piece) and int(ctx.inventory().get('iron_ingot', 0)) >= need_iron:
                 c_ok, _ = await self._safe_craft(ctx, piece, 1)
                 if c_ok:
                     crafted.append(piece)
@@ -2002,7 +2103,7 @@ class HybridSkillExecutor:
                     equipped.append(piece)
                     await self._refresh_obs(ctx)
 
-        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_sword') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
+        if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_sword') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
             if int(ctx.inventory().get('iron_ingot', 0)) >= 2:
                 if int(ctx.inventory().get('stick', 0)) < 1:
                     await self._ensure_planks(ctx, 2)
@@ -2024,7 +2125,7 @@ class HybridSkillExecutor:
         await self._equip_best_weapon(ctx)
         await self._safe_auto_eat(ctx)
         return (
-            int(ctx.inventory().get('iron_ingot', 0)) > 0 or smelted > 0 or bool(crafted) or lava_scooped,
+            smelted > 0 or bool(crafted) or lava_scooped or int(ctx.inventory().get('iron_ingot', 0)) >= 3,
             {
                 'smelted': smelted,
                 'meat_cooked': meat_cooked,
