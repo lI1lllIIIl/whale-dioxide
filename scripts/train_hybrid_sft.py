@@ -269,6 +269,26 @@ def encode_dataset(
     return samples, skipped
 
 
+
+def _forward_active_ce(model: Any, input_ids: list[int], labels: list[int], device: torch.device):
+    """Compute exact shifted cross-entropy using logits_to_keep so lm_head never materializes full-prompt logits."""
+    first_active = next((i for i, v in enumerate(labels) if v != -100), None)
+    if first_active is None:
+        return None, None, None
+    # Position (first_active - 1) predicts labels[first_active].
+    keep = min(len(input_ids), len(input_ids) - max(1, first_active) + 1)
+    x = torch.tensor([input_ids], dtype=torch.long, device=device)
+    y_tail = torch.tensor([labels[len(input_ids) - keep + 1:]], dtype=torch.long, device=device)
+    out = model(input_ids=x, use_cache=False, logits_to_keep=keep)
+    shift_logits = out.logits[:, :-1, :].float()
+    loss = torch.nn.functional.cross_entropy(
+        shift_logits.reshape(-1, shift_logits.size(-1)),
+        y_tail.reshape(-1),
+        ignore_index=-100,
+    )
+    return loss, shift_logits, y_tail
+
+
 @torch.no_grad()
 def evaluate(model: Any, samples: list[tuple[list[int], list[int]]], device: torch.device) -> dict[str, float]:
     model.eval()
@@ -276,15 +296,15 @@ def evaluate(model: Any, samples: list[tuple[list[int], list[int]]], device: tor
     total_tokens = 0
     correct_tokens = 0
     for input_ids, labels in samples:
-        x = torch.tensor([input_ids], dtype=torch.long, device=device)
-        y = torch.tensor([labels], dtype=torch.long, device=device)
-        out = model(input_ids=x, labels=y)
-        comp_mask = y[:, 1:] != -100
+        loss, shift_logits, y_tail = _forward_active_ce(model, input_ids, labels, device)
+        if loss is None:
+            continue
+        comp_mask = y_tail != -100
         n_tok = int(comp_mask.sum().item())
         if n_tok > 0:
-            total_loss += float(out.loss.item()) * n_tok
-            preds = out.logits[:, :-1, :].argmax(dim=-1)
-            correct_tokens += int(((preds == y[:, 1:]) & comp_mask).sum().item())
+            total_loss += float(loss.item()) * n_tok
+            preds = shift_logits.argmax(dim=-1)
+            correct_tokens += int(((preds == y_tail) & comp_mask).sum().item())
             total_tokens += n_tok
     model.train()
     return {
@@ -405,12 +425,12 @@ def main() -> None:
         rng.shuffle(order)
         for step_in_epoch, s_idx in enumerate(order, 1):
             input_ids, labels = train_samples[s_idx]
-            x = torch.tensor([input_ids], dtype=torch.long, device=device)
-            y = torch.tensor([labels], dtype=torch.long, device=device)
-            out = model(input_ids=x, labels=y)
-            loss = out.loss / args.grad_accum
+            raw_loss, _, _ = _forward_active_ce(model, input_ids, labels, device)
+            if raw_loss is None:
+                continue
+            loss = raw_loss / args.grad_accum
             loss.backward()
-            accum_loss += float(out.loss.item())
+            accum_loss += float(raw_loss.item())
             accum_cnt += 1
 
             is_boundary = (step_in_epoch % args.grad_accum == 0) or (step_in_epoch == len(order))
