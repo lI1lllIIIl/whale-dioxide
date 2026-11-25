@@ -5,12 +5,25 @@ from .game_tools import coords, point
 from .mining import cut_section, equip_pick, feet, mine_at
 from .runner import HarnessError, TransportError
 
+_LAST_LEAD = {}
+
+
+def _steer_heading(stand, target_pos, fallback):
+    dx = target_pos[0] - stand[0]
+    dz = target_pos[2] - stand[2]
+    if dx == 0 and dz == 0:
+        return fallback
+    if abs(dx) >= abs(dz):
+        return 'east' if dx > 0 else 'west'
+    return 'south' if dz > 0 else 'north'
+
 
 async def scan_face(game, stand):
     hits = []
+    leads = []
     for ore in ORES:
-        result = await game._post('/find_blocks', types=[ore], radius=8, limit=8)
-        for b in result['blocks']:
+        result = await game._post('/find_blocks', types=[ore], radius=16, limit=12)
+        for b in result.get('blocks') or ():
             x, y, z = b['pos']
             # Mine from the supported working face. Never quarry the floor under the bot.
             dx, dy, dz = x - stand[0], y - stand[1], z - stand[2]
@@ -19,6 +32,9 @@ async def scan_face(game, stand):
             distance_squared = dx * dx + (dy - 1) ** 2 + dz * dz
             if distance_squared <= 9 and dy >= -1:
                 hits.append((distance_squared, tuple(b['pos']), ore))
+            elif -16 <= y <= stand[1] + 6:
+                leads.append((distance_squared, tuple(b['pos'])))
+    _LAST_LEAD[id(game)] = min(leads)[1] if leads else None
     return sorted(hits)
 
 
@@ -49,7 +65,9 @@ async def mine_iron(game, args):
     await equip_pick(game, iron=True)
     try:
         while sum(p['raw_iron'] for p in pickups) < count:
+            _LAST_LEAD.pop(id(game), None)
             hits = await scan_face(game, pos)
+            lead = _LAST_LEAD.pop(id(game), None)
             scans += 1
             mined = False
             for _, at, ore in hits:
@@ -79,7 +97,15 @@ async def mine_iron(game, args):
             if steps:
                 await equip_pick(game, iron=True)
             descent = pos[1] > target
-            n = min(4, budget - steps, pos[1] - target if descent else 4)
+            if lead is not None and (pos[1] <= target + 12 or lead[1] >= pos[1] - 4):
+                direction = _steer_heading(pos, lead, direction)
+                if lead[1] < pos[1] and lead[1] >= -8 and pos[1] <= target + 12:
+                    descent = True
+                    n = min(4, budget - steps, pos[1] - lead[1])
+                else:
+                    n = min(4, budget - steps, pos[1] - target if descent else 4)
+            else:
+                n = min(4, budget - steps, pos[1] - target if descent else 4)
             try:
                 direction, r = await cut_section(game, direction, descent, n)
             except HarnessError as error:

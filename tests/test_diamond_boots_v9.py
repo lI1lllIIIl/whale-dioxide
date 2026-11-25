@@ -366,5 +366,88 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(int(w['seed']), BLIND_SEEDS)
 
 
+    async def test_underground_1x2_alcove_carving_on_no_support(self):
+        inv = {'crafting_table': 1, 'stone_pickaxe': 1}
+        dug = []
+        placed = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'place_nearby':
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'no_support', 'message': 'narrow 1-wide tunnel'}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                dug.append(args['position'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            if name == 'place_block':
+                placed.append(args)
+                inv['crafting_table'] = 0
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'placed': args['item']}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'alc1'}, {
+            'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+            'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+        }, dict(inv))
+        ok, res = await ex._place_station_nearby(ctx, 'crafting_table')
+        self.assertTrue(ok)
+        self.assertTrue(res.get('alcove'))
+        self.assertEqual(dug, [{'x': 1, 'y': 17, 'z': 0}, {'x': 1, 'y': 16, 'z': 0}])
+        self.assertEqual(placed, [{'item': 'crafting_table', 'reference_position': {'x': 1, 'y': 15, 'z': 0}, 'face': 'up'}])
+
+    async def test_smelt_iron_gear_refills_pickaxe_at_1_raw_iron_and_relocates_on_surface_block(self):
+        inv = {'raw_iron': 1, 'cobblestone': 10, 'stick': 4, 'oak_planks': 4, 'crafting_table': 1}
+        state = {'pos': {'x': 0, 'y': 64, 'z': 0}, 'mine_calls': 0, 'navs': []}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe' if inv.get('stone_pickaxe') else None,
+                    'nearby_entities': [],
+                }}}
+            if name == 'craft' and args['item'] == 'stone_pickaxe':
+                inv['cobblestone'] -= 3
+                inv['stick'] -= 2
+                inv['stone_pickaxe'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            if name == 'mine_iron':
+                state['mine_calls'] += 1
+                if state['mine_calls'] == 1:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'route_blocked', 'message': 'water'}}
+                inv['raw_iron'] += 6
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'raw_iron_mined': 6}}}
+            if name == 'navigate_1321':
+                state['navs'].append(args['position'])
+                state['pos']['x'] = args['position']['x']
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': dict(state['pos'])}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        await ex({'id': 'reloc1', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 6})
+        # Crafted stone_pickaxe even though raw_iron==1, relocated 10 blocks after surface route_blocked, and mined 6 more raw_iron!
+        self.assertEqual(inv.get('stone_pickaxe'), 1)
+        self.assertEqual(state['mine_calls'], 2)
+        self.assertEqual(len(state['navs']), 1)
+        self.assertEqual(inv.get('raw_iron'), 7)
+
+    def test_vein_steering_headings_for_iron_and_diamonds(self):
+        from harness.mine_iron import _steer_heading as steer_iron
+        from harness.mine_diamonds import _steer_heading as steer_dia
+        self.assertEqual(steer_iron((0, 16, 0), (10, 14, 2), 'north'), 'east')
+        self.assertEqual(steer_iron((0, 16, 0), (-1, 16, -9), 'east'), 'north')
+        self.assertEqual(steer_dia((0, -54, 0), (2, -54, 8), 'north'), 'south')
+        self.assertEqual(steer_dia((0, -54, 0), (-7, -56, 1), 'north'), 'west')
+
 if __name__ == '__main__':
     unittest.main()

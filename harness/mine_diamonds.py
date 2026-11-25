@@ -11,12 +11,24 @@ SIDE_HEADINGS = {
     'east': ('south', 'north'),
     'west': ('north', 'south'),
 }
+_LAST_DIAMOND_LEAD = {}
+
+
+def _steer_heading(stand, target_pos, fallback):
+    dx = target_pos[0] - stand[0]
+    dz = target_pos[2] - stand[2]
+    if dx == 0 and dz == 0:
+        return fallback
+    if abs(dx) >= abs(dz):
+        return 'east' if dx > 0 else 'west'
+    return 'south' if dz > 0 else 'north'
 
 
 async def scan_diamond_face(game, stand):
     hits = []
+    leads = []
     for ore in DIAMOND_ORES:
-        result = await game._post('/find_blocks', types=[ore], radius=8, limit=8)
+        result = await game._post('/find_blocks', types=[ore], radius=14, limit=12)
         for b in result.get('blocks') or ():
             x, y, z = b['pos']
             dx, dy, dz = x - stand[0], y - stand[1], z - stand[2]
@@ -26,6 +38,9 @@ async def scan_diamond_face(game, stand):
             distance_squared = dx * dx + (dy - 1) ** 2 + dz * dz
             if distance_squared <= 9 and dy >= -1:
                 hits.append((distance_squared, tuple(b['pos']), ore))
+            elif -58 <= y <= stand[1] + 4:
+                leads.append((distance_squared, tuple(b['pos'])))
+    _LAST_DIAMOND_LEAD[id(game)] = min(leads)[1] if leads else None
     return sorted(hits)
 
 
@@ -77,7 +92,9 @@ async def mine_diamonds_step(game, args):
                 out['diamonds_in_inv'] = await _diamond_count(game)
                 return out
 
+            _LAST_DIAMOND_LEAD.pop(id(game), None)
             hits = await scan_diamond_face(game, pos)
+            lead = _LAST_DIAMOND_LEAD.pop(id(game), None)
             mined = False
             for _, at, ore in hits:
                 try:
@@ -101,7 +118,15 @@ async def mine_diamonds_step(game, args):
             await equip_pick(game, iron=True, diamond=True)
             await equip_tunnel_pick(game)
             descending = pos[1] > target_y
-            n = min(4, budget - steps, pos[1] - target_y if descending else 4)
+            if lead is not None:
+                active_dir = _steer_heading(pos, lead, active_dir)
+                if lead[1] < pos[1] and lead[1] >= -58:
+                    descending = True
+                    n = min(4, budget - steps, pos[1] - lead[1])
+                else:
+                    n = min(4, budget - steps, pos[1] - target_y if descending else 4)
+            else:
+                n = min(4, budget - steps, pos[1] - target_y if descending else 4)
             if n <= 0:
                 break
             try:

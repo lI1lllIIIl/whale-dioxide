@@ -671,10 +671,87 @@ class HybridSkillExecutor:
         p_ok, _ = await self._place_station_nearby(ctx, 'crafting_table')
         return p_ok
 
+    async def _carve_alcove_and_place(self, ctx, item):
+        """Carve a liquid-checked 1x2 side-wall alcove next to feet in a 1-wide tunnel and place crafting_table/furnace."""
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 16, 'z': 0}
+        px = int(math.floor(float(cur['x'])))
+        py = int(math.floor(float(cur.get('y', 16))))
+        pz = int(math.floor(float(cur['z'])))
+        air_blocks = {'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow'}
+        hazards = {'water', 'lava', 'flowing_water', 'flowing_lava'}
+        unbreakable = hazards | {'bedrock', 'crafting_table', 'furnace', 'chest', 'barrel'}
+        pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
+
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            tx, ty, tz = px + dx, py, pz + dz
+            # Require a solid non-liquid floor directly underneath the alcove cell.
+            ok_fl, info_fl, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
+            if not (ok_fl and isinstance(info_fl, dict)):
+                continue
+            fl_name = str(info_fl.get('name', ''))
+            if fl_name in air_blocks or fl_name in hazards:
+                continue
+
+            ok_lo, info_lo, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
+            ok_hi, info_hi, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty + 1, 'z': tz}}, record_step=False)
+            if not (ok_lo and isinstance(info_lo, dict) and ok_hi and isinstance(info_hi, dict)):
+                continue
+            lo_name = str(info_lo.get('name', ''))
+            hi_name = str(info_hi.get('name', ''))
+            if lo_name in unbreakable or hi_name in unbreakable:
+                continue
+
+            # Liquid check on neighbors of any block we will dig.
+            safe = True
+            to_dig = []
+            if hi_name not in air_blocks:
+                to_dig.append((tx, ty + 1, tz))
+            if lo_name not in air_blocks:
+                to_dig.append((tx, ty, tz))
+            for bx, by, bz in to_dig:
+                for nx, ny, nz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                    i_ok, n_info, _ = await self._substep(
+                        ctx, 'inspect_block', {'position': {'x': bx + nx, 'y': by + ny, 'z': bz + nz}}, record_step=False,
+                    )
+                    if i_ok and isinstance(n_info, dict) and str(n_info.get('name', '')) in hazards:
+                        safe = False
+                        break
+                if not safe:
+                    break
+            if not safe:
+                continue
+
+            if to_dig and pick and ctx.obs.get('held_item') != pick:
+                await self._substep(ctx, 'equip', {'item': pick, 'slot': 'hand'}, record_step=False)
+            dug_ok = True
+            for bx, by, bz in to_dig:
+                d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': bx, 'y': by, 'z': bz}, 'collect': False})
+                if not d_ok:
+                    dug_ok = False
+                    break
+            if not dug_ok:
+                continue
+
+            p_ok, _, _ = await self._substep(ctx, 'place_block', {
+                'item': item,
+                'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
+                'face': 'up',
+            })
+            if p_ok:
+                await self._refresh_obs(ctx)
+                return True, {'position': {'x': tx, 'y': ty, 'z': tz}, 'alcove': True}
+        return False, {'code': 'no_support', 'message': 'could not carve alcove or place station'}
+
     async def _place_station_nearby(self, ctx, item):
         p_ok, p_res, _ = await self._substep(ctx, 'place_nearby', {'item': item})
         if not p_ok and isinstance(p_res, dict) and p_res.get('code') == 'no_support':
             cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+            cur_y = float(cur.get('y', 64))
+            # Underground in 1-wide tunnels, immediately carve a 1x2 side-wall alcove instead of futile pathing!
+            if cur_y < 52.0:
+                a_ok, a_res = await self._carve_alcove_and_place(ctx, item)
+                if a_ok:
+                    return True, a_res
             for dx, dz in ((2, 0), (0, 2), (-2, 0), (0, -2), (4, 0)):
                 await self._substep(ctx, 'navigate_1321', {
                     'position': {'x': int(round(float(cur['x']) + dx)), 'z': int(round(float(cur['z']) + dz))},
@@ -684,6 +761,10 @@ class HybridSkillExecutor:
                 p_ok, p_res, _ = await self._substep(ctx, 'place_nearby', {'item': item})
                 if p_ok:
                     break
+            if not p_ok:
+                a_ok, a_res = await self._carve_alcove_and_place(ctx, item)
+                if a_ok:
+                    return True, a_res
         if p_ok:
             await self._refresh_obs(ctx)
         return p_ok, p_res
@@ -1405,8 +1486,9 @@ class HybridSkillExecutor:
         ingots = int(ctx.inventory().get('iron_ingot', 0))
         has_iron_pick = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
 
-        # Ensure stone+ pickaxe if we need to mine iron first.
-        if not raw_iron and not ingots and not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+        # Ensure stone+ pickaxe whenever we still need to mine iron (even if carrying 1-2 raw_iron!).
+        need_more_iron = (raw_iron == 0 and ingots == 0) or (not has_iron_pick and raw_iron + ingots < 3)
+        if need_more_iron and not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
             if int(ctx.inventory().get('cobblestone', 0)) >= 3:
                 if int(ctx.inventory().get('stick', 0)) < 2:
                     await self._ensure_planks(ctx, 2)
@@ -1417,10 +1499,12 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
 
         # If carrying no iron yet (or <3 iron without iron_pickaxe) and holding stone+ pickaxe, mine iron first via mine_iron!
-        if ((raw_iron == 0 and ingots == 0) or (not has_iron_pick and raw_iron + ingots < 3)) and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
-            for _mine_attempt in range(2):
-                cur_y = int(math.floor(float((ctx.obs.get('position') or {}).get('y', 64))))
-                need_raw = max(3, target_ingots - ingots - raw_iron)
+        if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+            surface_relocs = ((10, 0), (0, 10), (-10, 0), (0, -10))
+            for _mine_attempt in range(4):
+                cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                cur_y = int(math.floor(float(cur.get('y', 64))))
+                need_raw = max(8, target_ingots - ingots - raw_iron)
                 m_ok, m_res, _ = await self._substep(ctx, 'mine_iron', {
                     'target_y': min(16, cur_y),
                     'count': min(24, need_raw),
@@ -1431,8 +1515,9 @@ class HybridSkillExecutor:
                 ingots = int(ctx.inventory().get('iron_ingot', 0))
                 if m_ok or raw_iron + ingots >= 3:
                     break
+                code = m_res.get('code') if isinstance(m_res, dict) else None
                 # If our stone_pickaxe broke mid-descent, craft a fresh one from mined cobblestone and continue!
-                if isinstance(m_res, dict) and m_res.get('code') == 'need_pickaxe' and int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                if code == 'need_pickaxe' and int(ctx.inventory().get('cobblestone', 0)) >= 3:
                     if int(ctx.inventory().get('stick', 0)) < 2:
                         await self._ensure_planks(ctx, 2)
                         if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -1442,6 +1527,15 @@ class HybridSkillExecutor:
                         await self._refresh_obs(ctx)
                         if c_ok:
                             continue
+                # On uneven/waterlogged surface where all 4 stair headings are blocked, walk 10 blocks to dry flat ground and retry!
+                if code in ('route_blocked', 'unsafe_route') and cur_y >= 48:
+                    ox, oz = surface_relocs[_mine_attempt % len(surface_relocs)]
+                    await self._substep(ctx, 'navigate_1321', {
+                        'position': {'x': int(round(float(cur['x']) + ox)), 'z': int(round(float(cur['z']) + oz))},
+                        'allow_partial': True, 'timeout': 5000,
+                    }, record_step=False)
+                    await self._refresh_obs(ctx)
+                    continue
                 break
 
         if not (raw_iron or ingots):
