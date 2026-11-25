@@ -1465,6 +1465,12 @@ class HybridSkillExecutor:
                 break
             last_step = step
             tunnel_floor = floor_y
+            # Step onto the freshly carved stair landing so subsequent blocks stay within direct reach & drops are collected.
+            await self._substep(ctx, 'navigate_1321', {
+                'position': {'x': bx + dx * step, 'y': floor_y + 1, 'z': bz + dz * step},
+                'allow_partial': True, 'timeout': 2500,
+            }, record_step=False)
+            await self._refresh_obs(ctx)
             if exposed_stone:
                 stone_steps_deep += 1
                 if stone_steps_deep >= 3:
@@ -1847,10 +1853,20 @@ class HybridSkillExecutor:
 
             furnace_pos = await _ensure_local_furnace(allow_existing=True)
             tried_fresh_furnace = False
+            refilled_fuel = False
             if furnace_pos and fuel and batch > 0:
                 while int(ctx.inventory().get('raw_iron', 0)) > 0 and int(ctx.inventory().get('iron_ingot', 0)) < smelt_goal:
                     need_now = min(int(ctx.inventory().get('raw_iron', 0)), smelt_goal - int(ctx.inventory().get('iron_ingot', 0)))
                     fuel, batch, fuel_cnt = _pick_fuel(need_now)
+                    if (not fuel or batch <= 0) and not refilled_fuel and int(ctx.inventory().get('raw_iron', 0)) >= 3 and self._nearest_hostile_dist(ctx) > 8.0:
+                        refilled_fuel = True
+                        await self._ensure_planks(ctx, 4)
+                        await self._collect_dry_ore(
+                            ctx, ('coal_ore', 'deepslate_coal_ore'), 12,
+                            lambda: max(0, 4 - int(ctx.inventory().get('coal', 0)) - int(ctx.inventory().get('charcoal', 0))),
+                        )
+                        await self._refresh_obs(ctx)
+                        fuel, batch, fuel_cnt = _pick_fuel(need_now)
                     if not fuel or batch <= 0:
                         break
                     s_ok, s_res, _ = await self._substep(ctx, 'smelt', {
