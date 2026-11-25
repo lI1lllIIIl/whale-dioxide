@@ -186,6 +186,17 @@ def _has_any(inv, held_item, ordered_names):
     return _best_item(inv, ordered_names)
 
 
+def _count_item_owned(obs, inv, item):
+    cnt = int((inv or {}).get(item, 0))
+    if (obs or {}).get('held_item') == item and cnt < 1:
+        cnt = 1
+    return cnt
+
+
+def _stone_material_count(inv):
+    return int((inv or {}).get('cobblestone', 0)) + int((inv or {}).get('cobbled_deepslate', 0))
+
+
 def _has_equipped_or_inv(obs, inv, item_name):
     if int((inv or {}).get(item_name, 0)) > 0:
         return True
@@ -308,6 +319,8 @@ class HybridSkillExecutor:
         self.food_patrol_target = int(food_patrol_target)
         self.food_patrol_cooldown_sec = float(food_patrol_cooldown_sec)
         self._food_patrol_cooldown_until = 0.0
+        self._visited_iron_cells = set()
+        self._visited_diamond_cells = set()
 
     async def __call__(self, call, args):
         fn_name = (call.get('function') or {}).get('name')
@@ -439,6 +452,63 @@ class HybridSkillExecutor:
                 'elapsed_ms': round((time.monotonic() - t0) * 1000),
             }
 
+    async def _escape_water_to_dry_ground(self, ctx):
+        """Relocate onto dry surface ground (Y>=62, 2 air blocks above) when in_water/submerged/low oxygen."""
+        if not (ctx.obs.get('in_water') or ctx.obs.get('submerged') or float(ctx.obs.get('oxygen', 20) or 20) < 15):
+            return False
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 62, 'z': 0}
+        px, pz = float(pos.get('x', 0)), float(pos.get('z', 0))
+        candidates = []
+        for blk in ('grass_block', 'dirt', 'sand', 'stone'):
+            ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': blk, 'radius': 24, 'limit': 20}, record_step=False)
+            if not ok or not isinstance(found, list):
+                continue
+            for item in found:
+                bp = item.get('position') if isinstance(item, dict) else None
+                if not isinstance(bp, dict) or float(bp.get('y', 0)) < 62.0:
+                    continue
+                d = math.hypot(float(bp['x']) - px, float(bp['z']) - pz)
+                candidates.append((d, (int(math.floor(bp['x'])), int(math.floor(bp['y'])), int(math.floor(bp['z'])))))
+        candidates.sort(key=lambda pair: pair[0])
+        air = {'air', 'cave_air', 'void_air'}
+        for _, (bx, by, bz) in candidates[:10]:
+            ok1, a1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by + 1, 'z': bz}}, record_step=False)
+            ok2, a2, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by + 2, 'z': bz}}, record_step=False)
+            if ok1 and ok2 and isinstance(a1, dict) and isinstance(a2, dict) and a1.get('name') in air and a2.get('name') in air:
+                await self._substep(ctx, 'navigate_1321', {'position': {'x': bx, 'y': by + 1, 'z': bz}, 'allow_partial': True, 'timeout': 6000}, record_step=False)
+                await self._refresh_obs(ctx)
+                if not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+                    return True
+        return False
+
+    async def _harvest_nearby_log(self, ctx, *, radius=16, max_dist=12.0):
+        current = ctx.obs.get('position')
+        nearby = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])
+        log_order = [w for w in WOOD_LOGS if w in nearby] or list(WOOD_LOGS[:4])
+        for wood in log_order:
+            ok_w, found_w, _ = await self._substep(ctx, 'find_blocks', {'block': wood, 'radius': radius, 'limit': 6}, record_step=False)
+            if not ok_w or not isinstance(found_w, list):
+                continue
+            for entry in found_w:
+                pos = entry.get('position') if isinstance(entry, dict) else None
+                if isinstance(pos, dict) and (current is None or _dist3d(current, pos) <= max_dist):
+                    d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos, 'collect': True, 'timeout': 6000})
+                    await self._refresh_obs(ctx)
+                    if d_ok and _best_item(ctx.inventory(), WOOD_LOGS):
+                        return True
+        return False
+
+    async def _is_dry_surface_block(self, ctx, pos):
+        """Verify a surface stone/ore block is not underwater or riverbed-adjacent (avoids unsafe_route: deep water)."""
+        px, py, pz = int(pos['x']), int(pos['y']), int(pos['z'])
+        hazards = {'water', 'lava', 'flowing_water', 'flowing_lava'}
+        for dx, dy, dz in ((0, 1, 0), (0, 2, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
+            ok, info, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': px + dx, 'y': py + dy, 'z': pz + dz}}, record_step=False)
+            if ok and isinstance(info, dict):
+                if str(info.get('name', '')) in hazards or (info.get('properties') or {}).get('waterlogged') in (True, 'true'):
+                    return False
+        return True
+
     async def _ensure_planks(self, ctx, min_planks):
         inv = ctx.inventory()
         have_planks = _count_matching(inv, PLANK_TYPES)
@@ -556,7 +626,14 @@ class HybridSkillExecutor:
             axe = _has_any(ctx.inventory(), ctx.obs.get('held_item'), AXES)
             if axe and ctx.obs.get('held_item') != axe:
                 await self._substep(ctx, 'equip', {'item': axe, 'slot': 'hand'}, record_step=False)
-            d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {k: int(pos[k]) for k in ('x', 'y', 'z')}, 'collect': True})
+            pos_i = {k: int(pos[k]) for k in ('x', 'y', 'z')}
+            d_ok, d_res, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': True})
+            if not d_ok:
+                d_code = d_res.get('code') if isinstance(d_res, dict) else None
+                if d_code in ('unsafe_route', 'path_not_found', 'timeout', 'route_blocked'):
+                    d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': False})
+                    if d_ok:
+                        await asyncio.sleep(0.35)
             await self._refresh_obs(ctx)
             if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
                 await self._pickup_valuable_drops(ctx, max_dist=4.5, targets=frozenset(('crafting_table',)))
@@ -1334,6 +1411,7 @@ class HybridSkillExecutor:
 
     async def _run_stone_age(self, ctx, args):
         target_cobble = int(args.get('target_cobblestone', 16))
+        await self._escape_water_to_dry_ground(ctx)
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
             await self._ensure_planks(ctx, 6)
             if int(ctx.inventory().get('stick', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -1341,8 +1419,11 @@ class HybridSkillExecutor:
             await self._safe_craft(ctx, 'wooden_pickaxe', 1)
             await self._refresh_obs(ctx)
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+            await self._run_gather_wood_and_tools(ctx, {'target_logs': 6})
+            await self._refresh_obs(ctx)
+        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
             return False, {'reason': 'missing_wooden_pickaxe'}
-        # First check for reachable surface stone/cobblestone (avoid stalling on deep y<cur_y-6 caves).
+        # First check for reachable DRY surface stone/cobblestone (skip riverbed/underwater stone to avoid unsafe_route!).
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
         for block_name in ('stone', 'cobblestone'):
@@ -1353,28 +1434,33 @@ class HybridSkillExecutor:
             if f_ok and isinstance(found, list) and found:
                 surface = [c for c in found if isinstance(c.get('position'), dict) and cur_y - 6.0 <= float(c['position'].get('y', 0)) <= cur_y + 12.0]
                 seen_cols = set()
+                unsafe_hits = 0
                 for cand in surface:
-                    if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble or len(seen_cols) >= 4:
+                    if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble or len(seen_cols) >= 4 or unsafe_hits >= 2:
                         break
                     cp = cand['position']
                     col = (int(cp['x']), int(cp['z']))
                     if col in seen_cols:
                         continue
+                    if not await self._is_dry_surface_block(ctx, cp):
+                        continue
                     seen_cols.add(col)
-                    d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': cp, 'collect': True})
+                    d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': cp, 'collect': True})
                     await self._refresh_obs(ctx)
                     if d_ok:
                         rem = target_cobble - int(ctx.inventory().get('cobblestone', 0))
                         if rem > 0:
-                            await self._substep(ctx, 'collect_blocks', {'block': block_name, 'count': rem, 'radius': 14})
+                            await self._substep(ctx, 'collect_blocks', {'block': block_name, 'count': max(1, min(rem, 16)), 'radius': 10})
                             await self._refresh_obs(ctx)
                         break
-        # If no surface stone exists nearby, dig a safe shallow 4-step surface quarry or fall back once.
+                    if isinstance(d_err, dict) and d_err.get('code') == 'unsafe_route':
+                        unsafe_hits += 1
+        # If no dry surface stone exists nearby, dig a safe shallow dry surface quarry or fall back once.
         if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
             quarry_exposed = await self._quarry_for_stone(ctx, target_cobble)
             if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and not quarry_exposed:
                 rem = target_cobble - int(ctx.inventory().get('cobblestone', 0))
-                await self._substep(ctx, 'collect_blocks', {'block': 'stone', 'count': rem, 'radius': 24})
+                await self._substep(ctx, 'collect_blocks', {'block': 'stone', 'count': max(1, min(rem, 16)), 'radius': 20})
                 await self._refresh_obs(ctx)
         crafted = []
         if int(ctx.inventory().get('stick', 0)) < 6:
@@ -1397,7 +1483,7 @@ class HybridSkillExecutor:
         await self._reclaim_nearby_crafting_table(ctx)
         await self._equip_best_weapon(ctx)
         await self._safe_auto_eat(ctx)
-        return int(ctx.inventory().get('cobblestone', 0)) > 0 or bool(crafted), {'crafted': crafted}
+        return (_has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]) is not None or int(ctx.inventory().get('cobblestone', 0)) >= 3 or bool(crafted)), {'crafted': crafted}
 
     async def _run_hunt_food(self, ctx, args):
         # First convert any hay_block or wheat already carried into bread.
@@ -1482,14 +1568,20 @@ class HybridSkillExecutor:
 
     async def _run_smelt_iron_gear(self, ctx, args):
         target_ingots = int(args.get('target_ingots', 8))
+        await self._escape_water_to_dry_ground(ctx)
         raw_iron = int(ctx.inventory().get('raw_iron', 0))
         ingots = int(ctx.inventory().get('iron_ingot', 0))
-        has_iron_pick = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+        iron_pick_count = _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe')
+        has_iron_pick = iron_pick_count > 0 or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
 
-        # Ensure stone+ pickaxe whenever we still need to mine iron (even if carrying 1-2 raw_iron!).
-        need_more_iron = (raw_iron == 0 and ingots == 0) or (not has_iron_pick and raw_iron + ingots < 3)
+        # Ensure stone+ pickaxe whenever we still need to mine iron (including when caller wants >=3 ingots for bucket/shield/backup iron_pickaxe!).
+        need_more_iron = (
+            (raw_iron == 0 and ingots == 0)
+            or (not has_iron_pick and raw_iron + ingots < 3)
+            or (ingots == 0 and raw_iron < min(3, target_ingots) and iron_pick_count < 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'))
+        )
         if need_more_iron and not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
-            if int(ctx.inventory().get('cobblestone', 0)) >= 3:
+            if _stone_material_count(ctx.inventory()) >= 3:
                 if int(ctx.inventory().get('stick', 0)) < 2:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -1497,8 +1589,41 @@ class HybridSkillExecutor:
                 if int(ctx.inventory().get('stick', 0)) >= 2:
                     await self._safe_craft(ctx, 'stone_pickaxe', 1)
                     await self._refresh_obs(ctx)
+            if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+                cur_y0 = float((ctx.obs.get('position') or {}).get('y', 64))
+                if cur_y0 >= 48.0:
+                    await self._run_stone_age(ctx, {'target_cobblestone': 16})
+                    await self._refresh_obs(ctx)
 
-        # If carrying no iron yet (or <3 iron without iron_pickaxe) and holding stone+ pickaxe, mine iron first via mine_iron!
+        # Before going deep underground, ensure pocket crafting_table + spare wood reserve (fixes world-07!).
+        cur_pos0 = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        if need_more_iron and float(cur_pos0.get('y', 64)) >= 52.0:
+            wood_budget = _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4
+            if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                await self._reclaim_nearby_crafting_table(ctx)
+            if wood_budget < 16:
+                await self._harvest_nearby_log(ctx)
+                await self._ensure_planks(ctx, 12)
+            if int(ctx.inventory().get('crafting_table', 0)) <= 0 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
+                await self._refresh_obs(ctx)
+
+        # Opportunistically mine exposed dry surface/mountain/cave iron before descending (v8 fast-path!).
+        if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+            await self._collect_dry_ore(
+                ctx, ('iron_ore', 'deepslate_iron_ore'), 14,
+                lambda: max(0, max(6, target_ingots) - int(ctx.inventory().get('raw_iron', 0)) - int(ctx.inventory().get('iron_ingot', 0))),
+                surface=float((ctx.obs.get('position') or {}).get('y', 64)) >= 52.0,
+            )
+            raw_iron = int(ctx.inventory().get('raw_iron', 0))
+            ingots = int(ctx.inventory().get('iron_ingot', 0))
+            need_more_iron = (
+                (raw_iron == 0 and ingots == 0)
+                or (not has_iron_pick and raw_iron + ingots < 3)
+                or (ingots == 0 and raw_iron < min(3, target_ingots) and iron_pick_count < 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'))
+            )
+
+        # If still needing iron and holding stone+ pickaxe, mine iron via anti-backtrack fishbone mine_iron!
         if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
             surface_relocs = ((10, 0), (0, 10), (-10, 0), (0, -10))
             for _mine_attempt in range(4):
@@ -1509,7 +1634,14 @@ class HybridSkillExecutor:
                     'target_y': min(16, cur_y),
                     'count': min(24, need_raw),
                     'max_steps': 128,
+                    '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-400:],
                 })
+                if isinstance(m_res, dict):
+                    mining_info = m_res.get('mining') if 'mining' in m_res else m_res
+                    if isinstance(mining_info, dict):
+                        for pt in mining_info.get('visited_cells') or ():
+                            if isinstance(pt, (list, tuple)) and len(pt) == 3:
+                                self._visited_iron_cells.add((int(pt[0]), int(pt[1]), int(pt[2])))
                 await self._refresh_obs(ctx)
                 raw_iron = int(ctx.inventory().get('raw_iron', 0))
                 ingots = int(ctx.inventory().get('iron_ingot', 0))
@@ -1517,7 +1649,7 @@ class HybridSkillExecutor:
                     break
                 code = m_res.get('code') if isinstance(m_res, dict) else None
                 # If our stone_pickaxe broke mid-descent, craft a fresh one from mined cobblestone and continue!
-                if code == 'need_pickaxe' and int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                if code == 'need_pickaxe' and _stone_material_count(ctx.inventory()) >= 3:
                     if int(ctx.inventory().get('stick', 0)) < 2:
                         await self._ensure_planks(ctx, 2)
                         if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -1587,7 +1719,7 @@ class HybridSkillExecutor:
             ok_f, found_f, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 16, 'limit': 1}, record_step=False)
             furnace_pos = found_f[0]['position'] if (ok_f and isinstance(found_f, list) and found_f) else None
             if furnace_pos is None:
-                if int(ctx.inventory().get('furnace', 0)) <= 0 and int(ctx.inventory().get('cobblestone', 0)) >= 8:
+                if int(ctx.inventory().get('furnace', 0)) <= 0 and _stone_material_count(ctx.inventory()) >= 8:
                     await self._safe_craft(ctx, 'furnace', 1)
                 if int(ctx.inventory().get('furnace', 0)) > 0:
                     p_ok, placed = await self._place_station_nearby(ctx, 'furnace')
@@ -1629,9 +1761,13 @@ class HybridSkillExecutor:
                 await self._safe_craft(ctx, 'stick', 4)
 
         # Finalized progressive iron spending order:
-        # 1) iron_pickaxe (3 iron)
+        # 1) iron_pickaxe (3 iron + 2 sticks)
         if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
             if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+                if int(ctx.inventory().get('stick', 0)) < 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
                 c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
                 if c_ok:
                     crafted.append('iron_pickaxe')
@@ -1661,8 +1797,39 @@ class HybridSkillExecutor:
                 equipped.append('shield')
                 await self._refresh_obs(ctx)
 
-        # 4) Progressive iron armor piece-by-piece (first piece triggers story/obtain_armor +5 pts!)
+        # 4a) First iron armor piece (immediately triggers story/obtain_armor +5 pts without waiting for 24 iron!)
         has_diamond_boots = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+        has_any_iron_armor = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), p) for p, _, _ in IRON_ARMOR_PLAN)
+        if not has_any_iron_armor:
+            for piece, need_iron, slot in IRON_ARMOR_PLAN:
+                if piece == 'iron_boots' and has_diamond_boots:
+                    continue
+                if int(ctx.inventory().get('iron_ingot', 0)) >= need_iron:
+                    c_ok, _ = await self._safe_craft(ctx, piece, 1)
+                    if c_ok:
+                        crafted.append(piece)
+                        await self._refresh_obs(ctx)
+                        if int(ctx.inventory().get(piece, 0)) > 0:
+                            e_ok, _, _ = await self._substep(ctx, 'equip', {'item': piece, 'slot': slot})
+                            if e_ok:
+                                equipped.append(piece)
+                                await self._refresh_obs(ctx)
+                        break
+
+        # 4b) Backup 2nd iron_pickaxe (3 iron + 2 sticks) BEFORE burning remaining ingots on full 4-piece armor!
+        if _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+                if int(ctx.inventory().get('stick', 0)) < 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                if int(ctx.inventory().get('stick', 0)) >= 2:
+                    c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
+                    if c_ok:
+                        crafted.append('iron_pickaxe')
+                        await self._refresh_obs(ctx)
+
+        # 5) Remaining progressive iron armor pieces + iron_sword (2 iron)
         for piece, need_iron, slot in IRON_ARMOR_PLAN:
             if piece == 'iron_boots' and has_diamond_boots:
                 continue
@@ -1677,30 +1844,25 @@ class HybridSkillExecutor:
                     equipped.append(piece)
                     await self._refresh_obs(ctx)
 
-        # 5) Surplus iron: backup iron_pickaxe (3 iron) for Y=-54 deep mining + iron_sword (2 iron)
-        if int(ctx.inventory().get('iron_pickaxe', 0)) == 1 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
-            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
-                if int(ctx.inventory().get('stick', 0)) < 2:
-                    await self._ensure_planks(ctx, 2)
-                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
-                        await self._safe_craft(ctx, 'stick', 4)
-                c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
-                if c_ok:
-                    crafted.append('iron_pickaxe')
-                    await self._refresh_obs(ctx)
         if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_sword') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
             if int(ctx.inventory().get('iron_ingot', 0)) >= 2:
                 if int(ctx.inventory().get('stick', 0)) < 1:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                         await self._safe_craft(ctx, 'stick', 4)
-                c_ok, _ = await self._safe_craft(ctx, 'iron_sword', 1)
-                if c_ok:
-                    crafted.append('iron_sword')
-                    await self._refresh_obs(ctx)
+                if int(ctx.inventory().get('stick', 0)) >= 1:
+                    c_ok, _ = await self._safe_craft(ctx, 'iron_sword', 1)
+                    if c_ok:
+                        crafted.append('iron_sword')
+                        await self._refresh_obs(ctx)
 
         await self._maintain_and_place_torch(ctx, min_spacing=9)
         await self._reclaim_nearby_crafting_table(ctx)
+        if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+            await self._ensure_planks(ctx, 4)
+            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
+                await self._refresh_obs(ctx)
         await self._equip_best_weapon(ctx)
         await self._safe_auto_eat(ctx)
         return (
@@ -1745,9 +1907,12 @@ class HybridSkillExecutor:
             done = await self._craft_and_equip_diamond_boots(ctx)
             return done, {'diamond_boots': done, 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
 
-        # 2) Strictly require iron_pickaxe (or better) so diamond ore is never destroyed by stone_pickaxe.
+        # 2) Strictly require iron_pickaxe (or better); if holding raw_iron >= 3 on-site, smelt & craft a fresh iron_pickaxe!
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
-            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+            if int(ctx.inventory().get('iron_ingot', 0)) < 3 and int(ctx.inventory().get('raw_iron', 0)) >= 3:
+                await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
+                await self._refresh_obs(ctx)
+            if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES) and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
                 if int(ctx.inventory().get('stick', 0)) < 2:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -1774,7 +1939,8 @@ class HybridSkillExecutor:
         initial_diamonds = int(ctx.inventory().get('diamond', 0))
 
         for seg in range(max_segments):
-            if self._nearest_hostile_dist(ctx) <= 6.0 or float(ctx.obs.get('health', 20)) < 8.0:
+            hp_now = float(ctx.obs.get('health', 20))
+            if self._nearest_hostile_dist(ctx) <= (3.5 if hp_now >= 12.0 else 6.0) or hp_now < 8.0:
                 stop_reason = 'hostile_or_low_health'
                 break
             await self._safe_auto_eat(ctx)
@@ -1784,14 +1950,22 @@ class HybridSkillExecutor:
                 if await self._try_scoop_lava_bucket(ctx, radius=10):
                     lava_scooped = True
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
-                if int(ctx.inventory().get('iron_ingot', 0)) >= 3 and int(ctx.inventory().get('stick', 0)) >= 2:
-                    await self._safe_craft(ctx, 'iron_pickaxe', 1)
+                if int(ctx.inventory().get('iron_ingot', 0)) < 3 and int(ctx.inventory().get('raw_iron', 0)) >= 3:
+                    await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
                     await self._refresh_obs(ctx)
+                if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES) and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+                    if int(ctx.inventory().get('stick', 0)) < 2:
+                        await self._ensure_planks(ctx, 2)
+                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                            await self._safe_craft(ctx, 'stick', 4)
+                    if int(ctx.inventory().get('stick', 0)) >= 2:
+                        await self._safe_craft(ctx, 'iron_pickaxe', 1)
+                        await self._refresh_obs(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
                 stop_reason = 'pickaxe_exhausted'
                 break
             # Keep a cheap stone_pickaxe for plain stone/deepslate cuts so iron_pickaxe durability is preserved for Y=-54 diamonds!
-            if int(ctx.inventory().get('stone_pickaxe', 0)) < 2 and int(ctx.inventory().get('cobblestone', 0)) >= 3:
+            if int(ctx.inventory().get('stone_pickaxe', 0)) < 2 and _stone_material_count(ctx.inventory()) >= 3:
                 if int(ctx.inventory().get('stick', 0)) < 2:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -1806,7 +1980,14 @@ class HybridSkillExecutor:
                 'max_steps': 12,
                 'direction': cur_dir,
                 'segment': seg,
+                '_avoid_cells': [list(c) for c in sorted(self._visited_diamond_cells)][-400:],
             })
+            if isinstance(res, dict):
+                minfo = res.get('mining') if 'mining' in res else res
+                if isinstance(minfo, dict):
+                    for pt in minfo.get('visited_cells') or ():
+                        if isinstance(pt, (list, tuple)) and len(pt) == 3:
+                            self._visited_diamond_cells.add((int(pt[0]), int(pt[1]), int(pt[2])))
             segments_done += 1
             await self._refresh_obs(ctx)
 

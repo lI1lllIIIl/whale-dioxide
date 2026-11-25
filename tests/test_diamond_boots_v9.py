@@ -449,5 +449,182 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(steer_dia((0, -54, 0), (2, -54, 8), 'north'), 'south')
         self.assertEqual(steer_dia((0, -54, 0), (-7, -56, 1), 'north'), 'west')
 
+
+    async def test_v92_crafts_second_backup_iron_pickaxe_before_full_armor(self):
+        # 18 iron_ingot + 1 iron_pickaxe -> bucket(3), shield(1), 1st armor iron_chestplate(8),
+        # then backup 2nd iron_pickaxe(3) BEFORE iron_leggings/helmet/boots! (3 remaining -> iron_sword(2) -> 1 left)
+        inv = {'iron_ingot': 18, 'iron_pickaxe': 1, 'oak_planks': 12, 'stick': 6, 'crafting_table': 1}
+        crafted_order = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'iron_pickaxe', 'offhand_item': None,
+                    'armor': {}, 'nearby_entities': [],
+                }}}
+            if name == 'craft':
+                item = args['item']
+                costs = {
+                    'bucket': ('iron_ingot', 3), 'shield': ('iron_ingot', 1),
+                    'iron_chestplate': ('iron_ingot', 8), 'iron_leggings': ('iron_ingot', 7),
+                    'iron_helmet': ('iron_ingot', 5), 'iron_boots': ('iron_ingot', 4),
+                    'iron_pickaxe': ('iron_ingot', 3), 'iron_sword': ('iron_ingot', 2),
+                }
+                if item in costs:
+                    mat, amt = costs[item]
+                    inv[mat] = inv.get(mat, 0) - amt
+                if item == 'shield':
+                    inv['oak_planks'] = max(0, inv.get('oak_planks', 0) - 6)
+                if item == 'iron_pickaxe':
+                    inv['stick'] = max(0, inv.get('stick', 0) - 2)
+                inv[item] = inv.get(item, 0) + int(args.get('count', 1))
+                crafted_order.append(item)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        res = await ex({'id': 'bp1', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 8})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertEqual(inv.get('iron_pickaxe'), 2)
+        self.assertEqual(crafted_order[:4], ['bucket', 'shield', 'iron_chestplate', 'iron_pickaxe'])
+
+    async def test_v92_crafts_second_iron_pickaxe_when_10_ingots_total(self):
+        # 10 iron_ingot, 0 iron_pickaxe -> 1st iron_pickaxe(3), bucket(3), shield(1), 3 left -> 2nd iron_pickaxe(3)!
+        inv = {'iron_ingot': 10, 'oak_planks': 12, 'stick': 6, 'crafting_table': 1}
+        crafted_order = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'iron_pickaxe' if inv.get('iron_pickaxe') else None,
+                    'offhand_item': None, 'armor': {}, 'nearby_entities': [],
+                }}}
+            if name == 'craft':
+                item = args['item']
+                costs = {'iron_pickaxe': 3, 'bucket': 3, 'shield': 1, 'iron_boots': 4, 'iron_sword': 2}
+                if item in costs:
+                    inv['iron_ingot'] -= costs[item]
+                if item == 'iron_pickaxe':
+                    inv['stick'] = max(0, inv.get('stick', 0) - 2)
+                inv[item] = inv.get(item, 0) + int(args.get('count', 1))
+                crafted_order.append(item)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        res = await ex({'id': 'bp2', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 10})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertEqual(inv.get('iron_pickaxe'), 2)
+        self.assertEqual(crafted_order, ['iron_pickaxe', 'bucket', 'shield', 'iron_pickaxe'])
+
+    async def test_v92_mine_diamond_boots_smelts_replacement_iron_pickaxe_at_y_minus_54(self):
+        # Exact world-03 Y=-54 recovery: 0 iron_pickaxe, 6 raw_iron, cobbled_deepslate >= 8, coal, stick, crafting_table!
+        inv = {'raw_iron': 6, 'cobbled_deepslate': 20, 'coal': 4, 'stick': 4, 'crafting_table': 1, 'diamond': 2}
+        smelted = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 10, 'y': -54, 'z': 10}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'iron_pickaxe' if inv.get('iron_pickaxe') else None,
+                    'offhand_item': None, 'armor': {}, 'nearby_entities': [],
+                }}}
+            if name == 'find_blocks' and args.get('block') == 'furnace':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'craft':
+                item = args['item']
+                if item == 'furnace':
+                    inv['cobbled_deepslate'] -= 8
+                    inv['furnace'] = inv.get('furnace', 0) + 1
+                elif item == 'iron_pickaxe':
+                    inv['iron_ingot'] -= 3
+                    inv['stick'] -= 2
+                    inv['iron_pickaxe'] = inv.get('iron_pickaxe', 0) + 1
+                elif item == 'diamond_boots':
+                    inv['diamond'] -= 4
+                    inv['diamond_boots'] = 1
+                elif item == 'stone_pickaxe':
+                    inv['cobbled_deepslate'] -= 3
+                    inv['stone_pickaxe'] = inv.get('stone_pickaxe', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            if name == 'place_nearby':
+                inv[args['item']] = max(0, inv.get(args['item'], 0) - 1)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 11, 'y': -54, 'z': 10}}}}
+            if name == 'smelt':
+                cnt = int(args['count'])
+                inv['raw_iron'] -= cnt
+                inv['iron_ingot'] = inv.get('iron_ingot', 0) + cnt
+                smelted.append(cnt)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'produced': cnt}}}
+            if name == 'mine_diamonds_step':
+                inv['diamond'] += 2
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'diamonds': inv['diamond']}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        res = await ex({'id': 'rep1', 'function': {'name': 'skill_mine_diamond_boots'}}, {'max_segments': 2})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertGreaterEqual(sum(smelted), 3)
+        self.assertGreaterEqual(inv.get('iron_pickaxe', 0), 1)
+        self.assertEqual(inv.get('diamond_boots'), 1)
+
+    async def test_v92_reclaim_crafting_table_falls_back_to_collect_false_on_unsafe_route(self):
+        inv = {'wooden_axe': 1}
+        dig_calls = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 28, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'wooden_axe', 'nearby_entities': [],
+                }}}
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': 28, 'z': 0}}]}}
+            if name == 'dig_block':
+                dig_calls.append(dict(args))
+                if args.get('collect'):
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'unsafe_route', 'message': 'deep water'}}
+                inv['crafting_table'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'rec1'}, {
+            'position': {'x': 0, 'y': 28, 'z': 0}, 'health': 20, 'food': 20,
+            'inventory': dict(inv), 'held_item': 'wooden_axe', 'nearby_entities': [],
+        }, dict(inv))
+        ok = await ex._reclaim_nearby_crafting_table(ctx)
+        self.assertTrue(ok)
+        self.assertEqual([c['collect'] for c in dig_calls], [True, False])
+
+    async def test_v92_cut_section_avoids_visited_cells_when_fresh_heading_exists(self):
+        from unittest.mock import patch
+        from harness.mining import cut_section
+
+        game = AsyncMock()
+        visited = {(0, 16, -1)}
+        chosen = []
+
+        async def fake_excavate(g, kind, args, **kwargs):
+            chosen.append(args['direction'])
+            return {'steps_completed': 1, 'ores_mined': 0}
+
+        with patch('harness.mining.feet', AsyncMock(return_value=(0, 16, 0))), \
+             patch('harness.mining.excavate', side_effect=fake_excavate):
+            direction, receipt = await cut_section(game, 'north', False, 1, avoid_cells=visited)
+        self.assertEqual(direction, 'east')
+        self.assertEqual(chosen, ['east'])
+        self.assertIn((1, 16, 0), visited)
+
 if __name__ == '__main__':
     unittest.main()

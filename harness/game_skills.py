@@ -123,8 +123,12 @@ async def execute_game_skill(game, name, args):
         return await descend_to_y(game, args)
     if name == MINE_IRON['name']:
         from .mine_iron import mine_iron
-        validate(MINE_IRON['parameters'], args)
-        return await mine_iron(game, args)
+        avoid = args.get('_avoid_cells') if isinstance(args, dict) else None
+        clean_args = {k: v for k, v in (args or {}).items() if k != '_avoid_cells'}
+        validate(MINE_IRON['parameters'], clean_args)
+        if avoid is not None:
+            clean_args['_avoid_cells'] = avoid
+        return await mine_iron(game, clean_args)
     if name not in CUTS:
         raise HarnessError('unknown_tool', f'Unknown game tool {name}')
     validate(CUTS[name]['parameters'], args)

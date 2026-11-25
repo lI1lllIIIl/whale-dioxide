@@ -1,4 +1,4 @@
-"""Collect raw iron along a player-excavated staircase and horizontal gallery."""
+"""Collect raw iron along a player-excavated staircase and anti-backtrack fishbone gallery."""
 
 from .game_skills import ORES
 from .game_tools import coords, point
@@ -6,6 +6,12 @@ from .mining import cut_section, equip_pick, feet, mine_at
 from .runner import HarnessError, TransportError
 
 _LAST_LEAD = {}
+SIDE_HEADINGS = {
+    'north': ('east', 'west'),
+    'south': ('west', 'east'),
+    'east': ('south', 'north'),
+    'west': ('north', 'south'),
+}
 
 
 def _steer_heading(stand, target_pos, fallback):
@@ -43,11 +49,14 @@ async def mine_iron(game, args):
     count = args.get('count', 16)
     budget = args.get('max_steps', 128)
     direction = args.get('direction', 'north')
-    steps = scans = 0
+    raw_avoid = args.get('_avoid_cells')
+    avoid_cells = {tuple(int(c) for c in pt) for pt in raw_avoid} if raw_avoid else set()
+    use_avoid = raw_avoid is not None
+    steps = scans = level_segments = 0
     pickups = []
 
     def progress():
-        return {
+        out = {
             'raw_iron_mined': sum(p['raw_iron'] for p in pickups),
             'pickups': pickups,
             'target_count': count,
@@ -56,8 +65,12 @@ async def mine_iron(game, args):
             'position': point(pos),
             'direction': direction,
         }
+        if use_avoid:
+            out['visited_cells'] = [list(c) for c in sorted(avoid_cells)][-400:]
+        return out
 
     pos = await feet(game)
+    avoid_cells.add(pos)
     if pos[1] < target:
         raise HarnessError(
             'below_target', f'At Y={pos[1]}; choose this level or return to the requested mining level.'
@@ -92,31 +105,40 @@ async def mine_iron(game, args):
                 raise HarnessError(
                     'step_budget', 'Excavation step budget reached before the requested iron count.'
                 )
-            # After each completed section the starting pick may have broken.
-            # A gallery cannot yield raw iron until a harvestable pick is available.
             if steps:
                 await equip_pick(game, iron=True)
             descent = pos[1] > target
+            cut_dir = direction
             if lead is not None and (pos[1] <= target + 12 or lead[1] >= pos[1] - 4):
-                direction = _steer_heading(pos, lead, direction)
+                cut_dir = _steer_heading(pos, lead, direction)
                 if lead[1] < pos[1] and lead[1] >= -8 and pos[1] <= target + 12:
                     descent = True
                     n = min(4, budget - steps, pos[1] - lead[1])
                 else:
                     n = min(4, budget - steps, pos[1] - target if descent else 4)
             else:
+                if not descent:
+                    level_segments += 1
+                    if level_segments % 4 == 0:
+                        sides = SIDE_HEADINGS[direction]
+                        cut_dir = sides[(level_segments // 4) % 2]
                 n = min(4, budget - steps, pos[1] - target if descent else 4)
             try:
-                direction, r = await cut_section(game, direction, descent, n)
+                if use_avoid:
+                    direction, r = await cut_section(game, cut_dir, descent, n, avoid_cells=avoid_cells)
+                else:
+                    direction, r = await cut_section(game, cut_dir, descent, n)
             except HarnessError as error:
                 partial = getattr(error, 'details', {}) or {}
                 if 'last_completed_position' in partial:
                     steps += partial['steps_completed']
                     pos = tuple(coords(partial['last_completed_position']))
+                    avoid_cells.add(pos)
                     direction = partial.get('direction', direction)
                 raise
             steps += r['steps_completed']
             landed = await feet(game)
+            avoid_cells.add(landed)
             if landed[1] != pos[1] - int(descent) * r['steps_completed']:
                 raise HarnessError(
                     'unexpected_height', f'Cut receipt and observed feet Y disagree at {landed}.'
@@ -127,6 +149,7 @@ async def mine_iron(game, args):
                 if await mine_at(game, coords(r['ore_position']), r['ore'], pos, pickups, protected_landing=next_step):
                     steps += 1
                     pos = next_step
+                    avoid_cells.add(pos)
     except HarnessError as error:
         error.details = {**(getattr(error, 'details', {}) or {}), 'mining': progress()}
         raise

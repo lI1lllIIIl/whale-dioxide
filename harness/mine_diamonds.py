@@ -57,6 +57,8 @@ async def mine_diamonds_step(game, args):
     if direction not in HEADINGS:
         direction = 'north'
     segment = int(args.get('segment', 0))
+    raw_avoid = args.get('_avoid_cells')
+    avoid_cells = {tuple(int(c) for c in pt) for pt in raw_avoid} if raw_avoid else set()
 
     steps = 0
     pickups = []
@@ -72,6 +74,7 @@ async def mine_diamonds_step(game, args):
             'direction': cur_dir,
             'reached_target_y': pos[1] <= target_y,
             'stopped': stopped,
+            'visited_cells': [list(c) for c in sorted(avoid_cells)][-400:],
         }
 
     if await _diamond_count(game) >= target_diamonds:
@@ -130,16 +133,16 @@ async def mine_diamonds_step(game, args):
             if n <= 0:
                 break
             try:
-                active_dir, receipt = await cut_section(game, active_dir, descending, n, ores=DIAMOND_ORES)
+                active_dir, receipt = await cut_section(game, active_dir, descending, n, ores=DIAMOND_ORES, avoid_cells=avoid_cells)
             except HarnessError as error:
                 if error.code == 'route_blocked' and descending:
                     # Hazard/aquifer below all 4 descending headings: bypass horizontally up to 8 steps!
-                    active_dir, receipt = await cut_section(game, active_dir, False, min(4, budget - steps), ores=DIAMOND_ORES)
+                    active_dir, receipt = await cut_section(game, active_dir, False, min(4, budget - steps), ores=DIAMOND_ORES, avoid_cells=avoid_cells)
                     if receipt.get('steps_completed', 0) > 0 and steps + receipt['steps_completed'] + 4 <= budget:
                         steps += receipt['steps_completed']
                         pos = await feet(game)
                         try:
-                            active_dir, receipt = await cut_section(game, active_dir, False, min(4, budget - steps), ores=DIAMOND_ORES)
+                            active_dir, receipt = await cut_section(game, active_dir, False, min(4, budget - steps), ores=DIAMOND_ORES, avoid_cells=avoid_cells)
                         except HarnessError:
                             pass
                 else:

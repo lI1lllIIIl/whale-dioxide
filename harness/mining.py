@@ -152,11 +152,19 @@ async def cover_opening(game, x, y, z, direction, descending, column):
         await game._post('/dig', pos=[x, y, z], collection_target=scaffold, collect=False)
 
 
-async def cut_section(game, direction, descending, steps, *, ores=ORES):
+async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_cells=None):
     start = HEADINGS.index(direction)
     attempts = []
     origin = await feet(game)
-    for heading in HEADINGS[start:] + HEADINGS[:start]:
+    ordered = HEADINGS[start:] + HEADINGS[:start]
+    if avoid_cells:
+        fresh, revisit = [], []
+        for h in ordered:
+            dx, _, dz = FACES[h]
+            nxt = (origin[0] + dx, origin[1] - int(descending), origin[2] + dz)
+            (revisit if nxt in avoid_cells else fresh).append(h)
+        ordered = fresh + revisit
+    for heading in ordered:
         try:
             receipt = await excavate(
                 game,
@@ -165,6 +173,12 @@ async def cut_section(game, direction, descending, steps, *, ores=ORES):
                 protect=cover_opening,
                 ores=ores,
             )
+            if avoid_cells is not None:
+                done = int(receipt.get('steps_completed', 0))
+                dx, _, dz = FACES[heading]
+                avoid_cells.add(origin)
+                for k in range(1, done + 1):
+                    avoid_cells.add((origin[0] + dx * k, origin[1] - int(descending) * k, origin[2] + dz * k))
             return heading, receipt
         except TransportError:
             raise

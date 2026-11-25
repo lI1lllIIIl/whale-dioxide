@@ -106,7 +106,12 @@ def main(argv=None):
     if runtime.training_base_9b:
         cfg['policy'] = {**cfg['policy'], 'model_dir': runtime.training_base_9b}
     elif not (ROOT / cfg['policy']['model_dir']).is_dir() and Path(runtime.model_9b).is_dir():
-        cfg['policy'] = {**cfg['policy'], 'model_dir': str(Path(runtime.model_9b).resolve().relative_to(ROOT))}
+        resolved_9b = Path(runtime.model_9b).resolve()
+        try:
+            model_dir_str = str(resolved_9b.relative_to(ROOT))
+        except ValueError:
+            model_dir_str = str(resolved_9b)
+        cfg['policy'] = {**cfg['policy'], 'model_dir': model_dir_str}
     worlds = read(stage / 'worlds.json')
     stage_num = int(stage.name.split('-')[0]) if stage.name.split('-')[0].isdigit() else 0
     cfg.update(
