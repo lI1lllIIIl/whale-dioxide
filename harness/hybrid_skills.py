@@ -696,10 +696,13 @@ class HybridSkillExecutor:
                 continue
             if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
                 return False
+            pos_i = {k: int(pos[k]) for k in ('x', 'y', 'z')}
+            if _dist3d(cur, pos) > 2.2:
+                await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
+                await self._refresh_obs(ctx)
             axe = _has_any(ctx.inventory(), ctx.obs.get('held_item'), AXES)
             if axe and ctx.obs.get('held_item') != axe:
                 await self._substep(ctx, 'equip', {'item': axe, 'slot': 'hand'}, record_step=False)
-            pos_i = {k: int(pos[k]) for k in ('x', 'y', 'z')}
             d_ok, d_res, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': True})
             if not d_ok:
                 d_code = d_res.get('code') if isinstance(d_res, dict) else None
@@ -708,6 +711,10 @@ class HybridSkillExecutor:
                     if d_ok:
                         await asyncio.sleep(0.35)
             await self._refresh_obs(ctx)
+            if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
+                await asyncio.sleep(0.3)
+                await self._refresh_obs(ctx)
             if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
                 await self._pickup_valuable_drops(ctx, max_dist=4.5, targets=frozenset(('crafting_table',)))
             return int(ctx.inventory().get('crafting_table', 0)) > 0
@@ -1642,9 +1649,10 @@ class HybridSkillExecutor:
             elif int(inv.get('lava_bucket', 0)) > 0 and raw_cnt >= 4:
                 fuel = 'lava_bucket'
                 fuel_cnt = 1
-            elif planks_total >= 8:
+            elif planks_total >= (10 if int(inv.get('crafting_table', 0)) <= 0 else 8):
                 fuel = _best_item(inv, PLANK_TYPES)
-                spare = min(int(inv.get(fuel, 0)), max(1, planks_total - 4))
+                keep = 6 if int(inv.get('crafting_table', 0)) <= 0 else 4
+                spare = min(int(inv.get(fuel, 0)), max(1, planks_total - keep))
                 batch = min(batch, spare)
                 fuel_cnt = batch
             if not fuel or batch <= 0:
@@ -1686,6 +1694,7 @@ class HybridSkillExecutor:
                 if int(ctx.inventory().get('stick', 0)) >= 2:
                     await self._safe_craft(ctx, 'stone_pickaxe', 1)
                     await self._refresh_obs(ctx)
+                    await self._reclaim_nearby_crafting_table(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
                 cur_y0 = float((ctx.obs.get('position') or {}).get('y', 64))
                 if cur_y0 >= 48.0:
@@ -1805,11 +1814,24 @@ class HybridSkillExecutor:
                         return cf, b, max(1, (b + 7) // 8)
                 if int(inv_cur.get('lava_bucket', 0)) > 0:
                     return 'lava_bucket', min(8, need_raw), 1
-                for pf in PLANK_TYPES + WOOD_LOGS:
-                    cnt = int(inv_cur.get(pf, 0))
-                    if cnt > 0:
-                        b = min(8, need_raw, cnt)
-                        return pf, b, b
+                reserve_planks = 6 if int(inv_cur.get('crafting_table', 0)) <= 0 else 4
+                wood_equiv = _count_matching(inv_cur, PLANK_TYPES) + _count_matching(inv_cur, WOOD_LOGS) * 4
+                surplus_planks = max(0, wood_equiv - reserve_planks)
+                if surplus_planks > 0:
+                    for pf in PLANK_TYPES:
+                        cnt = int(inv_cur.get(pf, 0))
+                        if cnt > 0:
+                            b = min(8, need_raw, cnt, surplus_planks)
+                            if b > 0:
+                                return pf, b, b
+                    surplus_logs = surplus_planks // 4
+                    if surplus_logs > 0:
+                        for lf in WOOD_LOGS:
+                            cnt = int(inv_cur.get(lf, 0))
+                            if cnt > 0:
+                                b = min(8, need_raw, cnt, surplus_logs)
+                                if b > 0:
+                                    return lf, b, b
                 has_stone_pick = _has_any(inv_cur, ctx.obs.get('held_item'), PICKAXES[:4])
                 for wt in ('wooden_hoe', 'wooden_shovel', 'wooden_axe', 'wooden_sword', 'wooden_pickaxe'):
                     if int(inv_cur.get(wt, 0)) > 0 and (wt != 'wooden_pickaxe' or has_stone_pick):
@@ -1905,18 +1927,22 @@ class HybridSkillExecutor:
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                 await self._safe_craft(ctx, 'stick', 4)
 
-        # Finalized progressive iron spending order:
-        # 1) iron_pickaxe (3 iron + 2 sticks)
-        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
-            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
-                if int(ctx.inventory().get('stick', 0)) < 2:
-                    await self._ensure_planks(ctx, 2)
-                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
-                        await self._safe_craft(ctx, 'stick', 4)
-                c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
-                if c_ok:
-                    crafted.append('iron_pickaxe')
-                    await self._refresh_obs(ctx)
+        # Finalized progressive iron spending order (v9.4: guarantee 2x iron_pickaxe before bucket/armor so Y=-54 never runs dry!):
+        # 1) 1st + 2nd (backup) iron_pickaxe (3 iron + 2 sticks each)
+        while _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+            if int(ctx.inventory().get('iron_ingot', 0)) < 3:
+                break
+            if int(ctx.inventory().get('stick', 0)) < 2:
+                await self._ensure_planks(ctx, 2)
+                if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                    await self._safe_craft(ctx, 'stick', 4)
+            if int(ctx.inventory().get('stick', 0)) < 2:
+                break
+            c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
+            if not c_ok:
+                break
+            crafted.append('iron_pickaxe')
+            await self._refresh_obs(ctx)
 
         # 2) bucket (3 iron) -> scan nearby lava to scoop lava_bucket (+15 pts & super-fuel) and keep lava_bucket.
         has_any_bucket = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
@@ -1942,7 +1968,7 @@ class HybridSkillExecutor:
                 equipped.append('shield')
                 await self._refresh_obs(ctx)
 
-        # 4a) First iron armor piece (immediately triggers story/obtain_armor +5 pts without waiting for 24 iron!)
+        # 4) First iron armor piece (immediately triggers story/obtain_armor +5 pts without waiting for 24 iron!)
         has_diamond_boots = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
         has_any_iron_armor = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), p) for p, _, _ in IRON_ARMOR_PLAN)
         if not has_any_iron_armor:
@@ -1960,19 +1986,6 @@ class HybridSkillExecutor:
                                 equipped.append(piece)
                                 await self._refresh_obs(ctx)
                         break
-
-        # 4b) Backup 2nd iron_pickaxe (3 iron + 2 sticks) BEFORE burning remaining ingots on full 4-piece armor!
-        if _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
-            if int(ctx.inventory().get('iron_ingot', 0)) >= 3:
-                if int(ctx.inventory().get('stick', 0)) < 2:
-                    await self._ensure_planks(ctx, 2)
-                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
-                        await self._safe_craft(ctx, 'stick', 4)
-                if int(ctx.inventory().get('stick', 0)) >= 2:
-                    c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
-                    if c_ok:
-                        crafted.append('iron_pickaxe')
-                        await self._refresh_obs(ctx)
 
         # 5) Remaining progressive iron armor pieces + iron_sword (2 iron)
         for piece, need_iron, slot in IRON_ARMOR_PLAN:
@@ -2064,6 +2077,7 @@ class HybridSkillExecutor:
                         await self._safe_craft(ctx, 'stick', 4)
                 await self._safe_craft(ctx, 'iron_pickaxe', 1)
                 await self._refresh_obs(ctx)
+                await self._reclaim_nearby_crafting_table(ctx)
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
             return False, {'reason': 'need_iron_pickaxe'}
 
@@ -2108,6 +2122,7 @@ class HybridSkillExecutor:
                     if int(ctx.inventory().get('stick', 0)) >= 2:
                         await self._safe_craft(ctx, 'iron_pickaxe', 1)
                         await self._refresh_obs(ctx)
+                        await self._reclaim_nearby_crafting_table(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
                 stop_reason = 'pickaxe_exhausted'
                 break
@@ -2124,6 +2139,7 @@ class HybridSkillExecutor:
                 if int(ctx.inventory().get('stick', 0)) >= 2:
                     await self._safe_craft(ctx, 'stone_pickaxe', 1)
                     await self._refresh_obs(ctx)
+                    await self._reclaim_nearby_crafting_table(ctx)
 
             ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
                 'target_y': target_y,
