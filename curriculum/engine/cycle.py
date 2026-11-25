@@ -139,7 +139,7 @@ def run(run_dir: Path, course_name: str = 'iron_pickaxe', eula: Path | None = No
                     '--max-model-len', str(rt.max_model_len),
                     '--max-num-seqs', str(rt.max_num_seqs),
                     '--max-num-batched-tokens', str(rt.max_num_batched_tokens),
-                    '--enforce-eager', '--enable-auto-tool-choice',
+                    '--enforce-eager', '--enable-prefix-caching', '--enable-auto-tool-choice',
                     '--tool-call-parser', 'qwen3_xml', '--reasoning-parser', 'qwen3',
                 ]
                 m9 = svc([

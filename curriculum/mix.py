@@ -71,4 +71,5 @@ def build_mixed_course(spec: str, run_dir: Path):
         subcourses[entries[0][0]].reward(world_dir, episodes, role, cutoff)
 
     goal = 'Mixed curriculum: ' + '; '.join(f'{n}x {name}' for name, n in entries)
-    return Course(goal=goal, plan=plan, reward=reward, metric='mixed')
+    primary_extra = subcourses[entries[0][0]].extra_learning_config
+    return Course(goal=goal, plan=plan, reward=reward, metric='mixed', extra_learning_config=primary_extra)

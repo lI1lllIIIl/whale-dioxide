@@ -190,6 +190,19 @@ def objective_for(world, pois):
     return observe
 
 
+def extra_learning_config():
+    return {
+        'optimizer': {
+            'learning_rate': 1.5e-5,
+            'clip_range': 0.2,
+            'kl_beta': 0.02,
+            'epochs_per_group': 2,
+            'max_grad_norm': 1.0,
+            'completion_chunk_tokens': 1024,
+        },
+    }
+
+
 def create_course(checkpoint_manifest):
     return Course(
         goal=GOAL,
@@ -199,4 +212,5 @@ def create_course(checkpoint_manifest):
         prompt=Path(__file__).with_name('prompt.txt'),
         excluded_task_tools=(),
         metric='diamond_boots',
+        extra_learning_config=extra_learning_config,
     )
