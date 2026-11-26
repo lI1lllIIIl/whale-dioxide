@@ -1022,5 +1022,165 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res['triggered'])
         self.assertEqual(res['reason'], 'night_time')
 
+
+    async def test_v10_1_safe_craft_recovers_from_unsafe_route_with_local_table(self):
+        # Reproduces world-03: old table across deep water causes craft('iron_pickaxe') -> unsafe_route;
+        # _safe_craft must craft/place a local crafting_table and retry successfully.
+        placed = []
+        attempts = {'craft_pick': 0}
+        inv = {'iron_ingot': 3, 'stick': 2, 'oak_planks': 4}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 10, 'y': 16, 'z': 10}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': None, 'nearby_entities': [],
+                }}}
+            if name == 'craft' and args['item'] == 'iron_pickaxe':
+                attempts['craft_pick'] += 1
+                if not placed:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'unsafe_route', 'message': 'Unsafe route: deep water.'}}
+                inv['iron_ingot'] -= 3
+                inv['stick'] -= 2
+                inv['iron_pickaxe'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': 'iron_pickaxe'}}}
+            if name == 'craft' and args['item'] == 'crafting_table':
+                inv['oak_planks'] -= 4
+                inv['crafting_table'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': 'crafting_table'}}}
+            if name == 'place_nearby' and args['item'] == 'crafting_table':
+                inv['crafting_table'] = 0
+                placed.append(args['item'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 11, 'y': 16, 'z': 10}}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w03'}, {'position': {'x': 10, 'y': 16, 'z': 10}, 'inventory': dict(inv), 'held_item': None}, dict(inv))
+        ok, _ = await ex._safe_craft(ctx, 'iron_pickaxe', 1)
+        self.assertTrue(ok)
+        self.assertEqual(placed, ['crafting_table'])
+        self.assertEqual(attempts['craft_pick'], 2)
+
+    async def test_v10_1_place_station_recovers_from_place_failed(self):
+        # Reproduces world-07 cliff slope where place_nearby returns place_failed once, then succeeds after stepping 2 blocks.
+        calls = {'place': 0, 'nav': 0}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 92 + calls['nav'] * 2, 'y': 134, 'z': -17}, 'health': 20, 'food': 20,
+                    'inventory': {'crafting_table': 1}, 'held_item': None, 'nearby_entities': [],
+                }}}
+            if name == 'place_nearby':
+                calls['place'] += 1
+                if calls['place'] == 1:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'place_failed', 'message': 'Server refused to place crafting_table'}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 94, 'y': 134, 'z': -17}}}}
+            if name == 'navigate_1321':
+                calls['nav'] += 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w07'}, {'position': {'x': 92, 'y': 134, 'z': -17}, 'inventory': {'crafting_table': 1}}, {'crafting_table': 1})
+        ok, _ = await ex._place_station_nearby(ctx, 'crafting_table')
+        self.assertTrue(ok)
+        self.assertGreaterEqual(calls['nav'], 1)
+
+    async def test_v10_1_mine_iron_bypasses_horizontally_on_descending_route_blocked(self):
+        # Reproduces world-02 & world-07: when descending cut_section hits route_blocked, mine_iron must bypass horizontally instead of aborting.
+        from unittest.mock import patch
+        from harness.mine_iron import mine_iron
+        from harness.runner import HarnessError
+
+        pos = [0, 40, 0]
+        cut_calls = []
+
+        class DummyGame:
+            async def _request(self, method, path):
+                if path == '/status':
+                    return {'pos': list(pos)}
+                return {'items': [{'name': 'stone_pickaxe', 'count': 1}]}
+            async def _post(self, path, **kw):
+                if path == '/find_blocks':
+                    return {'blocks': []}
+                return {}
+
+        async def fake_cut(game, direction, descending, steps, **kw):
+            cut_calls.append((direction, descending, kw.get('allow_revisit', True)))
+            if descending and len(cut_calls) == 1:
+                raise HarnessError('route_blocked', 'All four headings blocked')
+            if not descending:
+                pos[0] += 4
+                return 'east', {'steps_completed': 4, 'stopped': 'done'}
+            # Second descent succeeds and reaches step budget cleanly
+            pos[1] -= 4
+            return 'east', {'steps_completed': 4, 'stopped': 'done'}
+
+        with patch('harness.mine_iron.cut_section', side_effect=fake_cut), \
+             patch('harness.mine_iron.equip_pick', return_value='stone_pickaxe'):
+            with self.assertRaises(HarnessError) as cm:
+                await mine_iron(DummyGame(), {'target_y': 16, 'count': 3, 'max_steps': 8, '_avoid_cells': []})
+            self.assertEqual(cm.exception.code, 'step_budget')
+        self.assertEqual(cut_calls[0][:2], ('north', True))
+        self.assertEqual(cut_calls[1], ('north', False, False))
+        self.assertEqual(cut_calls[2][:2], ('east', True))
+
+    async def test_v10_1_mine_diamonds_raises_stagnant_descent_instead_of_pingpong(self):
+        # Reproduces world-06 & world-08: descending blocked repeatedly + zero fresh horizontal escape must raise stagnant_descent, never spin!
+        from unittest.mock import patch
+        from harness.mine_diamonds import mine_diamonds_step
+        from harness.runner import HarnessError
+
+        pos = [34, 1, -21]
+
+        class DummyGame:
+            async def _request(self, method, path):
+                if path == '/status':
+                    return {'pos': list(pos)}
+                return {'items': [{'name': 'iron_pickaxe', 'count': 1}]}
+            async def _post(self, path, **kw):
+                if path == '/find_blocks':
+                    return {'blocks': []}
+                return {}
+
+        async def blocked_cut(game, direction, descending, steps, **kw):
+            raise HarnessError('route_blocked', 'blocked')
+
+        with patch('harness.mine_diamonds.cut_section', side_effect=blocked_cut), \
+             patch('harness.mine_diamonds.equip_pick', return_value='iron_pickaxe'), \
+             patch('harness.mine_diamonds.equip_tunnel_pick', return_value='iron_pickaxe'):
+            with self.assertRaises(HarnessError) as cm:
+                await mine_diamonds_step(DummyGame(), {'target_y': -54, 'max_steps': 12, 'direction': 'south', '_avoid_cells': [[34, 1, -21]]})
+            self.assertEqual(cm.exception.code, 'stagnant_descent')
+
+    async def test_v10_1_cut_section_allow_revisit_false_blocks_180_backtrack(self):
+        # Verifies cut_section(allow_revisit=False) never walks back into avoid_cells.
+        from unittest.mock import patch
+        from harness.mining import cut_section
+        from harness.runner import HarnessError
+
+        class DummyGame:
+            async def _request(self, method, path):
+                return {'pos': [10, 3, 10]}
+
+        tried = []
+        async def fake_excavate(game, tool, args, **kw):
+            tried.append(args['direction'])
+            return {'steps_completed': 4, 'stopped': 'done'}
+
+        # Mark north, south, west as visited; only east is fresh.
+        avoid = {(10, 3, 9), (10, 3, 11), (9, 3, 10)}
+        with patch('harness.mining.excavate', side_effect=fake_excavate):
+            h, r = await cut_section(DummyGame(), 'north', False, 4, avoid_cells=avoid, allow_revisit=False)
+        self.assertEqual(h, 'east')
+        self.assertEqual(tried, ['east'])
+        self.assertIn((14, 3, 10), avoid)
+
 if __name__ == '__main__':
     unittest.main()

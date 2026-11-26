@@ -63,6 +63,9 @@ async def mine_diamonds_step(game, args):
     steps = 0
     pickups = []
     pos = await feet(game)
+    avoid_cells.add(pos)
+    bypass_streak = 0
+    start_pos = pos
     await equip_pick(game, iron=True, diamond=True)
 
     def progress(stopped='segment_done', cur_dir=direction):
@@ -132,33 +135,52 @@ async def mine_diamonds_step(game, args):
                 n = min(4, budget - steps, pos[1] - target_y if descending else 4)
             if n <= 0:
                 break
+            pos_before = pos
+            used_descent = descending
             try:
-                active_dir, receipt = await cut_section(game, active_dir, descending, n, ores=DIAMOND_ORES, avoid_cells=avoid_cells)
+                active_dir, receipt = await cut_section(
+                    game, active_dir, descending, n,
+                    ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=(not descending),
+                )
             except HarnessError as error:
                 if error.code == 'route_blocked' and descending:
-                    # Hazard/aquifer below all 4 descending headings: bypass horizontally up to 8 steps!
-                    active_dir, receipt = await cut_section(game, active_dir, False, min(4, budget - steps), ores=DIAMOND_ORES, avoid_cells=avoid_cells)
-                    if receipt.get('steps_completed', 0) > 0 and steps + receipt['steps_completed'] + 4 <= budget:
-                        steps += receipt['steps_completed']
-                        pos = await feet(game)
-                        try:
-                            active_dir, receipt = await cut_section(game, active_dir, False, min(4, budget - steps), ores=DIAMOND_ORES, avoid_cells=avoid_cells)
-                        except HarnessError:
-                            pass
+                    # Hazard/aquifer below all 4 descending headings: bypass horizontally into UNVISITED rock only (never ping-pong!).
+                    bypass_streak += 1
+                    if bypass_streak > 3:
+                        raise HarnessError('stagnant_descent', f'Unable to resume descent past aquifer/cave near {pos}.')
+                    used_descent = False
+                    bypass_n = min(6, budget - steps)
+                    try:
+                        active_dir, receipt = await cut_section(
+                            game, active_dir, False, bypass_n,
+                            ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False,
+                        )
+                    except HarnessError as bypass_err:
+                        if bypass_err.code == 'route_blocked':
+                            raise HarnessError('stagnant_descent', f'All fresh horizontal bypass headings blocked near {pos}.')
+                        raise
                 else:
                     partial = getattr(error, 'details', {}) or {}
                     if 'last_completed_position' in partial:
                         steps += partial['steps_completed']
                         pos = tuple(coords(partial['last_completed_position']))
+                        avoid_cells.add(pos)
                         active_dir = partial.get('direction', active_dir)
                     raise
+            else:
+                if used_descent and receipt.get('steps_completed', 0) > 0:
+                    bypass_streak = 0
 
-            steps += receipt.get('steps_completed', 0)
+            done_now = int(receipt.get('steps_completed', 0))
+            steps += done_now
             landed = await feet(game)
+            avoid_cells.add(landed)
             if descending and landed[1] < -58:
                 pos = landed
                 break
             pos = landed
+            if done_now > 0 and landed == pos_before:
+                raise HarnessError('stagnant_descent', f'Zero net displacement after cut at {landed}.')
             if receipt.get('stopped') == 'ore_exposed':
                 next_step = tuple(coords(receipt['protected_landing']))
                 if await mine_ore_at(

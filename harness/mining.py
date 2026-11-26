@@ -153,18 +153,25 @@ async def cover_opening(game, x, y, z, direction, descending, column):
         await game._post('/dig', pos=[x, y, z], collection_target=scaffold, collect=False)
 
 
-async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_cells=None):
+OPPOSITE_HEADING = {'north': 'south', 'south': 'north', 'east': 'west', 'west': 'east'}
+
+
+async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_cells=None, allow_revisit=True):
     start = HEADINGS.index(direction)
     attempts = []
     origin = await feet(game)
-    ordered = HEADINGS[start:] + HEADINGS[:start]
+    ordered = list(HEADINGS[start:] + HEADINGS[:start])
+    # Always prefer forward & perpendicular headings over immediate 180-degree backtrack.
+    opp = OPPOSITE_HEADING.get(direction)
+    if opp in ordered:
+        ordered = [h for h in ordered if h != opp] + [opp]
     if avoid_cells:
         fresh, revisit = [], []
         for h in ordered:
             dx, _, dz = FACES[h]
             nxt = (origin[0] + dx, origin[1] - int(descending), origin[2] + dz)
             (revisit if nxt in avoid_cells else fresh).append(h)
-        ordered = fresh + revisit
+        ordered = fresh if not allow_revisit else (fresh + revisit)
     for heading in ordered:
         try:
             receipt = await excavate(
@@ -194,6 +201,11 @@ async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_ce
             await return_to_landing(game, tuple(last[k] for k in ('x', 'y', 'z')))
             done = details.get('steps_completed', 0)
             if done:
+                if avoid_cells is not None:
+                    dx, _, dz = FACES[heading]
+                    avoid_cells.add(origin)
+                    for k in range(1, int(done) + 1):
+                        avoid_cells.add((origin[0] + dx * k, origin[1] - int(descending) * k, origin[2] + dz * k))
                 return heading, {'steps_completed': done, 'stopped': e.code}
     e = HarnessError('route_blocked', 'All four headings are blocked at this landing.')
     e.details = {'attempts': attempts}

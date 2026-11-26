@@ -53,6 +53,7 @@ async def mine_iron(game, args):
     avoid_cells = {tuple(int(c) for c in pt) for pt in raw_avoid} if raw_avoid else set()
     use_avoid = raw_avoid is not None
     steps = scans = level_segments = 0
+    bypass_streak = 0
     pickups = []
 
     def progress():
@@ -123,23 +124,39 @@ async def mine_iron(game, args):
                         sides = SIDE_HEADINGS[direction]
                         cut_dir = sides[(level_segments // 4) % 2]
                 n = min(4, budget - steps, pos[1] - target if descent else 4)
+            used_descent = descent
             try:
                 if use_avoid:
                     direction, r = await cut_section(game, cut_dir, descent, n, avoid_cells=avoid_cells)
                 else:
                     direction, r = await cut_section(game, cut_dir, descent, n)
             except HarnessError as error:
-                partial = getattr(error, 'details', {}) or {}
-                if 'last_completed_position' in partial:
-                    steps += partial['steps_completed']
-                    pos = tuple(coords(partial['last_completed_position']))
-                    avoid_cells.add(pos)
-                    direction = partial.get('direction', direction)
-                raise
+                if error.code == 'route_blocked' and descent and bypass_streak < 3:
+                    # Cliff edge / cave / aquifer blocked all 4 downward cuts: bypass horizontally into fresh rock!
+                    bypass_streak += 1
+                    used_descent = False
+                    bypass_n = min(6, budget - steps)
+                    if use_avoid:
+                        direction, r = await cut_section(
+                            game, cut_dir, False, bypass_n, avoid_cells=avoid_cells, allow_revisit=False,
+                        )
+                    else:
+                        direction, r = await cut_section(game, cut_dir, False, bypass_n)
+                else:
+                    partial = getattr(error, 'details', {}) or {}
+                    if 'last_completed_position' in partial:
+                        steps += partial['steps_completed']
+                        pos = tuple(coords(partial['last_completed_position']))
+                        avoid_cells.add(pos)
+                        direction = partial.get('direction', direction)
+                    raise
+            else:
+                if used_descent and r.get('steps_completed', 0) > 0:
+                    bypass_streak = 0
             steps += r['steps_completed']
             landed = await feet(game)
             avoid_cells.add(landed)
-            if landed[1] != pos[1] - int(descent) * r['steps_completed']:
+            if landed[1] != pos[1] - int(used_descent) * r['steps_completed']:
                 raise HarnessError(
                     'unexpected_height', f'Cut receipt and observed feet Y disagree at {landed}.'
                 )
