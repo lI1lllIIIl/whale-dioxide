@@ -36,9 +36,9 @@ def state(run_dir: Path, name: str, phase: str) -> None:
     save(run_dir / 'progress.json', dict(stage=name, phase=phase, utc=time.time()))
 
 
-def svc(cmd, log: Path):
+def svc(cmd, log: Path, *, cwd: Path | None = None):
     with log.open('a') as f:
-        return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        return subprocess.Popen(cmd, cwd=cwd or ROOT, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def stop(p) -> None:
@@ -57,6 +57,19 @@ def stop(p) -> None:
             except ProcessLookupError:
                 pass
             p.wait()
+
+
+def wait_native_interrupt(proc, log_path: Path, timeout_s: int = 300):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f'Native 0.8B Interrupt server exited prematurely (rc={proc.returncode})')
+        if log_path.is_file():
+            for line in log_path.read_text(errors='replace').splitlines():
+                if line.startswith('ready '):
+                    return line.strip()
+        time.sleep(1)
+    raise TimeoutError('Native 0.8B Interrupt startup timeout')
 
 
 def wait_vllm(proc, port: int, label: str):
@@ -132,6 +145,16 @@ def run(run_dir: Path, course_name: str = 'iron_pickaxe', eula: Path | None = No
         if not (s / 'collected').exists():
             m9 = m4 = None
             try:
+                if rt.native_interrupt:
+                    state(run_dir, name, 'starting_native_interrupt_08b')
+                    ni_log = s / 'interrupt-08b.log'
+                    m4 = svc([
+                        sys.executable, '-u', '-m', 'scripts.experiments.tick_interrupt.serve',
+                        rt.native_interrupt_checkpoint,
+                    ], ni_log, cwd=ROOT)
+                    ready_line = wait_native_interrupt(m4, ni_log)
+                    print(f'[CYCLE] {name}: 0.8B native interrupt {ready_line}', flush=True)
+
                 state(run_dir, name, 'starting_vllm_9b')
                 common = [
                     '--host', '127.0.0.1', '--dtype', 'bfloat16', '--language-model-only',
@@ -150,14 +173,15 @@ def run(run_dir: Path, course_name: str = 'iron_pickaxe', eula: Path | None = No
                 ], s / 'vllm-9b.log')
                 wait_vllm(m9, rt.port_9b, '9B')
 
-                state(run_dir, name, 'starting_vllm_4b')
-                m4 = svc([
-                    rt.vllm_bin, 'serve', rt.model_4b,
-                    *common, '--port', str(rt.port_4b),
-                    '--gpu-memory-utilization', str(rt.gpu_mem_4b), '--max-loras', '1',
-                    '--lora-modules', f'interrupt-4b={rt.interrupt_adapter}',
-                ], s / 'vllm-4b.log')
-                wait_vllm(m4, rt.port_4b, '4B')
+                if not rt.native_interrupt:
+                    state(run_dir, name, 'starting_vllm_4b')
+                    m4 = svc([
+                        rt.vllm_bin, 'serve', rt.model_4b,
+                        *common, '--port', str(rt.port_4b),
+                        '--gpu-memory-utilization', str(rt.gpu_mem_4b), '--max-loras', '1',
+                        '--lora-modules', f'interrupt-4b={rt.interrupt_adapter}',
+                    ], s / 'vllm-4b.log')
+                    wait_vllm(m4, rt.port_4b, '4B')
 
                 interface = compute_interface_hash(course_name, course, run_dir)
                 save(sampling, dict(

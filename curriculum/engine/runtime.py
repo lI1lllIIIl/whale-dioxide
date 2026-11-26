@@ -54,6 +54,8 @@ class RuntimeConfig:
     kl_beta: float = 0.04
     base_seed: int = 20261122
     training_base_9b: str | None = None
+    native_interrupt: bool = True
+    native_interrupt_checkpoint: str = str(ROOT / 'models/interrupt-survival-food-v4-round8-20261126/checkpoint.pt')
 
     @classmethod
     def load(cls, path: Path | str | None = None, *, stages: tuple[str, ...] | None = None) -> 'RuntimeConfig':
@@ -98,6 +100,14 @@ class RuntimeConfig:
             kl_beta=_get('kl_beta', 'AIMC_KL_BETA', 0.04, float),
             base_seed=_get('base_seed', 'AIMC_BASE_SEED', 20261122, int),
             training_base_9b=_get('training_base_9b', 'AIMC_TRAINING_BASE_9B', None, str),
+            native_interrupt=_get(
+                'native_interrupt', 'AIMC_NATIVE_INTERRUPT', True,
+                lambda v: v if isinstance(v, bool) else str(v).strip().lower() not in ('0', 'false', 'no', 'off'),
+            ),
+            native_interrupt_checkpoint=_get(
+                'native_interrupt_checkpoint', 'AIMC_NATIVE_INTERRUPT_CHECKPOINT',
+                str(ROOT / 'models/interrupt-survival-food-v4-round8-20261126/checkpoint.pt'), str,
+            ),
         )
 
     def endpoint_env(self) -> dict[str, str]:

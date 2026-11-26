@@ -200,7 +200,7 @@ async def _run_worker(run_dir: Path, tag: str, port: int, username: str, slot: i
     for k in ('AIMC_TASK_API_KEY', 'AIMC_THINKING_API_KEY', 'AIMC_INTERRUPT_API_KEY'):
         os.environ.pop(k, None)
     with official_backend(run_dir, tag, port, username, slot):
-        res = await run(run_dir / f'{tag}.json', goal, run_dir / tag, native_interrupt=False, record_final_progress=True)
+        res = await run(run_dir / f'{tag}.json', goal, run_dir / tag, native_interrupt=rt.native_interrupt, record_final_progress=True)
     print(f'[EVAL {tag}] done reason={res.get("reason")} turns={res.get("turns")} err={res.get("error")}', flush=True)
 
 
@@ -252,6 +252,15 @@ def main(argv=None):
             '--enforce-eager', '--enable-auto-tool-choice',
             '--tool-call-parser', 'qwen3_xml', '--reasoning-parser', 'qwen3',
         ]
+        if rt.native_interrupt:
+            ni_log = run_dir / 'interrupt-08b.log'
+            m4 = svc([
+                sys.executable, '-u', '-m', 'scripts.experiments.tick_interrupt.serve',
+                rt.native_interrupt_checkpoint,
+            ], ni_log, cwd=ROOT)
+            ready_line = wait_native_interrupt(m4, ni_log)
+            print(f'[EVAL] 0.8B native interrupt {ready_line}', flush=True)
+
         m9 = svc([
             rt.vllm_bin, 'serve', rt.model_9b,
             *common, '--port', str(rt.port_9b),
@@ -260,13 +269,14 @@ def main(argv=None):
         ], run_dir / 'vllm-9b.log')
         wait_vllm(m9, rt.port_9b, '9B')
 
-        m4 = svc([
-            rt.vllm_bin, 'serve', rt.model_4b,
-            *common, '--port', str(rt.port_4b),
-            '--gpu-memory-utilization', str(rt.gpu_mem_4b), '--max-loras', '1',
-            '--lora-modules', f'interrupt-4b={rt.interrupt_adapter}',
-        ], run_dir / 'vllm-4b.log')
-        wait_vllm(m4, rt.port_4b, '4B')
+        if not rt.native_interrupt:
+            m4 = svc([
+                rt.vllm_bin, 'serve', rt.model_4b,
+                *common, '--port', str(rt.port_4b),
+                '--gpu-memory-utilization', str(rt.gpu_mem_4b), '--max-loras', '1',
+                '--lora-modules', f'interrupt-4b={rt.interrupt_adapter}',
+            ], run_dir / 'vllm-4b.log')
+            wait_vllm(m4, rt.port_4b, '4B')
 
         concurrency = min(4, len(seeds))
         print(f'[EVAL] launching {len(seeds)} worlds (up to {concurrency} in parallel)...', flush=True)

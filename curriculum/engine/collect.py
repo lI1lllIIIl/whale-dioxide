@@ -189,7 +189,7 @@ async def worker(stage: Path, tag: str, course_name: str, runtime_path: Path | N
     with official_backend(stage, tag, w['port'], w['username'], w['slot']):
         result = await run(
             stage / f'{tag}.json', w.get('goal', course.goal), stage / tag,
-            native_interrupt=False, record_role=role,
+            native_interrupt=runtime.native_interrupt, record_role=role,
             observe_objective=observe_objective, pois=pois,
         )
     print(f'[WORLD {tag}] done reason={result.get("reason")} error={result.get("error")} turns={result.get("turns")}', flush=True)
