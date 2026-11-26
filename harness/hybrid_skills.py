@@ -219,18 +219,28 @@ def _stone_material_count(inv):
     return int((inv or {}).get('cobblestone', 0)) + int((inv or {}).get('cobbled_deepslate', 0))
 
 
+def _slot_item_name(slot_val):
+    if isinstance(slot_val, str):
+        return slot_val
+    if isinstance(slot_val, dict):
+        name = slot_val.get('name')
+        return name if isinstance(name, str) else None
+    return None
+
+
 def _has_equipped_or_inv(obs, inv, item_name):
     if int((inv or {}).get(item_name, 0)) > 0:
         return True
-    if (obs or {}).get('held_item') == item_name or (obs or {}).get('offhand_item') == item_name:
-        return True
-    armor = (obs or {}).get('armor')
-    if isinstance(armor, dict):
-        for slot_val in armor.values():
-            if isinstance(slot_val, str) and slot_val == item_name:
-                return True
-            if isinstance(slot_val, dict) and slot_val.get('name') == item_name:
-                return True
+    obs = obs or {}
+    for key in ('held_item', 'held', 'offhand_item', 'offhand'):
+        if _slot_item_name(obs.get(key)) == item_name:
+            return True
+    for key in ('equipment', 'armor'):
+        eq = obs.get(key)
+        if isinstance(eq, dict):
+            for slot_val in eq.values():
+                if _slot_item_name(slot_val) == item_name:
+                    return True
     return False
 
 
@@ -573,6 +583,22 @@ class HybridSkillExecutor:
             crafted_bread += want_bread
         return crafted_bread
 
+    def _is_dangerous_surface_night(self, ctx):
+        obs = ctx.obs or {}
+        cur_y = float((obs.get('position') or {}).get('y', 64))
+        if cur_y < 56.0:
+            return False
+        tod = obs.get('time_of_day')
+        is_night = (obs.get('is_day') is False) or (isinstance(tod, (int, float)) and 12500 <= (int(tod) % 24000) <= 23500)
+        if not is_night:
+            return False
+        inv = ctx.inventory()
+        has_shield = _has_equipped_or_inv(obs, inv, 'shield')
+        armor_pts = int(obs.get('armor_points') or 0)
+        if armor_pts >= 4 or has_shield:
+            return False
+        return self._nearest_hostile_dist(ctx) <= 16.0 or float(obs.get('health', 20)) < 16.0
+
     def _nearest_hostile_dist(self, ctx):
         pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         return min(
@@ -795,7 +821,7 @@ class HybridSkillExecutor:
             pos = entry.get('position') if isinstance(entry, dict) else None
             if not isinstance(pos, dict):
                 continue
-            if abs(float(pos.get('y', cur_y)) - cur_y) > 2.0 or _dist3d(cur, pos) > max_dist:
+            if abs(float(pos.get('y', cur_y)) - cur_y) > 1.2 or _dist3d(cur, pos) > max_dist:
                 continue
             if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
                 return False
@@ -1503,7 +1529,7 @@ class HybridSkillExecutor:
         hostiles = [e for e in _iter_entities(ctx.obs.get('nearby_entities'))
                     if e.get('type') == 'hostile' and _dist3d(pos, e.get('position') or e.get('pos')) <= 20.0]
         await self._equip_best_weapon(ctx)
-        if int(ctx.inventory().get('shield', 0)) > 0 and ctx.obs.get('offhand_item') != 'shield':
+        if int(ctx.inventory().get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
             await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'})
         nearest = min((_dist3d(pos, h.get('position')) for h in hostiles), default=float('inf'))
         ate = False
@@ -1542,6 +1568,11 @@ class HybridSkillExecutor:
 
     async def _run_gather_wood_and_tools(self, ctx, args):
         target_logs = max(6, int(args.get('target_logs', 6)))
+        if self._is_dangerous_surface_night(ctx):
+            await self._run_escape_and_heal(ctx, {'min_safe_distance': 16})
+            await self._refresh_obs(ctx)
+            if self._is_dangerous_surface_night(ctx) and self._nearest_hostile_dist(ctx) <= 12.0:
+                return False, {'reason': 'night_hostile_danger', 'nearest_hostile_dist': round(self._nearest_hostile_dist(ctx), 2)}
         existing_logs = _count_matching(ctx.inventory(), WOOD_LOGS)
         cur_y_wood = float((ctx.obs.get('position') or {}).get('y', 64))
         skip_underground_wood = False
@@ -1564,6 +1595,11 @@ class HybridSkillExecutor:
             explore_offsets = ((24, 0), (0, 24), (-24, 0), (0, -24))
             explored = 0
             while _count_matching(ctx.inventory(), WOOD_LOGS) < target_logs and explored <= len(explore_offsets):
+                if self._is_dangerous_surface_night(ctx):
+                    await self._run_escape_and_heal(ctx, {'min_safe_distance': 16})
+                    await self._refresh_obs(ctx)
+                    if self._is_dangerous_surface_night(ctx) and self._nearest_hostile_dist(ctx) <= 12.0:
+                        break
                 gathered_round = False
                 need = max(1, target_logs - _count_matching(ctx.inventory(), WOOD_LOGS))
                 for log_type in candidates:
@@ -1795,6 +1831,11 @@ class HybridSkillExecutor:
     async def _run_stone_age(self, ctx, args):
         target_cobble = int(args.get('target_cobblestone', 16))
         await self._escape_water_to_dry_ground(ctx)
+        if self._is_dangerous_surface_night(ctx):
+            await self._run_escape_and_heal(ctx, {'min_safe_distance': 16})
+            await self._refresh_obs(ctx)
+            if self._is_dangerous_surface_night(ctx) and self._nearest_hostile_dist(ctx) <= 12.0:
+                return False, {'reason': 'night_hostile_danger', 'nearest_hostile_dist': round(self._nearest_hostile_dist(ctx), 2)}
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
             await self._ensure_planks(ctx, 6)
             if int(ctx.inventory().get('stick', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -2103,6 +2144,9 @@ class HybridSkillExecutor:
                         continue
                     break
                 code = m_res.get('code') if isinstance(m_res, dict) else None
+                # If stone_pickaxe broke but we already hold >=3 iron (raw+ingots) and lack 1st iron_pickaxe, smelt & craft iron_pickaxe immediately!
+                if code == 'need_pickaxe' and not has_iron_pick and (raw_iron + ingots) >= 3:
+                    break
                 # If our stone_pickaxe broke mid-descent, craft a fresh one from mined cobblestone/deepslate and continue!
                 if code == 'need_pickaxe' and _stone_material_count(ctx.inventory()) >= 3:
                     if int(ctx.inventory().get('stick', 0)) < 2:
@@ -2336,7 +2380,7 @@ class HybridSkillExecutor:
                 if c_ok:
                     crafted.append('shield')
                     await self._refresh_obs(ctx)
-        if int(ctx.inventory().get('shield', 0)) > 0 and ctx.obs.get('offhand_item') != 'shield':
+        if int(ctx.inventory().get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
             e_ok, _, _ = await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'})
             if e_ok:
                 equipped.append('shield')
@@ -2477,7 +2521,7 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
 
         # 3) Ensure shield and owned iron armor are equipped before deep descent.
-        if int(ctx.inventory().get('shield', 0)) > 0 and ctx.obs.get('offhand_item') != 'shield':
+        if int(ctx.inventory().get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
             await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'}, record_step=False)
         for piece, _, slot in IRON_ARMOR_PLAN:
             if int(ctx.inventory().get(piece, 0)) > 0:
