@@ -13,12 +13,15 @@ const MAX_BODY_BYTES = 1024 * 1024
 let config = null
 let authProvider = null
 let readRoutes = null
+let allowedUsers = null
 const tokenTtlMs = () => config.session.tokenTtlHours * 60 * 60 * 1000
 
 function configure (opts) {
   config = opts.config
   authProvider = opts.authProvider
   readRoutes = opts.readRoutes
+  const list = config?.auth?.allowedUsers
+  allowedUsers = Array.isArray(list) ? new Set(list.map(u => u.trim().toLowerCase())) : null
 }
 
 // ---------- /auth/login 限流 ----------
@@ -110,9 +113,9 @@ async function handleRequest (req, res) {
     for (const [k, v] of new URLSearchParams(req.url.slice(qIndex + 1))) query[k] = v
     args = { ...query, ...args }
   }
-  // 坐标别名：观察接口返回的 pos 可以直接回填给动作接口
+  // 坐标别名：观察接口返回的 pos 可以直接回填给动作接口；保留 null/undefined（例如 move_to 省略 Y），不静默转成 0
   if (Array.isArray(args.pos) && args.pos.length === 3 && args.x === undefined) {
-    [args.x, args.y, args.z] = args.pos.map(Number)
+    [args.x, args.y, args.z] = args.pos.map(v => (v === null || v === undefined ? v : (typeof v === 'boolean' || v === '' ? NaN : Number(v))))
   }
 
   // Auth endpoints (no token required)
@@ -136,6 +139,11 @@ async function handleRequest (req, res) {
     try {
       loginAttempts.push(Date.now())
       const { profile, botOptions } = await authProvider.authenticate({ username, password })
+      if (allowedUsers && !allowedUsers.has(String(profile?.name || '').toLowerCase())) {
+        noteLoginFailure(ip)
+        log('LOGIN FORBIDDEN', username, '->', profile?.name, 'from', ip)
+        return send(403, { ok: false, error: { code: 'forbidden', message: 'this user is not allowed on this API instance' } })
+      }
       const route = routeFor && routeFor(profile.name)
       // 同一角色只能有一个 bot 在线：作废旧 session，避免新旧 bot 互踢
       for (const old of [...sessions.values()]) {
@@ -204,6 +212,7 @@ function start () {
     const v6 = http.createServer(handleRequest)
     v6.on('error', e => log('IPv6 loopback listener not started:', e.code || e.message))
     v6.listen({ port: config.http.port, host: '::1', ipv6Only: true }, () => log('Also listening on [::1]:' + config.http.port + ' (so http://localhost works without the IPv6 fallback delay)'))
+    server.on('close', () => { try { v6.close() } catch {} })
   }
   setInterval(sweep, 60000).unref()
   log('Server started, waiting for logins...')
