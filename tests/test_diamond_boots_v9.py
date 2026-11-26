@@ -1467,5 +1467,184 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(COVER_BLOCK_ITEMS), set(COVER_MATERIALS))
 
 
+
+    async def test_v10_4_smelt_iron_reclaims_table_after_mid_descent_stone_pick_refill(self):
+        # Reproduces world-03: stone_pickaxe breaks mid-mine_iron; replacement stone_pickaxe MUST reclaim crafting_table before continuing!
+        reclaimed = []
+        placed_table = False
+        mine_calls = 0
+        inv = {'stone_pickaxe': 1, 'furnace': 1, 'crafting_table': 1, 'cobblestone': 20, 'oak_planks': 8, 'stick': 4, 'coal': 8}
+
+        async def fake_exec(call, _args=None):
+            nonlocal mine_calls, placed_table
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 191, 'y': 16, 'z': -804}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe' if inv.get('stone_pickaxe') else None, 'nearby_entities': [],
+                }}}
+            if name == 'mine_iron':
+                mine_calls += 1
+                if mine_calls == 1:
+                    inv['stone_pickaxe'] = 0
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'need_pickaxe', 'message': 'need stone pickaxe'}}
+                # Verify crafting_table was reclaimed BEFORE 2nd mine_iron call!
+                self.assertGreater(inv.get('crafting_table', 0), 0, 'crafting_table must be reclaimed before continuing mine_iron!')
+                inv['raw_iron'] = 6
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'raw_iron_mined': 6}}}
+            if name == 'place_nearby' and args['item'] in ('crafting_table', 'furnace'):
+                inv[args['item']] = 0
+                if args['item'] == 'crafting_table':
+                    placed_table = True
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 191, 'y': 16, 'z': -804}}}}
+            if name == 'find_blocks' and args.get('block') == 'crafting_table':
+                res_list = [{'position': {'x': 191, 'y': 16, 'z': -804}}] if placed_table else []
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': res_list}}
+            if name == 'dig_block':
+                inv['crafting_table'] = 1
+                placed_table = False
+                reclaimed.append('crafting_table')
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'crafting_table'}}}
+            if name == 'craft':
+                it = args['item']
+                inv[it] = inv.get(it, 0) + args.get('count', 1)
+                if it == 'iron_pickaxe':
+                    inv['iron_ingot'] = max(0, inv.get('iron_ingot', 0) - 3)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': it, 'inventory': dict(inv)}}}
+            if name == 'smelt':
+                inv['raw_iron'] = 0
+                inv['iron_ingot'] = 6
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': 6}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w03_reclaim'}, {'position': {'x': 191, 'y': 16, 'z': -804}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': []}, dict(inv))
+        ok, _ = await ex._run_smelt_iron_gear(ctx, {'target_ingots': 6})
+        self.assertTrue(ok)
+        self.assertEqual(mine_calls, 2)
+        self.assertTrue(reclaimed)
+
+    async def test_v10_4_smelt_iron_returns_false_when_iron_ingots_cannot_craft_pickaxe(self):
+        # Reproduces world-03 09:54:07: smelted 4 iron_ingot but had no table/planks to craft iron_pickaxe -> MUST return False (not lie succeeded!).
+        inv = {'raw_iron': 4, 'furnace': 1, 'coal': 4, 'stick': 2, 'cobblestone': 20}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 191, 'y': 16, 'z': -821}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': None, 'nearby_entities': [],
+                }}}
+            if name == 'place_nearby' and args['item'] == 'furnace':
+                inv['furnace'] = 0
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 191, 'y': 16, 'z': -822}}}}
+            if name == 'smelt':
+                inv['raw_iron'] = 0
+                inv['iron_ingot'] = 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': 4}}}
+            if name == 'craft':
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'path_not_found', 'message': 'no path to table'}}
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w03_honest'}, {'position': {'x': 191, 'y': 16, 'z': -821}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'held_item': None, 'nearby_entities': []}, dict(inv))
+        ok, det = await ex._run_smelt_iron_gear(ctx, {'target_ingots': 4})
+        self.assertFalse(ok)
+        self.assertEqual(det.get('reason'), 'failed_to_craft_iron_pickaxe')
+
+    async def test_v10_4_gather_wood_aborts_fast_underground_without_wandering_caves(self):
+        # Reproduces world-02 09:46:57: calling skill_gather_wood_and_tools at Y=22 underground must NOT spam 45 collect_blocks or walk 24 blocks in caves!
+        calls = []
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            calls.append(name)
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 39, 'y': 22, 'z': 17}, 'health': 20, 'food': 20,
+                    'inventory': {'stone_pickaxe': 1}, 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w02_ug'}, {'position': {'x': 39, 'y': 22, 'z': 17}, 'health': 20, 'food': 20, 'inventory': {'stone_pickaxe': 1}, 'held_item': 'stone_pickaxe', 'nearby_entities': []}, {'stone_pickaxe': 1})
+        ok, det = await ex._run_gather_wood_and_tools(ctx, {'target_logs': 6})
+        self.assertFalse(ok)
+        self.assertEqual(det.get('reason'), 'underground_no_trees')
+        self.assertNotIn('collect_blocks', calls)
+        self.assertNotIn('navigate', calls)
+
+    async def test_v10_4_quarry_steps_into_horizontal_cells_to_collect_cobble(self):
+        # Reproduces world-01: at Y<=64 where collect=False, horizontal stone mining must step forward so dropped cobblestone is picked up!
+        nav_targets = []
+        inv = {'wooden_pickaxe': 1, 'cobblestone': 0}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 63, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'wooden_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone', 'gained': {}}}}
+            if name == 'navigate_1321':
+                pos = args.get('position') or {}
+                nav_targets.append((pos.get('x'), pos.get('y'), pos.get('z')))
+                if len(nav_targets) >= 4:
+                    inv['cobblestone'] += 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w01_q'}, {'position': {'x': 0, 'y': 63, 'z': 0}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'held_item': 'wooden_pickaxe', 'nearby_entities': []}, dict(inv))
+        exposed = await ex._quarry_for_stone(ctx, target_cobble=6)
+        self.assertTrue(exposed)
+        self.assertGreaterEqual(len(nav_targets), 4, 'expected stepping forward into horizontal stone cells')
+        self.assertGreaterEqual(inv['cobblestone'], 6)
+
+    async def test_v10_4_ensure_cover_blocks_uses_collect_false_for_adjacent_wall(self):
+        # Reproduces world-02: adjacent wall blocks (dist=1) must dig with collect=False immediately (avoiding 6s unsafe_route pickup loops!).
+        collect_flags = []
+        inv = {'stone_pickaxe': 1, 'cobblestone': 0}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 10, 'y': 20, 'z': 10}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                collect_flags.append(args.get('collect'))
+                inv['cobblestone'] += 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'cov_adj'}, {'position': {'x': 10, 'y': 20, 'z': 10}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': []}, dict(inv))
+        ok = await ex._ensure_cover_blocks(ctx, min_blocks=12)
+        self.assertTrue(ok)
+        self.assertTrue(collect_flags)
+        self.assertTrue(all(f is False for f in collect_flags))
+
+
 if __name__ == '__main__':
     unittest.main()

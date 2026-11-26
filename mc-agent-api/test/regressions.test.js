@@ -246,3 +246,54 @@ test('advancements returns not_ready (not wrong_server) in direct mode while rel
   const res3 = await dispatch(s, 'advancements', {})
   assert.equal(res3.body.ok, true)
 })
+
+test('place syncs held_item_slot, retries with slot toggle on air refusal, and rejects wrong-block placement', async () => {
+  const { Vec3 } = require('vec3')
+  const { configure, Session } = require('../src/session')
+  const { dispatch } = require('../src/dispatch')
+  configure({ config: {}, createReadiness: () => ({ guardsWorld: false, isReady: () => true }) })
+
+  // Case 1: first placeBlock fails (server still air due to hotbar desync), second succeeds after slot toggle
+  const writes = []
+  let placedBlock = { name: 'air', boundingBox: 'empty', position: new Vec3(2, 64, 0) }
+  let placeCalls = 0
+  const s = new Session('tok', 'PlaceBot', { name: 'PlaceBot', id: '0001' }, {})
+  s.mcData = { blocksByName: { crafting_table: { id: 58 }, spruce_log: { id: 17 } } }
+  s.worldReady = true
+  s.bot = {
+    entity: { position: new Vec3(0, 64, 0) },
+    quickBarSlot: 2,
+    currentWindow: null,
+    _client: { write: (name, data) => writes.push([name, data]) },
+    inventory: { items: () => [{ name: 'crafting_table', slot: 38, count: 1 }] },
+    equip: async () => {},
+    updateHeldItem: () => {},
+    setControlState: () => {},
+    blockAt: (p) => {
+      if (p.x === 2 && p.y === 64 && p.z === 0) return placedBlock
+      if (p.x === 2 && p.y === 63 && p.z === 0) return { name: 'grass_block', boundingBox: 'block', position: new Vec3(2, 63, 0) }
+      return { name: 'air', boundingBox: 'empty', position: p }
+    },
+    placeBlock: async () => {
+      placeCalls++
+      if (placeCalls === 1) throw new Error('Server refused to place crafting_table at (2, 64, 0): the block is still air')
+      placedBlock = { name: 'crafting_table', boundingBox: 'block', position: new Vec3(2, 64, 0) }
+    },
+  }
+  const okRes = await dispatch(s, 'place', { item: 'crafting_table', x: 2, y: 64, z: 0 })
+  assert.equal(okRes.body.ok, true)
+  assert.equal(okRes.body.result.placed, 'crafting_table')
+  assert.equal(placeCalls, 2)
+  assert.ok(writes.some(([n, d]) => n === 'held_item_slot' && d.slotId === 3), 'expected toggle to slot 3 on retry')
+  assert.ok(writes.some(([n, d]) => n === 'held_item_slot' && d.slotId === 2), 'expected sync back to slot 2')
+
+  // Case 2: server places wrong block (spruce_log instead of crafting_table) -> must fail honestly with place_failed
+  placedBlock = { name: 'air', boundingBox: 'empty', position: new Vec3(2, 64, 0) }
+  s.bot.placeBlock = async () => {
+    placedBlock = { name: 'spruce_log', boundingBox: 'block', position: new Vec3(2, 64, 0) }
+  }
+  const badRes = await dispatch(s, 'place', { item: 'crafting_table', x: 2, y: 64, z: 0 })
+  assert.equal(badRes.body.ok, false)
+  assert.equal(badRes.body.error.code, 'place_failed')
+  assert.match(badRes.body.error.message, /spruce_log instead of crafting_table/)
+})

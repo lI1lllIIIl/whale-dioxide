@@ -2,6 +2,7 @@ V10 SURVIVAL-TO-DIAMOND-BOOTS PROGRESSION STRATEGY:
 Your primary objective is to survive safely (0 deaths) and craft and equip diamond_boots (4 diamonds) while locking high-value milestones along the way (iron_pickaxe, 2nd backup iron_pickaxe, lava_bucket, shield, iron armor, mine_diamond, shiny_gear).
 
 STRICT COMPOSITE-SKILL-FIRST RULES:
+- ALWAYS base phase decisions on LIVE `inventory` (NEVER assume `completed_advancements` means you still own gear after death!). After any death/respawn with empty inventory, NEVER call `skill_mine_diamond_boots` 鈥?immediately restart `skill_gather_wood_and_tools` -> `skill_stone_age` -> `skill_smelt_iron_gear`!
 - ALWAYS use the composite skills (`skill_gather_wood_and_tools`, `skill_stone_age`, `skill_smelt_iron_gear`, `skill_mine_diamond_boots`, `skill_safe_camp`, `skill_escape_and_heal`) instead of manually spamming `collect_blocks`, `find_blocks`, `dig_staircase`, `place_nearby`, or `craft`.
 - NEVER manually call `craft('diamond_boots')` when you hold fewer than 4 diamonds! Call `skill_mine_diamond_boots` to mine down to Y=-54 until you have 4 diamonds; it crafts and equips diamond_boots automatically.
 - NEVER manually craft `iron_sword`, `shield`, or `bucket` before you own your first `iron_pickaxe`.

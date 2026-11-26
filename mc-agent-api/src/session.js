@@ -2406,9 +2406,10 @@ function autoPlaceSite(s) {
     if (Math.abs(dx) + Math.abs(dz) < 2) continue
     const p = me.offset(dx, dy, dz)
     const at = s.bot.blockAt(p); const below = s.bot.blockAt(p.offset(0, -1, 0)); const above = s.bot.blockAt(p.offset(0, 1, 0))
-    if (at && below && above && at.boundingBox === 'empty' && !at.name.includes('water') && below.boundingBox === 'block' && !below.name.endsWith('_leaves') && above.boundingBox === 'empty') cands.push(p)
+    if (at && below && above && at.boundingBox === 'empty' && !at.name.includes('water') && at.name !== 'snow' && below.boundingBox === 'block' && !below.name.endsWith('_leaves') && above.boundingBox === 'empty') cands.push(p)
   }
-  cands.sort((a, b) => (Math.abs(a.y - me.y) - Math.abs(b.y - me.y)) || (a.distanceTo(me) - b.distanceTo(me)))
+  const isPureAir = p => { const b = s.bot.blockAt(p); return b && (b.name === 'air' || b.name === 'cave_air') ? 0 : 1 }
+  cands.sort((a, b) => (isPureAir(a) - isPureAir(b)) || (Math.abs(a.y - me.y) - Math.abs(b.y - me.y)) || (a.distanceTo(me) - b.distanceTo(me)))
   return cands[0]
 }
 
@@ -2864,31 +2865,57 @@ const api = {
     if (!ref) fail('no_support', 'no solid neighbour block to place against')
     await goNear(s, target, 3.5, 60000, 5.0)
     if (s.bot.entity.position.floored().equals(target) || s.bot.entity.position.floored().offset(0, 1, 0).equals(target)) fail('blocked_by_self', 'bot is standing in target cell')
-    await s.bot.equip(it, 'hand')
-    // 放置瞬间潜行：对着箱子/工作台/熔炉/床这类可交互方块右键时，只有潜行才会真的"放置"而不是打开界面。
-    // 这是平台该替 agent 处理的机制，不暴露成参数。
-    s.bot.setControlState('sneak', true)
-    try {
+    const syncHeldSlot = async (forceToggle) => {
+      const freshIt = findItem(s, item)
+      await s.bot.equip(freshIt, 'hand')
+      const slot = s.bot.quickBarSlot
+      if (typeof slot === 'number' && slot >= 0 && slot < 9 && s.bot._client && typeof s.bot._client.write === 'function') {
+        if (forceToggle) {
+          s.bot._client.write('held_item_slot', { slotId: (slot + 1) % 9 })
+          await sleep(50)
+        }
+        // Always write held_item_slot so Paper 1.21.11 never stays desynced after 2x2 craft / clickWindow.
+        s.bot._client.write('held_item_slot', { slotId: slot })
+        if (typeof s.bot.updateHeldItem === 'function') s.bot.updateHeldItem()
+        await sleep(forceToggle ? 80 : 30)
+      }
+    }
+    const placedMatches = (placedName) => {
+      if (!placedName || placedName === 'air' || placedName === 'cave_air' || placedName === 'void_air') return false
+      if (placedName === item) return true
+      if (!s.mcData || !s.mcData.blocksByName || !s.mcData.blocksByName[item]) return true
+      if (placedName === `wall_${item}` || placedName.endsWith(`_${item}`)) return true
+      return false
+    }
+    let now = null
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await syncHeldSlot(attempt > 0)
+      // Sneak on placement so interactive reference blocks do not open a GUI.
+      s.bot.setControlState('sneak', true)
+      let placeErr = null
       try {
         await s.bot.placeBlock(ref, face)
       } catch (e) {
-        await sleep(300)
-        const now = s.bot.blockAt(target)
-        if (!now || now.boundingBox === 'empty') {
-          if (s.bot.currentWindow) {
-            s.bot.closeWindow(s.bot.currentWindow)
-            fail('use_window_api', `placing against ${ref.name} opened a GUI; use a different neighbour face or window/*`, { target: [x, y, z], ref: ref.name })
-          }
-          fail('place_failed', e.message)
-        }
+        placeErr = e
+      } finally {
+        s.bot.setControlState('sneak', !!s.posture.sneak)
       }
-    } finally {
-      s.bot.setControlState('sneak', !!s.posture.sneak)
+      await sleep(placeErr ? 300 : 250)
+      now = s.bot.blockAt(target)
+      if (!now || now.boundingBox === 'empty' || now.name === 'air') {
+        if (s.bot.currentWindow) {
+          s.bot.closeWindow(s.bot.currentWindow)
+          fail('use_window_api', `placing against ${ref.name} opened a GUI; use a different neighbour face or window/*`, { target: [x, y, z], ref: ref.name })
+        }
+        if (attempt === 0) continue
+        if (placeErr) fail('place_failed', placeErr.message)
+        fail('protected_region', 'server reverted the placement')
+      }
+      if (!placedMatches(now.name)) {
+        fail('place_failed', `placed ${now.name} instead of ${item} (hotbar desync)`, { pos: [x, y, z], placed: now.name, expected: item })
+      }
+      return { placed: now.name, pos: [x, y, z], sneaked: true }
     }
-    await sleep(250)
-    const now = s.bot.blockAt(target)
-    if (!now || now.name === 'air') fail('protected_region', 'server reverted the placement')
-    return { placed: now.name, pos: [x, y, z], sneaked: true }
   },
   // 右键一个目标：方块（门/拉杆/床/耕地/骨粉/打火石/桶）或实体（上船/上马/喂食/剪毛/挤奶/拴绳）
   async interact(s, { x, y, z, entity_id, item }) {
