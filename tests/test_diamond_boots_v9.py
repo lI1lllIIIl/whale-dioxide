@@ -1297,5 +1297,175 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(exposed)
         self.assertTrue(all(f is False for f in collect_flags))
 
+
+    async def test_v10_3_safe_craft_recovers_from_stalled_and_timeout_with_local_table(self):
+        # Reproduces world-08: unreachable old crafting table causes craft('wooden_pickaxe') -> stalled / timeout;
+        # _safe_craft must immediately craft/place a local crafting_table and retry successfully.
+        for err_code in ('stalled', 'timeout'):
+            placed = []
+            attempts = {'pick': 0}
+            inv = {'oak_planks': 10, 'stick': 4}
+
+            async def fake_exec(call, _args=None):
+                name = call['function']['name']
+                args = _args or {}
+                if name == 'observe':
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                        'position': {'x': -4, 'y': 67, 'z': 7}, 'health': 20, 'food': 20,
+                        'inventory': dict(inv), 'held_item': None, 'nearby_entities': [],
+                    }}}
+                if name == 'craft' and args['item'] == 'wooden_pickaxe':
+                    attempts['pick'] += 1
+                    if not placed:
+                        return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': err_code, 'message': 'pathfinder made no progress for 8s'}}
+                    inv['oak_planks'] -= 3
+                    inv['stick'] -= 2
+                    inv['wooden_pickaxe'] = 1
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': 'wooden_pickaxe', 'inventory': dict(inv)}}}
+                if name == 'craft' and args['item'] == 'crafting_table':
+                    inv['oak_planks'] -= 4
+                    inv['crafting_table'] = 1
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': 'crafting_table', 'inventory': dict(inv)}}}
+                if name == 'place_nearby' and args['item'] == 'crafting_table':
+                    inv['crafting_table'] = 0
+                    placed.append('crafting_table')
+                    return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': -3, 'y': 67, 'z': 7}}}}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+            g_mock = AsyncMock(); g_mock.execute = fake_exec
+            ex = HybridSkillExecutor(g_mock, fake_exec)
+            ctx = _SkillContext({'id': f'w08_{err_code}'}, {'position': {'x': -4, 'y': 67, 'z': 7}, 'inventory': dict(inv), 'held_item': None}, dict(inv))
+            ok, _ = await ex._safe_craft(ctx, 'wooden_pickaxe', 1)
+            self.assertTrue(ok, msg=f'expected recovery for {err_code}')
+            self.assertEqual(placed, ['crafting_table'])
+            self.assertEqual(attempts['pick'], 2)
+
+    async def test_v10_3_drop_junk_preserves_minimum_cover_blocks(self):
+        # Verifies _drop_junk_if_full never dumps cover blocks (dirt/diorite/cobbled_deepslate) below 16 total cover blocks.
+        dropped = []
+        inv = {'rotten_flesh': 3, 'cobbled_deepslate': 10, 'diorite': 6, 'cobblestone': 0}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'drop_item':
+                item = args['item']
+                dropped.append(item)
+                inv.pop(item, None)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'empty_slots': 1, 'nearby_entities': [],
+                }}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'junk1'}, {'position': {'x': 0, 'y': 16, 'z': 0}, 'inventory': dict(inv), 'empty_slots': 1, 'nearby_entities': []}, dict(inv))
+        await ex._drop_junk_if_full(ctx, min_empty_slots=4, max_drops=3)
+        self.assertEqual(dropped, ['rotten_flesh'])
+        self.assertEqual(inv.get('cobbled_deepslate', 0) + inv.get('diorite', 0), 16)
+
+    async def test_v10_3_smelt_iron_ensures_cover_blocks_before_mine_iron(self):
+        # Reproduces world-08: descending into mine_iron with 0 cobblestone/dirt must first gather >=12 cover blocks.
+        seen_cov_at_mine = []
+        inv = {'stone_pickaxe': 1, 'furnace': 1, 'crafting_table': 1, 'oak_planks': 16, 'stick': 4, 'coal': 8}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 20, 'y': 21, 'z': -4}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                inv['cobblestone'] = inv.get('cobblestone', 0) + 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'mine_iron':
+                seen_cov_at_mine.append(inv.get('cobblestone', 0))
+                inv['raw_iron'] = 6
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'raw_iron_mined': 6}}}
+            if name == 'smelt':
+                inv['raw_iron'] = 0
+                inv['iron_ingot'] = 6
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': 6}}}
+            if name == 'craft':
+                it = args['item']
+                inv[it] = inv.get(it, 0) + args.get('count', 1)
+                if it == 'iron_pickaxe':
+                    inv['iron_ingot'] = max(0, inv.get('iron_ingot', 0) - 3)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': it, 'inventory': dict(inv)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w08_pre'}, {'position': {'x': 20, 'y': 21, 'z': -4}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': []}, dict(inv))
+        await ex._run_smelt_iron_gear(ctx, {'target_ingots': 6})
+        self.assertTrue(seen_cov_at_mine, 'mine_iron should have been called')
+        self.assertGreaterEqual(seen_cov_at_mine[0], 12)
+
+    async def test_v10_3_smelt_iron_recovers_from_route_blocked_no_building_blocks(self):
+        # Reproduces world-08 06:05:24: mine_iron uses up its cover blocks mid-descent and fails with
+        # route_blocked (all attempts reason='no_building_blocks'); skill must replenish cover blocks and retry!
+        mine_calls = 0
+        inv = {'stone_pickaxe': 1, 'furnace': 1, 'crafting_table': 1, 'cobblestone': 12, 'oak_planks': 16, 'stick': 4, 'coal': 8}
+
+        async def fake_exec(call, _args=None):
+            nonlocal mine_calls
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 20, 'y': 16, 'z': -4}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'deepslate'}}}
+            if name == 'dig_block':
+                inv['cobbled_deepslate'] = inv.get('cobbled_deepslate', 0) + 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'deepslate'}}}
+            if name == 'find_blocks':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'mine_iron':
+                mine_calls += 1
+                if mine_calls == 1:
+                    inv['cobblestone'] = 0
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {
+                        'code': 'route_blocked',
+                        'message': 'All four headings are blocked at this landing.',
+                        'details': {'attempts': [{'direction': d, 'reason': 'no_building_blocks'} for d in ('north', 'east', 'south', 'west')]},
+                    }}
+                self.assertGreaterEqual(inv.get('cobbled_deepslate', 0), 12)
+                inv['raw_iron'] = 6
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'raw_iron_mined': 6}}}
+            if name == 'smelt':
+                inv['raw_iron'] = 0
+                inv['iron_ingot'] = 6
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': 6}}}
+            if name == 'craft':
+                it = args['item']
+                inv[it] = inv.get(it, 0) + args.get('count', 1)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': it, 'inventory': dict(inv)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'w08_mid'}, {'position': {'x': 20, 'y': 16, 'z': -4}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': []}, dict(inv))
+        await ex._run_smelt_iron_gear(ctx, {'target_ingots': 6})
+        self.assertEqual(mine_calls, 2)
+
+    async def test_v10_3_cover_materials_aligned_between_mining_and_skills(self):
+        from harness.hybrid_skills import COVER_BLOCK_ITEMS
+        from harness.mining import COVER_MATERIALS
+        self.assertIn('tuff', COVER_MATERIALS)
+        self.assertEqual(set(COVER_BLOCK_ITEMS), set(COVER_MATERIALS))
+
+
 if __name__ == '__main__':
     unittest.main()

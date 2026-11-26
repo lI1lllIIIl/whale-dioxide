@@ -18,6 +18,7 @@ COVER_MATERIALS = (
     'andesite',
     'granite',
     'diorite',
+    'tuff',
 )
 HEADINGS = ('north', 'east', 'south', 'west')
 BRANCHABLE = {

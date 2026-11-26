@@ -480,7 +480,7 @@ class HybridSkillExecutor(MiningSteps):
         if ok:
             return True, res
         code = res.get('code') if isinstance(res, dict) else None
-        table_errors = ('need_crafting_table', 'path_not_found', 'no_window', 'stalled', 'out_of_reach', 'goal_not_reached')
+        table_errors = ('need_crafting_table', 'path_not_found', 'unsafe_route', 'stalled', 'timeout', 'no_window', 'out_of_reach', 'goal_not_reached')
         if code in table_errors:
             if await self._ensure_crafting_table(ctx, force_local=(code != 'need_crafting_table')):
                 ok2, res2, _ = await self._substep(ctx, 'craft', {'item': item, 'count': count})
