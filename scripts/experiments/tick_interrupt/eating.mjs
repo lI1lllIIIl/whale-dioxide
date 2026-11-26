@@ -1,3 +1,4 @@
+import { moveTickStack, pendingSlotMove } from './inventory.mjs'
 // Only ordinary foods from the harness priority list enter this controller.
 export function foodController(bot, priorities) {
   let active = null
@@ -15,7 +16,7 @@ export function foodController(bot, priorities) {
   function state() {
     const food = selected()
     return {health: bot.health, hunger: bot.food, available: food?.name ?? null,
-      eating: Boolean(active || moving), can_eat: Boolean(food && bot.food < 20 && !active && !moving)}
+      eating: Boolean(active || moving), can_eat: Boolean(food && bot.food < 20 && !active && !moving && !pendingSlotMove(bot))}
   }
   function interrupt() {
     if (!active) return
@@ -38,7 +39,7 @@ export function foodController(bot, priorities) {
       if (item.slot < first || item.slot >= first + 9) {
         // Combat owns slots 0 and 1. Staging in slot 2 never displaces its weapon or blocks.
         moving = true
-        try { await bot.moveSlotItem(item.slot, first + 2) } finally { moving = false }
+        try { if (!await moveTickStack(bot, item.slot, first + 2)) return } finally { moving = false }
         if (active !== meal) return
         item = bot.inventory.slots[first + 2]
       }

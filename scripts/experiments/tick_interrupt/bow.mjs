@@ -1,43 +1,75 @@
 import conversions from 'mineflayer/lib/conversions.js'
 import { aimProjectile } from '../../../src/environment/ranged.ts'
 import { ActionError } from '../../../src/runtime/errors.ts'
+import { moveTickStack, pendingSlotMove } from './inventory.mjs'
+import { passesHuntSightCheck } from './targets.mjs'
 
-export function creeperPrimed(bot, entity) {
-  const keys = bot.registry.entitiesByName.creeper.metadataKeys
-  return entity.metadata[keys.indexOf('swell_dir')] > 0 || Boolean(entity.metadata[keys.indexOf('is_ignited')])
-}
+export { creeperPrimed } from './targets.mjs'
 
 export function bowController(bot) {
   let pending = null
   const events = []
   const bowSlot = () => bot.inventory.slots.slice(bot.QUICK_BAR_START, bot.QUICK_BAR_START + 9)
     .findIndex(item => item?.name === 'bow')
+  const storedBow = () => bot.inventory.items().find(item => item.name === 'bow') ??
+    (bot.inventory.slots[45]?.name === 'bow' ? bot.inventory.slots[45] : null)
   function state(tick) {
-    const arrows = bot.inventory.items().reduce((n, item) => n + (item.name === 'arrow' ? item.count : 0), 0)
-    return { equipped: bowSlot() >= 0, arrows, drawing: pending !== null,
-      target_slot: pending?.slot ?? null, draw_ticks: pending ? Math.min(20,tick-pending.start) : 0 }
+    const offhand = bot.inventory.slots[45]
+    const arrows = bot.inventory.items().reduce((n, item) => n + (item.name === 'arrow' ? item.count : 0),
+      offhand?.name === 'arrow' ? offhand.count : 0)
+    const equipped = bowSlot() >= 0
+    return { equipped, available: equipped || Boolean(!pendingSlotMove(bot) && storedBow()),
+      arrows, drawing: pending !== null, target_slot: pending?.slot ?? null,
+      draw_ticks: pending?.start != null ? Math.min(20,tick-pending.start) : 0 }
   }
   function aim(entity) {
     try { return aimProjectile(bot, entity, 3) }
     catch (error) { if (error instanceof ActionError) return null; throw error }
   }
   function start(entity, slot, tick) {
-    bot.setQuickBarSlot(bowSlot())
-    bot.activateItem()
-    pending = { id: entity.id, slot, start: tick }
-    return 'bow_draw_started'
+    if (pending) return 'bow_unavailable'
+    const hotbar = bowSlot()
+    if (hotbar >= 0) {
+      bot.setQuickBarSlot(hotbar)
+      bot.activateItem()
+      pending = { id: entity.id, slot, start: tick }
+      return 'bow_draw_started'
+    }
+    const bow = storedBow()
+    if (!bow || pendingSlotMove(bot)) return 'bow_unavailable'
+    const destination = bot.inventory.firstEmptyHotbarSlot() ?? bot.QUICK_BAR_START + 7
+    const shot = { id:entity.id, slot, start:null, ready:false }
+    pending = shot
+    void moveTickStack(bot,bow.slot,destination).then(ok => {
+      if (pending !== shot) return
+      if (ok) shot.ready = true
+      else cancel()
+    })
+    return 'bow_equipping'
   }
   function cancel() {
     if (!pending) return
     events.push({kind:'cancelled',target_id:pending.id})
-    bot.setQuickBarSlot(0)
-    bot.deactivateItem()
+    if (pending.start !== null) {
+      bot.setQuickBarSlot(bot.quickBarSlot === 0 ? 1 : 0)
+      bot.deactivateItem()
+    }
     pending = null
   }
   function advance(tick, mobs) {
     if (!pending) return
-    const target = mobs.find(m=>m.id===pending.id && m.health>0)
-    if (!target || bot.heldItem?.name!=='bow') { cancel(); return }
+    const target = mobs.find(m=>m.id===pending.id && m.health>0 && passesHuntSightCheck(m))
+    if (!target) { cancel(); return }
+    if (pending.start === null) {
+      if (!pending.ready) return
+      const hotbar = bowSlot()
+      if (hotbar < 0 || !state(tick).arrows) { cancel(); return }
+      bot.setQuickBarSlot(hotbar)
+      bot.activateItem()
+      pending.start = tick
+      return
+    }
+    if (bot.heldItem?.name!=='bow') { cancel(); return }
     if (tick-pending.start<20) return
     const solution = aim(bot.entities[pending.id])
     if (!solution) { cancel(); return }

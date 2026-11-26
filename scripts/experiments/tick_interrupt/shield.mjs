@@ -1,7 +1,16 @@
+import { moveTickStack, pendingSlotMove } from './inventory.mjs'
+import { clearSight } from '../../../src/environment/sight.ts'
+export { clearSight }
+
 // 1.20.4 synchronizes hand use via the living entity flags and equipment slots.
 function useFlags(bot, entity, type) {
   const key = bot.registry.entitiesByName[type].metadataKeys.indexOf('living_entity_flags')
   return entity.metadata[key] ?? 0
+}
+
+export function mobHealth(bot, entity) {
+  const key = bot.registry.entitiesByName[entity.name].metadataKeys.indexOf('health')
+  return entity.metadata[key] ?? entity.health
 }
 
 export function bowObservation(bot, entity) {
@@ -11,15 +20,15 @@ export function bowObservation(bot, entity) {
   const drawing = Boolean(flags & 1) && hands[(flags & 2) ? 1 : 0]?.name === 'bow'
   const eye = entity.position.offset(0, 1.74, 0)
   const target = bot.entity.position.offset(0, 1.62, 0)
-  const delta = target.minus(eye), distance = delta.norm()
-  const lineOfSight = distance === 0 || !bot.world.raycast(eye, delta.scaled(1 / distance), distance)
+  const lineOfSight = clearSight(bot, eye, target)
   return { bow, line_of_sight: lineOfSight, drawing }
 }
 
 export function shieldController(bot) {
-  let raised = false, yaw = 0, pitch = 0, cooldown = 0
+  let raised = false, yaw = 0, pitch = 0, cooldown = 0, equipping = null
   const equipped = () => bot.inventory.slots[45]?.name === 'shield'
   function lower() {
+    if (equipping) { equipping = null; return true }
     if (!raised) return false
     bot.deactivateItem()
     raised = false
@@ -32,28 +41,51 @@ export function shieldController(bot) {
     if (cooldown) lower()
   })
   function state() {
-    return { equipped: equipped(), raised, cooldown,
+    const worn = equipped()
+    return { equipped: worn, raised, cooldown, equipping: Boolean(equipping),
+      can_raise: !raised && !equipping && !cooldown && (worn ||
+        (!pendingSlotMove(bot) && bot.inventory.items().some(item => item.name === 'shield'))),
       using_offhand: (useFlags(bot, bot.entity, 'player') & 3) === 3 && equipped() }
   }
   function face(mobs) {
-    const threat = mobs.find(m => m.archery?.drawing && m.archery.line_of_sight) ?? mobs[0]
+    const hostiles = mobs.filter(m => {
+      const entity = bot.entities[m.id]
+      return m.type === 'hostile' && entity?.isValid && !(mobHealth(bot, entity) <= 0)
+    })
+    const threat = hostiles.find(m => m.archery?.drawing && m.archery.line_of_sight) ?? hostiles[0]
     if (threat) {
       const entity = bot.entities[threat.id]
       if (entity) void bot.lookAt(entity.position.offset(0, entity.height / 2, 0), true)
     }
   }
+  function activate(mobs) {
+    yaw = bot.entity.yaw; pitch = bot.entity.pitch
+    raised = true
+    face(mobs)
+    bot.setControlState('sprint', false)
+    bot.activateItem(true)
+  }
   return { state, lower,
     raise(mobs) {
-      if (raised || !equipped() || cooldown) return false
-      yaw = bot.entity.yaw; pitch = bot.entity.pitch
-      raised = true
-      face(mobs)
-      bot.setControlState('sprint', false)
-      bot.activateItem(true)
-      return true
+      if (raised || equipping || cooldown) return 'shield_unavailable'
+      if (equipped()) { activate(mobs); return 'shield_raised' }
+      const shield = bot.inventory.items().find(item => item.name === 'shield')
+      if (!shield || pendingSlotMove(bot)) return 'shield_unavailable'
+      const request = {ready:false}
+      equipping = request
+      void moveTickStack(bot, shield.slot, 45).then(ok => {
+        if (equipping !== request) return
+        if (ok) request.ready = true
+        else equipping = null
+      })
+      return 'shield_equipping'
     },
     tick(mobs) {
       cooldown = Math.max(0, cooldown - 1)
+      if (equipping?.ready) {
+        equipping = null
+        if (equipped() && !cooldown) { activate(mobs); return }
+      }
       if (raised && !equipped()) lower()
       if (raised) face(mobs)
     }

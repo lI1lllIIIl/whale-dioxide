@@ -42,6 +42,22 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hurt['count'], 2)
         self.assertFalse(m.pending)
 
+    def test_policy_can_hand_back_with_a_pending_kill_request(self):
+        m = combat_manager(quiet_seconds=2)
+        obs = dict(dimension='overworld', health=12,
+                   nearby_entities=[dict(id=i, type='animal', line_of_sight=True) for i in (21, 33)])
+        request = json.dumps({'kill_entity_ids': [21, 21, 33]})
+        with self.assertRaisesRegex(HarnessError, 'absent from the current encounter'):
+            m.enter(Mode.TASK, dict(nearby_entities=[]), phase='manual', payload=request)
+        self.assertIsNone(m.active_context())
+        m.enter(Mode.TASK, obs, phase='manual', payload=request)
+        self.assertEqual(m.active_context()['kill_entity_ids'], [21, 33])
+        with self.assertRaisesRegex(HarnessError, 'Recent combat'):
+            m.exit(Mode.TASK, '{}', obs)
+        target, payload = m.exit(Mode.TASK, '{}', obs, native_reason='policy_handoff')
+        self.assertEqual(target, Mode.TASK)
+        self.assertEqual(json.loads(payload)['reason'], 'policy_handoff')
+
     async def test_snapshot_keeps_suspended_context_and_quiet_time(self):
         now = [10.]
         context = dict(task_id='task-1', contract='gather wood', status='suspended', decisions=3)

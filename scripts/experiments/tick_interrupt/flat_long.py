@@ -12,7 +12,7 @@ from training.interrupt_metrics import atomic_json
 from training.interrupt_worker import ScenarioRuntime
 from .audit import audit
 from .curriculum import build_scenes, collect, digest
-from .policy import ACTIONS, BOW_ACTIONS, FOOD_ACTIONS, REV, ROOT, TickPolicy, update
+from .policy import ACTIONS, BOW_ACTIONS, FOOD_ACTIONS, HANDOFF_ACTIONS, REV, ROOT, TickPolicy, update
 from .run import PORT, start_world, FAST_KILL_MAX, FAST_KILL_TICKS
 
 HORIZON = 1200
@@ -41,37 +41,76 @@ def mixed_scene(scene, index, round_index):
     return {**scene, 'mobs': positions, 'mob_types': types}
 
 
-def restore_policy(saved, shield=False, *, bow=False):
+def restore_policy(saved, shield=False, *, bow=False, handoff=False, lora_layers=None):
     actions = saved['actions']
-    if bow:
+    if handoff:
+        actions = HANDOFF_ACTIONS
+    elif bow and len(actions) < len(BOW_ACTIONS):
         actions = BOW_ACTIONS
     elif shield and len(actions) < len(ACTIONS):
         actions = ACTIONS
     expand = actions != saved['actions']
     if expand:
         assert actions[:len(saved['actions'])] == saved['actions']
-    policy = TickPolicy(actions)
+    extend_value = handoff and not saved.get('contextual_value', False) and 'protocol' not in saved
+    old_depth = saved.get('lora_layers', 1)
+    depth = old_depth if lora_layers is None else lora_layers
+    if depth < old_depth:
+        raise ValueError('Restoring into fewer LoRA layers would discard learned weights')
+    policy = TickPolicy(actions, contextual_value=extend_value or saved.get('contextual_value', False),
+                        lora_layers=depth)
+    from .action_scope import stored_scope
+    policy.action_scope=stored_scope(saved)
+    policy.critic_replay_optimizer_state = saved.get('critic_replay_optimizer')
+    from .training_reward import stored_variant
+    policy.reward_variant = stored_variant(saved)
+    policy.objective_hostile_reward = saved.get('objective_hostile_reward', False)
+    if 'protocol' in saved:
+        policy.protocol = saved['protocol']
+    from .survival_food import protocol_decision_ticks
+    policy.decision_ticks = saved.get('decision_ticks', protocol_decision_ticks(saved.get('protocol')))
     assert saved['revision'] == REV and saved['first_action_id'] == policy.first
     params = policy.learned()
-    assert params.keys() == saved['params'].keys()
+    added = params.keys() - saved['params'].keys()
+    last = len(policy.net.layers)
+    expected = {f'net.layers.{i}.mlp.down_proj.lora_{part}.default.weight'
+                for i in range(last-depth, last-old_depth) for part in ('A','B')}
+    assert added == expected and saved['params'].keys() <= params.keys()
+    grown_slices = {}
+    if expand:
+        for name in ('rows', 'head'):
+            grown_slices[name] = slice(0,len(saved['actions']))
+    if extend_value:
+        grown_slices['value.weight'] = (slice(None), slice(0,saved['params']['value.weight'].shape[1]))
     with torch.no_grad():
-        for name, param in params.items():
-            old = saved['params'][name]
-            if expand and name in ('rows', 'head'):
-                param[:len(old)].copy_(old)
+        # PEFT initializes new B matrices to zero, preserving the parent policy.
+        assert all(torch.count_nonzero(params[n]).item() == 0 for n in added if '.lora_B.' in n)
+        for name, old in saved['params'].items():
+            param = params[name]
+            if name in grown_slices:
+                param[grown_slices[name]].copy_(old)
             else:
                 param.copy_(old)
     optimizer = torch.optim.AdamW(params.values(), lr=1e-5, weight_decay=0)
-    optimizer.load_state_dict(saved['optimizer'])
-    if expand:
-        # The appended actions have fresh rows and zero Adam moments.
-        for name in ('rows', 'head'):
-            param = params[name]
-            state = optimizer.state[param]
-            for key in ('exp_avg', 'exp_avg_sq'):
+    old_optimizer = saved['optimizer']
+    if added:
+        # Adam serializes positional IDs. Insert unused IDs for new parameters while
+        # retaining each old moment under its original named parameter.
+        group, = old_optimizer['param_groups']
+        ids = dict(zip(saved['params'], group['params'], strict=True))
+        next_id = max(ids.values()) + 1
+        ids.update((name, next_id+i) for i, name in enumerate(sorted(added)))
+        group = dict(group, params=[ids[name] for name in params])
+        old_optimizer = dict(old_optimizer, param_groups=[group])
+    optimizer.load_state_dict(old_optimizer)
+    for name, region in grown_slices.items():
+        param = params[name]
+        state = optimizer.state.get(param, {})
+        for key in ('exp_avg', 'exp_avg_sq'):
+            if key in state:
                 old = state[key]
                 grown = old.new_zeros(param.shape)
-                grown[:len(old)].copy_(old)
+                grown[region].copy_(old)
                 state[key] = grown
     return policy, optimizer
 

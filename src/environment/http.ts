@@ -156,9 +156,17 @@ export function createAgentHttpServer(config: Config, log: Log, connect = Minefl
       nativeTicks ??= tickController(session.bot)
       if (path === '/ticks/start') {
         if (typeof body.seed !== 'number' || !Number.isSafeInteger(body.seed)) throw badArgs('seed must be an integer')
-        return await nativeTicks.start(body.seed)
+        const ids = body.kill_entity_ids ?? []
+        if (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
+          throw badArgs('kill_entity_ids must be an array of positive integer entity IDs')
+        }
+        const lootIds = body.loot_target_entity_ids
+        if (lootIds !== undefined && (!Array.isArray(lootIds) || !lootIds.every(id=>Number.isInteger(id) && id>0)))
+          throw badArgs('loot_target_entity_ids must be an array of positive integer entity IDs')
+        return await nativeTicks.start(body.seed, ids, lootIds)
       }
-      return path === '/ticks/stop' ? nativeTicks.stop() : nativeTicks.status()
+      if (path === '/ticks/stop') return body.if_safe === true ? nativeTicks.stopIfSafe() : nativeTicks.stopAndWait()
+      return nativeTicks.status()
     }
     if (path === '/status') {
       const { bot } = session

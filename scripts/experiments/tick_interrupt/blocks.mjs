@@ -1,3 +1,4 @@
+import { moveTickStack, pendingSlotMove } from './inventory.mjs'
 import { Vec3 } from 'vec3'
 import { intersectsPlayerCell } from '../../../src/environment/placement.ts'
 
@@ -30,7 +31,7 @@ export function blockController(bot, actions, stones, interruptItemUse) {
     }
     if (!block || block.boundingBox !== 'empty' || pendingPlace || intersectsPlayerCell(pos, bot.entity))
       return { error: 'place_unavailable' }
-    if (stack) {
+    if (stack && !pendingSlotMove(bot)) {
       for (const face of faces) {
         const support = bot.blockAt(pos.minus(face))
         if (support?.boundingBox === 'block') return { face, support }
@@ -64,7 +65,7 @@ export function blockController(bot, actions, stones, interruptItemUse) {
       const first = bot.QUICK_BAR_START
       if (stack.slot < first || stack.slot >= first+9) {
         pendingPlace = true
-        bot.moveSlotItem(stack.slot,first+1).catch(()=>{}).finally(()=>{pendingPlace=false})
+        moveTickStack(bot,stack.slot,first+1).finally(()=>{pendingPlace=false})
         return 'staging_block'
       }
       interruptItemUse()

@@ -43,6 +43,7 @@ class OwnedRuntime:
         self.username, self.mob_types, self.model_port = USERNAME, ('husk', 'zombie'), 18080
         self.children, self.streams, self.java = [], [], None
         self.commands, self.cleanup_errors = [], []
+        self.world_save_timed_out = False
 
     def start(self, command, log, **kwargs):
         stream = (self.directory / log).open('x'); self.streams.append(stream)
@@ -93,15 +94,19 @@ class OwnedRuntime:
         for child in reversed(self.children):
             try:
                 if child.poll() is None:
-                    if child is self.java:
+                    if child is self.java and getattr(self, 'discard_private_world', False):
+                        child.kill()
+                    elif child is self.java:
                         self.admin('stop')
                     else:
                         child.terminate()
                     child.wait(timeout=60 if child is self.java else 15)
-                if child is self.java and 'All dimensions are saved' not in (
+                if child is self.java and not getattr(self, 'discard_private_world', False) and 'All dimensions are saved' not in (
                         self.directory / 'minecraft-console.log').read_text():
                     self.cleanup_errors.append('Normal world save was not confirmed')
             except Exception as error:
+                if child is self.java and isinstance(error, subprocess.TimeoutExpired):
+                    self.world_save_timed_out = True
                 self.cleanup_errors.append(str(error))
                 if child.poll() is None:
                     child.kill(); child.wait(timeout=10)
@@ -367,7 +372,8 @@ async def case(runtime, spec, client, directory, deadline, *, prompt=PROMPT):
                             kills_by_type=kills, target_type=spec.get('target_type', ''),
                             required_count=spec.get('required_count', 0), missing_target_penalty=-.2,
                             required_kills=spec.get('mission', {}).get('required_kills'),
-                            connected=final['connected'], event_gap=event_gap,stop_at_first_death=True))
+                            connected=final['connected'], event_gap=event_gap,stop_at_first_death=True,
+                            ending=record['ending']))
     except BaseException:
         record.update(status='failed', error=traceback.format_exc())
     finally:
