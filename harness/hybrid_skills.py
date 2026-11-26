@@ -2678,10 +2678,20 @@ class HybridSkillExecutor:
             key=lambda e: _dist3d(pos, e.get('position') or e.get('pos')),
         )
         weapon = await self._equip_best_weapon(ctx)
-        if hostiles and _dist3d(pos, hostiles[0].get('position')) <= 6.0:
-            if hostiles[0].get('name') == 'creeper' or not weapon or len(hostiles) >= 2 or float(ctx.obs.get('health', 20)) < 10:
-                await self._run_escape_and_heal(ctx, {'min_safe_distance': 12})
-            else:
+        if hostiles and _dist3d(pos, hostiles[0].get('position')) <= 8.0:
+            h_name = str(hostiles[0].get('name') or '')
+            has_shield = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield')
+            strong_melee = _has_any(ctx.inventory(), ctx.obs.get('held_item'), ('netherite_sword', 'diamond_sword', 'iron_sword', 'stone_sword'))
+            ranged_or_explosive = h_name in ('creeper', 'skeleton', 'stray', 'witch') and not has_shield
+            if (
+                ranged_or_explosive
+                or not weapon
+                or len(hostiles) >= 2
+                or float(ctx.obs.get('health', 20)) < 12
+                or (self._is_dangerous_surface_night(ctx) and not strong_melee)
+            ):
+                await self._run_escape_and_heal(ctx, {'min_safe_distance': 16})
+            elif _dist3d(pos, hostiles[0].get('position')) <= 6.0:
                 await self._substep(ctx, 'attack_entity', {'entity_id': hostiles[0]['id']})
                 await self._refresh_obs(ctx)
         nearby_names = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])

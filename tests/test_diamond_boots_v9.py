@@ -1788,5 +1788,54 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('collect_blocks', calls)
 
 
+    async def test_v11_safe_camp_retreats_from_stray_without_shield(self):
+        # Unshielded player at night facing a stray 7m away must retreat via escape_and_heal instead of meleeing!
+        calls = []
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            calls.append(name)
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 10, 'y': 70, 'z': 10}, 'health': 18, 'food': 18,
+                    'is_day': False, 'time_of_day': 15000, 'armor_points': 0,
+                    'inventory': {'wooden_sword': 1}, 'held_item': 'wooden_sword', 'offhand_item': None,
+                    'nearby_entities': [{'id': 77, 'type': 'hostile', 'name': 'stray', 'position': {'x': 17, 'y': 70, 'z': 10}}],
+                }}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        obs = {
+            'position': {'x': 10, 'y': 70, 'z': 10}, 'health': 18, 'food': 18,
+            'is_day': False, 'time_of_day': 15000, 'armor_points': 0,
+            'inventory': {'wooden_sword': 1}, 'held_item': 'wooden_sword', 'offhand_item': None,
+            'nearby_entities': [{'id': 77, 'type': 'hostile', 'name': 'stray', 'position': {'x': 17, 'y': 70, 'z': 10}}],
+        }
+        ctx = _SkillContext({'id': 'safe_camp_stray'}, obs, {})
+        await ex._run_safe_camp(ctx, {})
+        self.assertNotIn('attack_entity', calls)
+
+    def test_v11_course_objective_detects_equipment_boots_and_two_iron_picks(self):
+        from curriculum.diamond_boots.course import objective
+        inv = {
+            'items': [
+                {'name': 'iron_pickaxe', 'count': 1, 'slot': 0},
+                {'name': 'iron_pickaxe', 'count': 1, 'slot': 1},
+                {'name': 'lava_bucket', 'count': 1, 'slot': 2},
+                {'name': 'cooked_beef', 'count': 6, 'slot': 3},
+            ],
+            'armor': {'head': None, 'chest': None, 'legs': None, 'feet': {'name': 'diamond_boots', 'count': 1, 'slot': 8}},
+            'offhand': {'name': 'shield', 'count': 1, 'slot': 45},
+        }
+        out = objective(inv)
+        self.assertTrue(out['has_iron_pick'])
+        self.assertTrue(out['has_two_iron_picks'])
+        self.assertTrue(out['has_shield'])
+        self.assertTrue(out['has_diamond_boots'])
+        self.assertTrue(out['equipped_diamond_boots'])
+        self.assertEqual(out['diamond_progress'], 4)
+        self.assertTrue(out['complete'])
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,4 +1,4 @@
-"""Hybrid v9 survival-to-diamond-boots curriculum course (all composite skills enabled)."""
+"""Hybrid v11 survival-to-diamond-boots curriculum course (all composite skills enabled)."""
 import asyncio
 from functools import partial
 import time
@@ -17,7 +17,7 @@ GOAL = (
 
 IRON_ARMOR_ITEMS = ('iron_helmet', 'iron_chestplate', 'iron_leggings', 'iron_boots')
 
-# Four balanced scenarios per stage batch (all non-blind seeds; fresh + post-iron starts).
+# Four balanced scenarios per stage batch (all non-blind seeds; fresh + mid + post-iron starts).
 SCENARIOS = (
     (
         'post_iron_deep_mine',
@@ -39,7 +39,7 @@ SCENARIOS = (
         'stone_to_diamond',
         dict(
             stone_pickaxe=1, stone_sword=1, furnace=1,
-            crafting_table=1, oak_log=6, bread=4,
+            crafting_table=1, oak_log=6, bread=4, cobblestone=16,
         ),
         900_000,
     ),
@@ -51,15 +51,23 @@ SCENARIOS = (
 )
 
 
+def _slot_name(item):
+    if isinstance(item, dict):
+        return item.get('name')
+    return item if isinstance(item, str) else None
+
+
 def objective(inventory):
     counts = holdings(inventory)
-    armor_slots = inventory.get('armor') or {}
-    feet_item = armor_slots.get('feet')
-    feet_name = feet_item.get('name') if isinstance(feet_item, dict) else (feet_item if isinstance(feet_item, str) else None)
-    offhand = inventory.get('offhand')
-    offhand_name = offhand.get('name') if isinstance(offhand, dict) else (offhand if isinstance(offhand, str) else None)
+    armor_slots = inventory.get('equipment') or inventory.get('armor') or {}
+    feet_name = _slot_name(armor_slots.get('feet'))
+    offhand_name = _slot_name(inventory.get('offhand') or inventory.get('offhand_item'))
 
-    has_iron_pick = counts.get('iron_pickaxe', 0) > 0 or counts.get('diamond_pickaxe', 0) > 0
+    has_wood_pick = any(counts.get(p, 0) > 0 for p in ('wooden_pickaxe', 'stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'))
+    has_stone_pick = any(counts.get(p, 0) > 0 for p in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'))
+    iron_pick_count = counts.get('iron_pickaxe', 0) + counts.get('diamond_pickaxe', 0) + counts.get('netherite_pickaxe', 0)
+    has_iron_pick = iron_pick_count > 0
+    has_two_iron_picks = iron_pick_count >= 2
     has_lava_bucket = counts.get('lava_bucket', 0) > 0
     has_shield = counts.get('shield', 0) > 0 or offhand_name == 'shield'
     iron_armor_count = sum(1 for piece in IRON_ARMOR_ITEMS if counts.get(piece, 0) > 0)
@@ -70,7 +78,10 @@ def objective(inventory):
     diamond_progress = min(4, diamonds + (4 if has_diamond_boots else 0))
 
     return dict(
+        has_wood_pick=bool(has_wood_pick),
+        has_stone_pick=bool(has_stone_pick),
         has_iron_pick=bool(has_iron_pick),
+        has_two_iron_picks=bool(has_two_iron_picks),
         has_lava_bucket=bool(has_lava_bucket),
         has_shield=bool(has_shield),
         iron_armor_count=int(iron_armor_count),
@@ -85,7 +96,7 @@ def objective(inventory):
 def plan(checkpoint_manifest, stage_name):
     number, role = stage_name.split('-')
     stage = int(number)
-    seed_base = 20266000 + stage * 10
+    seed_base = 20267000 + stage * 10
     worlds = []
     for slot, (kind, starter, timeout_ms) in enumerate(SCENARIOS):
         seed = seed_base + slot
@@ -97,7 +108,7 @@ def plan(checkpoint_manifest, stage_name):
             port=25920 + slot,
             difficulty='normal',
             seed=seed,
-            username=f'DiaV9_{stage}_{slot}',
+            username=f'DiaV11_{stage}_{slot}',
             start='fresh',
             ckpt_kind=kind,
             run_timeout_ms=timeout_ms,
@@ -109,7 +120,10 @@ def plan(checkpoint_manifest, stage_name):
 
 
 def apply(world, episodes, role, cutoff=None):
+    seen_wood_pick = False
+    seen_stone_pick = False
     seen_iron_pick = False
+    seen_two_iron_picks = False
     seen_lava = False
     seen_shield = False
     best_armor = 0
@@ -119,23 +133,36 @@ def apply(world, episodes, role, cutoff=None):
     seen_equipped = False
 
     def gain(data):
-        nonlocal seen_iron_pick, seen_lava, seen_shield
+        nonlocal seen_wood_pick, seen_stone_pick, seen_iron_pick, seen_two_iron_picks
+        nonlocal seen_lava, seen_shield
         nonlocal best_armor, best_food, best_diamonds, seen_boots, seen_equipped
 
         reward = 0.0
         details = {}
 
+        if data.get('has_wood_pick') and not seen_wood_pick:
+            seen_wood_pick = True
+            reward += 0.10
+            details['wooden_pickaxe'] = True
+        if data.get('has_stone_pick') and not seen_stone_pick:
+            seen_stone_pick = True
+            reward += 0.20
+            details['stone_pickaxe'] = True
         if data.get('has_iron_pick') and not seen_iron_pick:
             seen_iron_pick = True
-            reward += 0.20
+            reward += 0.50
             details['iron_pickaxe'] = True
+        if data.get('has_two_iron_picks') and not seen_two_iron_picks:
+            seen_two_iron_picks = True
+            reward += 0.25
+            details['two_iron_pickaxes'] = True
         if data.get('has_lava_bucket') and not seen_lava:
             seen_lava = True
             reward += 0.25
             details['lava_bucket'] = True
         if data.get('has_shield') and not seen_shield:
             seen_shield = True
-            reward += 0.10
+            reward += 0.15
             details['shield'] = True
 
         armor_now = int(data.get('iron_armor_count', 0))
@@ -155,7 +182,7 @@ def apply(world, episodes, role, cutoff=None):
 
         dia_now = int(data.get('diamond_progress', 0))
         if dia_now > best_diamonds:
-            reward += 0.25 * (dia_now - best_diamonds)
+            reward += 0.30 * (dia_now - best_diamonds)
             details['diamond_gain'] = dia_now - best_diamonds
             best_diamonds = dia_now
 
@@ -193,10 +220,10 @@ def objective_for(world, pois):
 def extra_learning_config():
     return {
         'optimizer': {
-            'learning_rate': 1.5e-5,
+            'learning_rate': 3.0e-5,
             'clip_range': 0.2,
-            'kl_beta': 0.02,
-            'epochs_per_group': 2,
+            'kl_beta': 0.01,
+            'epochs_per_group': 3,
             'max_grad_norm': 1.0,
             'completion_chunk_tokens': 1024,
         },
