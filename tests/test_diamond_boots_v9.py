@@ -1182,5 +1182,120 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tried, ['east'])
         self.assertIn((14, 3, 10), avoid)
 
+
+    async def test_v10_2_reclaim_table_sweeps_drop_when_dig_already_broke_block(self):
+        # Reproduces world-04 & world-03: dig_block(collect=True) breaks crafting_table then fails pickup with unsafe_route;
+        # _reclaim_nearby_crafting_table must NOT re-dig air and MUST sweep/pickup the dropped table!
+        inv = {}
+        dig_calls = []
+        swept = []
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 10, 'y': 64, 'z': 10}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': None, 'nearby_entities': [],
+                }}}
+            if name == 'find_blocks' and args.get('block') == 'crafting_table':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 11, 'y': 64, 'z': 10}}]}}
+            if name == 'dig_block':
+                dig_calls.append(args)
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {
+                    'code': 'unsafe_route', 'message': 'Unsafe route: deep water.',
+                    'details': {'dug': 'crafting_table', 'gained': {}, 'incomplete_stage': 'pickup'},
+                }}
+            if name == 'navigate_1321':
+                swept.append(args.get('position'))
+                inv['crafting_table'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'rec1'}, {'position': {'x': 10, 'y': 64, 'z': 10}, 'health': 20, 'inventory': dict(inv), 'nearby_entities': []}, dict(inv))
+        ok = await ex._reclaim_nearby_crafting_table(ctx)
+        self.assertTrue(ok)
+        self.assertEqual(len(dig_calls), 1)
+        self.assertEqual(len(swept), 1)
+
+    async def test_v10_2_quarry_does_not_abort_when_block_already_dug_on_pickup_unsafe_route(self):
+        # Reproduces world-04 & world-05: dig_block breaks stone then fails pickup with unsafe_route -> quarry continues cleanly!
+        inv = {'wooden_pickaxe': 1, 'cobblestone': 0}
+        dig_count = {'n': 0}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 66, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'wooden_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                dig_count['n'] += 1
+                inv['cobblestone'] += 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {
+                    'code': 'unsafe_route', 'message': 'Unsafe route: deep water.',
+                    'details': {'dug': 'stone', 'gained': {'cobblestone': 1}, 'incomplete_stage': 'pickup'},
+                }}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'q1'}, {'position': {'x': 0, 'y': 66, 'z': 0}, 'inventory': dict(inv), 'held_item': 'wooden_pickaxe'}, dict(inv))
+        exposed = await ex._quarry_for_stone(ctx, target_cobble=6)
+        self.assertTrue(exposed)
+        self.assertGreaterEqual(inv['cobblestone'], 6)
+
+    async def test_v10_2_torch_craft_preserves_sticks_for_iron_pickaxe(self):
+        # Reproduces world-04: when holding <2 iron_pickaxe, 0 planks, and only 4 sticks, torch crafting must NOT burn sticks!
+        crafted = []
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'craft':
+                crafted.append(args.get('item'))
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        inv = {'coal': 5, 'stick': 4, 'iron_ingot': 20, 'stone_pickaxe': 1}
+        ctx = _SkillContext({'id': 't1'}, {'position': {'x': 0, 'y': 16, 'z': 0}, 'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': []}, dict(inv))
+        await ex._maintain_and_place_torch(ctx)
+        self.assertNotIn('torch', crafted)
+
+    async def test_v10_2_quarry_uses_collect_false_at_sea_level(self):
+        # Verifies sea-level (Y<=64) quarry avoids pathfinder deep-water pickup errors by digging with collect=False directly.
+        collect_flags = []
+        inv = {'wooden_pickaxe': 1, 'cobblestone': 0}
+
+        async def fake_exec(call, _args=None):
+            name = call['function']['name']
+            args = _args or {}
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 63, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'wooden_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                collect_flags.append(args.get('collect'))
+                inv['cobblestone'] += 2
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g_mock = AsyncMock(); g_mock.execute = fake_exec
+        ex = HybridSkillExecutor(g_mock, fake_exec)
+        ctx = _SkillContext({'id': 'qsea'}, {'position': {'x': 0, 'y': 63, 'z': 0}, 'inventory': dict(inv), 'held_item': 'wooden_pickaxe'}, dict(inv))
+        exposed = await ex._quarry_for_stone(ctx, target_cobble=4)
+        self.assertTrue(exposed)
+        self.assertTrue(all(f is False for f in collect_flags))
+
 if __name__ == '__main__':
     unittest.main()

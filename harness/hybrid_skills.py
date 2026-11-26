@@ -784,7 +784,12 @@ class HybridSkillExecutor:
             d_ok, d_res, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': True})
             if not d_ok:
                 d_code = d_res.get('code') if isinstance(d_res, dict) else None
-                if d_code in ('unsafe_route', 'path_not_found', 'timeout', 'route_blocked'):
+                already_dug = isinstance(d_res, dict) and bool((d_res.get('details') or {}).get('dug'))
+                if already_dug:
+                    # Block was already broken and dropped; only pickup hit unsafe_route -> proceed straight to sweep!
+                    d_ok = True
+                    await asyncio.sleep(0.35)
+                elif d_code in ('unsafe_route', 'path_not_found', 'timeout', 'route_blocked'):
                     d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': False})
                     if d_ok:
                         await asyncio.sleep(0.35)
@@ -794,7 +799,7 @@ class HybridSkillExecutor:
                 await asyncio.sleep(0.3)
                 await self._refresh_obs(ctx)
             if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
-                await self._pickup_valuable_drops(ctx, max_dist=4.5, targets=frozenset(('crafting_table',)))
+                await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('crafting_table',)))
             return int(ctx.inventory().get('crafting_table', 0)) > 0
         return False
 
@@ -851,8 +856,10 @@ class HybridSkillExecutor:
 
     async def _maintain_and_place_torch(self, ctx, *, min_spacing=9, place_pos=None):
         inv = ctx.inventory()
-        # Craft 4 torches in 2x2 inventory grid while always preserving >=1 coal and >=2 sticks.
-        if int(inv.get('torch', 0)) < 4 and int(inv.get('coal', 0)) >= 2 and int(inv.get('stick', 0)) >= 3:
+        # Craft 4 torches in 2x2 inventory grid while preserving pickaxe sticks (>=5 sticks if <2 iron_pickaxe and <4 planks).
+        wood_left = _count_matching(inv, PLANK_TYPES) + _count_matching(inv, WOOD_LOGS) * 4
+        min_sticks_for_torch = 5 if (_count_item_owned(ctx.obs, inv, 'iron_pickaxe') < 2 and wood_left < 4) else 3
+        if int(inv.get('torch', 0)) < 4 and int(inv.get('coal', 0)) >= 2 and int(inv.get('stick', 0)) >= min_sticks_for_torch:
             await self._substep(ctx, 'craft', {'item': 'torch', 'count': 4})
             await self._refresh_obs(ctx)
             inv = ctx.inventory()
@@ -1556,11 +1563,18 @@ class HybridSkillExecutor:
                     continue
                 if bname in ('stone', 'cobblestone'):
                     exposed_stone = True
-                d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': True})
-                if not d_ok and isinstance(d_err, dict) and d_err.get('code') in ('unsafe_route', 'path_not_found'):
-                    d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': False})
-                    if d_ok:
-                        await asyncio.sleep(0.25)
+                use_collect = by > 64
+                d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': use_collect})
+                if not d_ok and isinstance(d_err, dict):
+                    if (d_err.get('details') or {}).get('dug'):
+                        # Block already broken; only pickup hit unsafe_route -> step-in below collects drop cleanly.
+                        d_ok = True
+                        await asyncio.sleep(0.2)
+                    elif use_collect and d_err.get('code') in ('unsafe_route', 'path_not_found'):
+                        d_ok, d_err2, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': False})
+                        if d_ok or (isinstance(d_err2, dict) and (d_err2.get('details') or {}).get('dug')):
+                            d_ok = True
+                            await asyncio.sleep(0.25)
                 await self._refresh_obs(ctx)
                 if not d_ok:
                     step_failed = True
@@ -1596,11 +1610,17 @@ class HybridSkillExecutor:
                         return exposed_stone
                     if bname in skip_air:
                         continue
-                    d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': True})
-                    if not d_ok and isinstance(d_err, dict) and d_err.get('code') in ('unsafe_route', 'path_not_found'):
-                        d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': False})
-                        if d_ok:
-                            await asyncio.sleep(0.25)
+                    use_collect2 = by > 64
+                    d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': use_collect2})
+                    if not d_ok and isinstance(d_err, dict):
+                        if (d_err.get('details') or {}).get('dug'):
+                            d_ok = True
+                            await asyncio.sleep(0.2)
+                        elif use_collect2 and d_err.get('code') in ('unsafe_route', 'path_not_found'):
+                            d_ok, d_err2, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': False})
+                            if d_ok or (isinstance(d_err2, dict) and (d_err2.get('details') or {}).get('dug')):
+                                d_ok = True
+                                await asyncio.sleep(0.25)
                     await self._refresh_obs(ctx)
                     if not d_ok:
                         break
@@ -1659,6 +1679,32 @@ class HybridSkillExecutor:
         # If no dry surface stone exists nearby, dig a safe shallow dry surface quarry; if coastal water blocked it, move inland & retry!
         if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
             quarry_exposed = await self._quarry_for_stone(ctx, target_cobble)
+            if int(ctx.inventory().get('cobblestone', 0)) < 3 and not quarry_exposed:
+                base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                base_y = float(base_p.get('y', 64))
+                # On flat sea-level swamps/shores (Y<=64), first seek nearby elevated dry ground (Y>=65) so stone is above water level!
+                if base_y <= 64.5:
+                    ok_g, gblocks, _ = await self._substep(ctx, 'find_blocks', {'block': 'grass_block', 'radius': 36, 'limit': 40}, record_step=False)
+                    if ok_g and isinstance(gblocks, list):
+                        elev = [
+                            b['position'] for b in gblocks
+                            if isinstance(b, dict) and isinstance(b.get('position'), dict)
+                            and float(b['position'].get('y', 0)) >= max(65.0, base_y + 1.5)
+                        ]
+                        elev.sort(key=lambda p: (-float(p['y']), _dist3d(base_p, p)))
+                        for ep in elev[:4]:
+                            if not await self._is_dry_surface_block(ctx, ep):
+                                continue
+                            await self._substep(ctx, 'navigate_1321', {
+                                'position': {'x': int(ep['x']), 'y': int(ep['y']) + 1, 'z': int(ep['z'])},
+                                'allow_partial': True, 'timeout': 5000,
+                            }, record_step=False)
+                            await self._refresh_obs(ctx)
+                            now_p = ctx.obs.get('position') or base_p
+                            if float(now_p.get('y', base_y)) >= 65.0 or _dist3d(base_p, now_p) >= 4.0:
+                                quarry_exposed = await self._quarry_for_stone(ctx, target_cobble)
+                                if quarry_exposed or int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                                    break
             if int(ctx.inventory().get('cobblestone', 0)) < 3 and not quarry_exposed:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 for ox, oz in ((14, 0), (0, 14), (-14, 0), (0, -14), (16, 16), (-16, 16), (-16, -16), (16, -16)):
@@ -1829,9 +1875,13 @@ class HybridSkillExecutor:
             wood_budget = _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4
             if int(ctx.inventory().get('crafting_table', 0)) <= 0:
                 await self._reclaim_nearby_crafting_table(ctx)
-            if wood_budget < 16:
-                await self._harvest_nearby_log(ctx)
-                await self._ensure_planks(ctx, 12)
+            for _ in range(2):
+                wood_budget = _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4
+                if wood_budget >= 24:
+                    break
+                if not await self._harvest_nearby_log(ctx):
+                    break
+            await self._ensure_planks(ctx, 16)
             if int(ctx.inventory().get('crafting_table', 0)) <= 0 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
                 await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
                 await self._refresh_obs(ctx)
