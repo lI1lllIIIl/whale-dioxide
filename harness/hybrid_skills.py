@@ -1567,7 +1567,7 @@ class HybridSkillExecutor:
         }
 
     async def _run_gather_wood_and_tools(self, ctx, args):
-        target_logs = max(6, int(args.get('target_logs', 6)))
+        target_logs = max(8, int(args.get('target_logs', 8)))
         if self._is_dangerous_surface_night(ctx):
             await self._run_escape_and_heal(ctx, {'min_safe_distance': 16})
             await self._refresh_obs(ctx)
@@ -1592,7 +1592,7 @@ class HybridSkillExecutor:
             nearby = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])
             candidates = [b for b in WOOD_LOGS if b in nearby] + [b for b in ('oak_log', 'birch_log', 'spruce_log', 'dark_oak_log', 'acacia_log') if b not in nearby]
             tried_trunks = set()
-            explore_offsets = ((24, 0), (0, 24), (-24, 0), (0, -24))
+            explore_offsets = ((14, 0), (0, 14), (-14, 0), (0, -14), (24, 24), (-24, 24), (-24, -24), (24, -24))
             explored = 0
             while _count_matching(ctx.inventory(), WOOD_LOGS) < target_logs and explored <= len(explore_offsets):
                 if self._is_dangerous_surface_night(ctx):
@@ -1616,7 +1616,7 @@ class HybridSkillExecutor:
                     for log_type in candidates:
                         if _count_matching(ctx.inventory(), WOOD_LOGS) >= target_logs:
                             break
-                        f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': log_type, 'radius': 64, 'limit': 40}, record_step=False)
+                        f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': log_type, 'radius': 96, 'limit': 40}, record_step=False)
                         if not (f_ok and isinstance(found, list) and found):
                             continue
                         trunks = []
@@ -1655,8 +1655,10 @@ class HybridSkillExecutor:
                     candidates = [b for b in WOOD_LOGS if b in nearby] + [b for b in candidates if b not in nearby]
                 else:
                     explored += 1
-        await self._ensure_planks(ctx, 14)
-        if int(ctx.inventory().get('stick', 0)) < 4 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+        await self._ensure_planks(ctx, 18)
+        if int(ctx.inventory().get('stick', 0)) < 8 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+            await self._safe_craft(ctx, 'stick', 8)
+        elif int(ctx.inventory().get('stick', 0)) < 4 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
             await self._safe_craft(ctx, 'stick', 4)
         crafted = []
         for item_name in ('wooden_pickaxe', 'wooden_sword', 'wooden_axe'):
@@ -2114,7 +2116,7 @@ class HybridSkillExecutor:
         if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
             if _cover_block_count(ctx.inventory()) < COVER_BLOCK_RESERVE:
                 await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
-            reloc_vecs = ((14, 0), (0, 14), (-14, 0), (0, -14), (18, 18), (-18, 18), (-18, -18), (18, -18))
+            reloc_vecs = ((6, 0), (0, 6), (-6, 0), (0, -6), (12, 12), (-12, 12), (-12, -12), (12, -12), (18, 0), (0, 18), (-18, 0), (0, -18))
             blocked_landings = []
             iron_goal = max(6, min(target_ingots, 9)) if not has_iron_pick else max(3, min(target_ingots, 6))
             for _mine_attempt in range(4):
@@ -2169,8 +2171,8 @@ class HybridSkillExecutor:
                 if code in ('route_blocked', 'unsafe_route') and raw_iron + ingots < 3:
                     blocked_landings.append((float(cur.get('x', 0)), float(cur.get('z', 0))))
                     moved = False
-                    for r_idx in range(4):
-                        ox, oz = reloc_vecs[(_mine_attempt * 2 + r_idx) % len(reloc_vecs)]
+                    for r_idx in range(8):
+                        ox, oz = reloc_vecs[(_mine_attempt * 3 + r_idx) % len(reloc_vecs)]
                         await self._substep(ctx, 'navigate_1321', {
                             'position': {'x': int(round(float(cur['x']) + ox)), 'z': int(round(float(cur['z']) + oz))},
                             'allow_partial': True, 'timeout': 5000,
@@ -2239,6 +2241,11 @@ class HybridSkillExecutor:
                 if surplus_sticks >= 2:
                     b = min(8, need_raw, surplus_sticks // 2)
                     return 'stick', b, b * 2
+                for wf in ('white_wool', 'brown_wool', 'gray_wool', 'light_gray_wool', 'black_wool', 'pink_wool'):
+                    cnt = int(inv_cur.get(wf, 0))
+                    if cnt >= 2:
+                        b = min(8, need_raw, cnt // 2)
+                        return wf, b, b * 2
                 return None, 0, 0
 
             fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, smelt_goal - ingots))

@@ -16,6 +16,7 @@ async def run_native_interrupt(game, manager, world, log):
     if caps.get('targets_unsupported') and not caps.get('defending'):
         return manager.exit(source, json.dumps(caps), await game.observe(),
                             native_reason='targets_unsupported_by_checkpoint')
+    entered = manager.clock()
     try:
         while True:
             await asyncio.sleep(0.25)
@@ -30,17 +31,29 @@ async def run_native_interrupt(game, manager, world, log):
             if tick.get('handoff_at_ms') is not None:
                 reason = (tick.get('failed_hunt') or {}).get('reason', 'policy_handoff')
                 return manager.exit(source, json.dumps(tick), await game.observe(), native_reason=reason)
-            if not caps.get('can_handoff') and tick['ticks'] and manager.clock() - manager.last_event >= manager.quiet_seconds:
+            quiet_s = manager.clock() - manager.last_event
+            elapsed_s = manager.clock() - entered
+            can_handoff = bool(caps.get('can_handoff'))
+            quiet_fallback = (
+                (not can_handoff and quiet_s >= manager.quiet_seconds)
+                or (can_handoff and (quiet_s >= max(manager.quiet_seconds * 2.5, 20.0) or (elapsed_s >= 45.0 and quiet_s >= 8.0)))
+            )
+            if tick['ticks'] and quiet_fallback:
                 observation = await game.observe()
                 try:
-                    reason = 'targets_unsupported_by_checkpoint' if caps.get('targets_unsupported') else None
+                    reason = (
+                        'targets_unsupported_by_checkpoint' if caps.get('targets_unsupported')
+                        else ('quiet_timeout_fallback' if can_handoff else None)
+                    )
                     result = manager.exit(source, json.dumps(tick), observation, native_reason=reason)
                 except HarnessError as error:
                     if error.code != 'interrupt_not_quiet':
                         raise
                     continue
+                if can_handoff and quiet_s >= 30.0:
+                    return result
                 stopped = await game._post('/ticks/stop', if_safe=True)
-                if stopped['handoff_at_ms'] is not None and not stopped['dead']:
+                if stopped.get('handoff_at_ms') is not None and not stopped.get('dead'):
                     return result
     finally:
         evidence = await game._post('/ticks/stop')
