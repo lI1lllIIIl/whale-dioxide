@@ -196,7 +196,7 @@ def decoding_format_qa(model, tokenizer, valid_rows: list[dict], role: str, tool
     failures = []
     for row in subset:
         x = torch.tensor([row['chosen_prompt']], dtype=torch.long, device=device)
-        gen = model.generate(input_ids=x, max_new_tokens=360 if role == 'thinking' else 96, do_sample=False, pad_token_id=tokenizer.eos_token_id)
+        gen = model.generate(input_ids=x, max_new_tokens=640 if role == 'thinking' else 128, do_sample=False, pad_token_id=tokenizer.eos_token_id)
         out_txt = tokenizer.decode(gen[0][len(row['chosen_prompt']):], skip_special_tokens=False)
         fn_matches = re.findall(r'<function=([^>]+)>', out_txt)
         if len(fn_matches) != 1:
@@ -275,7 +275,7 @@ def main():
     ap.add_argument('--nll-alpha', type=float, default=0.08)
     ap.add_argument('--no-length-norm', action='store_true')
     ap.add_argument('--grad-accum', type=int, default=4)
-    ap.add_argument('--max-tokens', type=int, default=8192)
+    ap.add_argument('--max-tokens', type=int, default=13312)
     ap.add_argument('--seed', type=int, default=20261127)
     args = ap.parse_args()
 
