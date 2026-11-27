@@ -401,6 +401,11 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
             if m == 'thinking' and fn == 'switch_mode' and parsed_args.get('mode') == 'task':
                 pl = parsed_args.get('payload')
                 pl_str = pl if isinstance(pl, str) else json.dumps(pl, ensure_ascii=False)
+                try:
+                    pl_dict = json.loads(pl_str) if isinstance(pl_str, str) else (pl if isinstance(pl, dict) else {})
+                except Exception:
+                    pl_dict = {}
+                sg_na = (str(pl_dict.get('subgoal') or '') + ' ' + str(pl_dict.get('next_action') or '')).lower()
                 low = pl_str.lower()
                 inv = obs.get('inventory') or {}
                 y = float((obs.get('position') or {}).get('y', 64))
@@ -414,15 +419,15 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
                 reason = None
                 if any(b in low for b in TOXIC_SUBSTRINGS):
                     reason = 'thinking_toxic_hallucination'
-                elif 'skill_mine_diamond_boots' in low and iron_picks < 1:
+                elif 'skill_mine_diamond_boots' in sg_na and iron_picks < 1:
                     reason = 'thinking_diamond_without_iron_pick'
-                elif 'skill_smelt_iron_gear' in low and stone_picks < 1 and int(inv.get('raw_iron', 0)) + int(inv.get('iron_ingot', 0)) < 3 and y >= 48:
+                elif 'skill_smelt_iron_gear' in sg_na and stone_picks < 1 and iron_picks < 1 and int(inv.get('raw_iron', 0)) + int(inv.get('iron_ingot', 0)) < 3 and y >= 48:
                     reason = 'thinking_iron_without_stone_pick'
-                elif 'skill_gather_wood_and_tools' in low and y < 48:
+                elif 'skill_gather_wood_and_tools' in sg_na and y < 48:
                     reason = 'thinking_wood_underground'
-                elif not is_day and y >= 56 and armor_pts == 0 and hostiles > 0 and 'skill_escape_and_heal' not in low and 'skill_safe_camp' not in low:
+                elif not is_day and y >= 56 and armor_pts == 0 and hostiles > 0 and 'skill_escape_and_heal' not in sg_na and 'skill_safe_camp' not in sg_na:
                     reason = 'thinking_night_unarmed_exposed'
-                elif ('craft diamond_boots' in low or 'craft and equip diamond_boots' in low) and diamonds < 4 and 'mine' not in low and '4 diamond' not in low:
+                elif ('craft diamond_boots' in sg_na or 'craft and equip diamond_boots' in sg_na) and diamonds < 4 and 'mine' not in sg_na and '4 diamond' not in sg_na:
                     reason = 'thinking_craft_boots_under_4_diamonds'
 
                 trimmed = trim_history(msgs, think_sys)
@@ -456,14 +461,19 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
                     rec['category'] = 'task_primitive_relapse'
                     tk_cands.append(rec)
                     last_tk_decision = None
+                elif fn not in CLEAN_SKILLS and fn != 'switch_mode':
+                    rec['category'] = 'task_hallucinated_tool'
+                    tk_cands.append(rec)
+                    last_tk_decision = None
                 else:
                     last_tk_decision = rec
-        elif ev == 'harness_tool_result':
+        elif ev in ('game_tool_result', 'harness_tool_result'):
+            tool_nm = data.get('tool')
             status = data.get('status')
             err = data.get('error') or {}
             code = str(err.get('code') or '')
-            if status == 'failed' and code and code not in INFRA_CODES:
-                if last_tk_decision is not None:
+            if last_tk_decision is not None and tool_nm == last_tk_decision['fn']:
+                if status == 'failed' and code and code not in INFRA_CODES:
                     fn = last_tk_decision['fn']
                     prev_fn, streak = last_tk_fail_streak
                     streak = streak + 1 if prev_fn == fn else 1
@@ -471,14 +481,13 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
                     last_tk_decision['err_code'] = code
                     last_tk_decision['category'] = 'task_repeat_fail_loop' if streak >= 2 else f'task_err_{code}'
                     tk_cands.append(last_tk_decision)
-                    last_tk_decision = None
-                if last_th_decision is not None and code in ('need_iron_pickaxe', 'need_raw_iron_or_ingots', 'failed_to_craft_iron_pickaxe', 'night_hostile_danger'):
-                    last_th_decision['category'] = f'thinking_downstream_{code}'
-                    th_cands.append(last_th_decision)
-                    last_th_decision = None
-            elif status == 'succeeded':
-                last_tk_fail_streak = (None, 0)
+                    if last_th_decision is not None and code in ('need_iron_pickaxe', 'underground_no_trees', 'missing_wooden_pickaxe', 'night_hostile_danger'):
+                        last_th_decision['category'] = f'thinking_downstream_{code}'
+                        th_cands.append(last_th_decision)
+                elif status == 'succeeded':
+                    last_tk_fail_streak = (None, 0)
                 last_tk_decision = None
+                last_th_decision = None
     return th_cands, tk_cands
 
 
@@ -551,6 +560,20 @@ def main():
         chosen_msg = maybe_deepseek_refine_thinking(item['obs'], item['rejected_payload'], item['category'], fb, api_key)
         if json.dumps(chosen_msg['tool_calls'][0]['function'], sort_keys=True) == json.dumps(item['rejected'][0]['tool_calls'][0]['function'], sort_keys=True):
             continue
+        def _extract_skill(pl_raw):
+            try:
+                obj = json.loads(pl_raw) if isinstance(pl_raw, str) else (pl_raw if isinstance(pl_raw, dict) else {})
+                s = (str(obj.get('subgoal') or '') + ' ' + str(obj.get('next_action') or '')).lower()
+            except Exception:
+                s = str(pl_raw).lower()
+            for sk in sorted(CLEAN_SKILLS):
+                if sk in s:
+                    return sk
+            return None
+        ch_sk = _extract_skill(chosen_msg['tool_calls'][0]['function']['arguments']['payload'])
+        rj_sk = _extract_skill(item['rejected'][0]['tool_calls'][0]['function']['arguments'].get('payload'))
+        if ch_sk is not None and rj_sk == ch_sk and item['category'] != 'thinking_toxic_hallucination':
+            continue
         pl_str = chosen_msg['tool_calls'][0]['function']['arguments']['payload']
         validate_task_handoff(json.loads(pl_str), dimension='overworld')
         assert not any(b in pl_str.lower() for b in TOXIC_SUBSTRINGS)
@@ -589,7 +612,7 @@ def main():
     for role, rows in (('thinking', final_th), ('task', final_tk)):
         groups = sorted({r['source_sha256'] for r in rows})
         rng.shuffle(groups)
-        n_val_groups = max(2, min(len(groups) - 1, math.ceil(len(groups) * 0.18))) if len(groups) >= 3 else 1
+        n_val_groups = max(3, min(len(groups) - 1, math.ceil(len(groups) * 0.25))) if len(groups) >= 4 else 1
         val_groups = set(groups[:n_val_groups])
         tr = [r for r in rows if r['source_sha256'] not in val_groups]
         va = [r for r in rows if r['source_sha256'] in val_groups]
