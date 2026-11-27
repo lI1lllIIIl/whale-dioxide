@@ -4137,6 +4137,31 @@ const api = {
     while (s.busy === running && Date.now() - t0 < 5000) await sleep(20)
     return { stopped: true, action: running.name, released: s.busy !== running, wait_ms: Date.now() - t0 }
   },
+  async ticks_start (s, { seed, kill_entity_ids = [], loot_target_entity_ids } = {}) {
+    if (!s.bot) fail('not_connected', 'bot not connected')
+    if (typeof seed !== 'number' || !Number.isSafeInteger(seed)) fail('bad_args', 'seed must be an integer')
+    const ids = kill_entity_ids ?? []
+    if (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
+      fail('bad_args', 'kill_entity_ids must be an array of positive integer entity IDs')
+    }
+    if (loot_target_entity_ids !== undefined && (!Array.isArray(loot_target_entity_ids) || !loot_target_entity_ids.every(id => Number.isInteger(id) && id > 0))) {
+      fail('bad_args', 'loot_target_entity_ids must be an array of positive integer entity IDs')
+    }
+    const { tickController } = require('../../scripts/experiments/tick_interrupt/embedded.mjs')
+    if (!s.nativeTicks || s.nativeTicksBot !== s.bot) {
+      s.nativeTicks = tickController(s.bot)
+      s.nativeTicksBot = s.bot
+    }
+    return await s.nativeTicks.start(seed, ids, loot_target_entity_ids)
+  },
+  async ticks_status (s) {
+    if (!s.nativeTicks) fail('not_ready', 'native Interrupt has not started')
+    return s.nativeTicks.status()
+  },
+  async ticks_stop (s, { if_safe = false } = {}) {
+    if (!s.nativeTicks) fail('not_ready', 'native Interrupt has not started')
+    return if_safe === true ? await s.nativeTicks.stopIfSafe() : await s.nativeTicks.stopAndWait()
+  },
   // Connection management
   async connect(s) {
     if (s.bot) {
@@ -4211,6 +4236,6 @@ function readinessError(session) {
 }
 
 // window_view 会走路并打开界面，要占动作锁，所以不放进只读集合
-const READONLY = new Set(['status', 'inventory', 'find_blocks', 'get_entities', 'events', 'advancements', 'get_block', 'query_recipe', 'stop', 'connect', 'disconnect', 'posture', 'look'])
+const READONLY = new Set(['status', 'inventory', 'find_blocks', 'get_entities', 'events', 'advancements', 'get_block', 'query_recipe', 'stop', 'connect', 'disconnect', 'posture', 'look', 'ticks_status', 'ticks_stop'])
 
 module.exports = { configure, Session, sessions, api, READONLY, ApiError, fail, fmt, log, sleep, patchBrokenPickaxeMaterials, scanExposed, createSafeGoto, createMovements, selectBestHarvestTool, weaponScore, compareWeapons, selectAttackWeapon, hasLocalPhysicsChunks, readinessError }
