@@ -2629,7 +2629,7 @@ class HybridSkillExecutor:
                     await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
                     if _cover_block_count(ctx.inventory()) > before_cov:
                         continue
-                if code in ('route_blocked', 'stagnant_descent'):
+                if code in ('route_blocked', 'stagnant_descent', 'unsafe_route', 'place_failed', 'path_not_found', 'timeout'):
                     consecutive_blocked += 1
                     cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
                     if consecutive_blocked < 4:
