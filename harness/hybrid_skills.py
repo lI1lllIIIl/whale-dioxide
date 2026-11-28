@@ -1616,7 +1616,7 @@ class HybridSkillExecutor:
                     for log_type in candidates:
                         if _count_matching(ctx.inventory(), WOOD_LOGS) >= target_logs:
                             break
-                        f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': log_type, 'radius': 96, 'limit': 40}, record_step=False)
+                        f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': log_type, 'radius': 64, 'limit': 40}, record_step=False)
                         if not (f_ok and isinstance(found, list) and found):
                             continue
                         trunks = []
@@ -1883,8 +1883,8 @@ class HybridSkillExecutor:
                         unsafe_hits += 1
         # If no dry surface stone exists nearby, dig a safe shallow dry surface quarry; if coastal water blocked it, move inland & retry!
         if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
-            quarry_exposed = await self._quarry_for_stone(ctx, target_cobble)
-            if int(ctx.inventory().get('cobblestone', 0)) < 3 and not quarry_exposed:
+            await self._quarry_for_stone(ctx, target_cobble)
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 base_y = float(base_p.get('y', 64))
                 # On flat sea-level swamps/shores (Y<=64), first seek nearby elevated dry ground (Y>=65) so stone is above water level!
@@ -1907,10 +1907,10 @@ class HybridSkillExecutor:
                             await self._refresh_obs(ctx)
                             now_p = ctx.obs.get('position') or base_p
                             if float(now_p.get('y', base_y)) >= 65.0 or _dist3d(base_p, now_p) >= 4.0:
-                                quarry_exposed = await self._quarry_for_stone(ctx, target_cobble)
-                                if quarry_exposed or int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                                await self._quarry_for_stone(ctx, target_cobble)
+                                if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
                                     break
-            if int(ctx.inventory().get('cobblestone', 0)) < 3 and not quarry_exposed:
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 for ox, oz in ((14, 0), (0, 14), (-14, 0), (0, -14), (16, 16), (-16, 16), (-16, -16), (16, -16)):
                     await self._substep(ctx, 'navigate_1321', {
@@ -1920,10 +1920,10 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
                     now_p = ctx.obs.get('position') or base_p
                     if math.hypot(float(now_p.get('x', 0)) - float(base_p.get('x', 0)), float(now_p.get('z', 0)) - float(base_p.get('z', 0))) >= 4.0:
-                        quarry_exposed = await self._quarry_for_stone(ctx, target_cobble)
-                        if quarry_exposed or int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                        await self._quarry_for_stone(ctx, target_cobble)
+                        if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
                             break
-            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and not quarry_exposed:
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
                 rem = target_cobble - int(ctx.inventory().get('cobblestone', 0))
                 await self._substep(ctx, 'collect_blocks', {'block': 'stone', 'count': max(1, min(rem, 16)), 'radius': 20})
                 await self._refresh_obs(ctx)
@@ -1932,7 +1932,7 @@ class HybridSkillExecutor:
             await self._ensure_planks(ctx, 4)
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                 await self._safe_craft(ctx, 'stick', 4)
-        for item_name, min_cobble in (('stone_pickaxe', 3), ('furnace', 8), ('stone_sword', 2), ('stone_axe', 3)):
+        for item_name, min_cobble in (('stone_pickaxe', 3), ('stone_sword', 2), ('furnace', 8), ('stone_axe', 3)):
             if int(ctx.inventory().get(item_name, 0)) <= 0 and int(ctx.inventory().get('cobblestone', 0)) >= min_cobble:
                 c_ok, _ = await self._safe_craft(ctx, item_name, 1)
                 if c_ok:
@@ -2470,15 +2470,84 @@ class HybridSkillExecutor:
             },
         )
 
+    async def _craft_surplus_diamond_gear(self, ctx):
+        """Optional post-boots bridge: spend ONLY surplus diamonds already in inventory
+        in priority order: diamond_pickaxe (3) -> diamond_sword (2) -> remaining diamond armor.
+        Never delays or fails diamond_boots completion."""
+        crafted_extra = []
+        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
+            return crafted_extra
+        if int(ctx.inventory().get('diamond', 0)) < 2:
+            return crafted_extra
+
+        # Ensure crafting table is available before attempting surplus crafts
+        if int(ctx.inventory().get('crafting_table', 0)) <= 0 and 'crafting_table' not in set((ctx.obs.get('nearby_blocks') or {}).get('names') or []):
+            await self._ensure_planks(ctx, 4)
+            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
+                await self._refresh_obs(ctx)
+
+        async def _ensure_sticks(needed: int) -> bool:
+            if int(ctx.inventory().get('stick', 0)) >= needed:
+                return True
+            await self._ensure_planks(ctx, 2)
+            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                await self._safe_craft(ctx, 'stick', 4)
+                await self._refresh_obs(ctx)
+            return int(ctx.inventory().get('stick', 0)) >= needed
+
+        # 1) diamond_pickaxe (3 diamonds + 2 sticks)
+        if int(ctx.inventory().get('diamond', 0)) >= 3 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+            if await _ensure_sticks(2):
+                ok, _ = await self._safe_craft(ctx, 'diamond_pickaxe', 1)
+                await self._refresh_obs(ctx)
+                if ok or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+                    crafted_extra.append('diamond_pickaxe')
+
+        # 2) diamond_sword (2 diamonds + 1 stick)
+        if int(ctx.inventory().get('diamond', 0)) >= 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
+            if await _ensure_sticks(1):
+                ok, _ = await self._safe_craft(ctx, 'diamond_sword', 1)
+                await self._refresh_obs(ctx)
+                if ok or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
+                    crafted_extra.append('diamond_sword')
+
+        # 3) Remaining diamond armor (chestplate 8 -> leggings 7 -> helmet 5)
+        for piece, cost, slot in (
+            ('diamond_chestplate', 8, 'torso'),
+            ('diamond_leggings', 7, 'legs'),
+            ('diamond_helmet', 5, 'head'),
+        ):
+            if int(ctx.inventory().get('diamond', 0)) >= cost and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), piece):
+                ok, _ = await self._safe_craft(ctx, piece, 1)
+                await self._refresh_obs(ctx)
+                if ok or _has_equipped_or_inv(ctx.obs, ctx.inventory(), piece):
+                    crafted_extra.append(piece)
+                    if int(ctx.inventory().get(piece, 0)) > 0:
+                        await self._substep(ctx, 'equip', {'item': piece, 'slot': slot}, record_step=False)
+                        await self._refresh_obs(ctx)
+        return crafted_extra
+
     async def _craft_and_equip_diamond_boots(self, ctx):
-        """Immediately craft diamond_boots (4 diamonds) at a local crafting table and equip to feet."""
+        """Immediately craft diamond_boots (4 diamonds) at a local crafting table and equip to feet.
+        If surplus diamonds remain afterward, optionally bridge into diamond_pickaxe -> diamond_sword -> diamond armor."""
         if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
             if int(ctx.inventory().get('diamond_boots', 0)) > 0:
                 await self._substep(ctx, 'equip', {'item': 'diamond_boots', 'slot': 'feet'})
                 await self._refresh_obs(ctx)
+            if int(ctx.inventory().get('diamond', 0)) >= 2:
+                await self._craft_surplus_diamond_gear(ctx)
+                await self._reclaim_nearby_crafting_table(ctx)
             return True
         if int(ctx.inventory().get('diamond', 0)) < 4:
             return False
+        if int(ctx.inventory().get('crafting_table', 0)) <= 0 and 'crafting_table' not in set((ctx.obs.get('nearby_blocks') or {}).get('names') or []):
+            await self._reclaim_nearby_crafting_table(ctx)
+            if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                await self._ensure_planks(ctx, 4)
+                if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                    await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
+                    await self._refresh_obs(ctx)
         c_ok, _ = await self._safe_craft(ctx, 'diamond_boots', 1)
         await self._refresh_obs(ctx)
         if not c_ok and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
@@ -2486,6 +2555,8 @@ class HybridSkillExecutor:
         if int(ctx.inventory().get('diamond_boots', 0)) > 0:
             await self._substep(ctx, 'equip', {'item': 'diamond_boots', 'slot': 'feet'})
             await self._refresh_obs(ctx)
+        if int(ctx.inventory().get('diamond', 0)) >= 2:
+            await self._craft_surplus_diamond_gear(ctx)
         await self._reclaim_nearby_crafting_table(ctx)
         return _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
 
@@ -2644,8 +2715,11 @@ class HybridSkillExecutor:
                             }, record_step=False)
                             await self._refresh_obs(ctx)
                         elif code == 'stagnant_descent':
-                            # Underground aquifer/cave trapped descent: break out horizontally 8 blocks in a fresh perpendicular heading!
-                            await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 8}, record_step=False)
+                            # Underground aquifer/cave trapped descent: break out horizontally in a fresh perpendicular heading (dig_tunnel max steps=4).
+                            for _ in range(2):
+                                ok_tun, _, _ = await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 4}, record_step=False)
+                                if not ok_tun:
+                                    break
                             await self._refresh_obs(ctx)
                         continue
                     stop_reason = code
@@ -2668,7 +2742,15 @@ class HybridSkillExecutor:
 
         cur_y = float((ctx.obs.get('position') or {}).get('y', 64))
         diamonds_now = int(ctx.inventory().get('diamond', 0))
-        made_progress = diamonds_now > initial_diamonds or cur_y <= target_y + 2 or lava_scooped
+        hard_stop = stop_reason in (
+            'pickaxe_exhausted', 'hostile_or_low_health', 'unsafe_route',
+            'place_failed', 'route_blocked', 'stagnant_descent', 'mining_stopped',
+        )
+        made_progress = (
+            diamonds_now > initial_diamonds
+            or lava_scooped
+            or (cur_y <= target_y + 2 and not hard_stop)
+        )
         return made_progress, {
             'diamond_boots': False,
             'diamonds': diamonds_now,

@@ -4,6 +4,7 @@ from datetime import datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 
 from curriculum import load_course
@@ -15,7 +16,12 @@ from training.rollout import validate_group
 
 from . import thinking_prepare as old
 from .runtime import ROOT, RuntimeConfig
+from .qa_gate import run_post_update_qa, run_pre_update_qa, save_qa_report
 from .task_prepare import completed_world, task_world
+
+FINITE_HORIZON_REASONS = frozenset((
+    'model_finished', 'run_budget', 'turn_budget', 'context_budget', 'wall_budget', 'step_budget',
+))
 
 ENGINE_CONFIG_DIR = Path(__file__).resolve().parent / 'configs'
 
@@ -38,7 +44,7 @@ def thinking_episode(world, interface, cfg, seed, version):
     samples = {s['response_id']: s for s in old.rows(world / 'thinking.behavior.jsonl')}
     result = read(world / 'result.json')
     success = completed_world(result)
-    terminal = success or result['reason'] == 'model_finished'
+    terminal = success or result['reason'] in FINITE_HORIZON_REASONS
     if len(accepted) < (1 if terminal else 2):
         return None
     boundary = accepted[-1]['response_id']
@@ -178,7 +184,7 @@ def main(argv=None):
         assert sha(Path(p_actor) / 'adapter_model.safetensors') == meta['hashes'][r]
     assert version > 0, f'Refusing zero-init critic start: version={version}'
 
-    critic_lr = runtime.critic_lr
+    critic_lr = min(runtime.critic_lr, float(os.environ.get('AIMC_CRITIC_LR_CAP', '5e-5')))
     kl_beta = float(cfg['optimizer'].get('kl_beta', runtime.kl_beta))
     pol = HFPolicy(cfg['policy'], cfg['seed'], trainable=True, with_value_head=True, enable_thinking=False)
     actor_params = [param for param in pol.model.parameters() if param.requires_grad]
@@ -216,6 +222,7 @@ def main(argv=None):
     )
 
     opt_path = source.parent / 'optimizer.pt'
+    critic_warmup_only = False
     if opt_path.is_file():
         opt_state = torch.load(opt_path, map_location='cpu', weights_only=True)
         if len(opt_state.get('param_groups', [])) == 2:
@@ -223,6 +230,14 @@ def main(argv=None):
             optim.param_groups[0]['lr'] = cfg['optimizer']['learning_rate']
             optim.param_groups[1]['lr'] = critic_lr
             print(f'[{stage.name}] restored 2-group optimizer state', flush=True)
+    elif os.environ.get('AIMC_CRITIC_WARMUP_FIRST_STAGE', '1') == '1' and source.resolve() == anchor.resolve():
+        critic_warmup_only = True
+        for param in actor_params:
+            param.requires_grad_(False)
+        optim.param_groups[0]['lr'] = 0.0
+        warmup_critic_lr = critic_lr
+        optim.param_groups[1]['lr'] = warmup_critic_lr
+        print(f'[{stage.name}] first stage on fresh parent without optimizer state -> critic-only warmup (actor frozen, critic_lr={warmup_critic_lr})', flush=True)
 
     assert pol.version == version
     for j, s in enumerate(steps):
@@ -238,9 +253,22 @@ def main(argv=None):
         if 'bootstrap_prompt_ids' in ep:
             ep['bootstrap_value'] = pol.value(ep['bootstrap_prompt_ids'])
     validate_group(eps, len(eps), algorithm='ppo')
-    dump(stage / 'targets.json', [ppo_targets(ep, cfg['algorithm']) for ep in eps])
+    targets_list = [ppo_targets(ep, cfg['algorithm']) for ep in eps]
+    dump(stage / 'targets.json', targets_list)
     dump(stage / 'episodes.json', eps)
+    pre_qa = run_pre_update_qa(stage.name, role, eps, targets_list, critic_warmup_only=critic_warmup_only)
+    save_qa_report(stage / 'qa_report.json', pre_qa)
+    if not pre_qa['passed']:
+        print(f'[{stage.name}] [QA-GATE PRE-UPDATE] FAILED: {pre_qa["violations"]}', flush=True)
+        raise RuntimeError(f'Pre-update QA gate failed for {stage.name}: {pre_qa["violations"]}')
+    print(f'[{stage.name}] [QA-GATE PRE-UPDATE] PASS max|V|={pre_qa["summary"]["max_abs_v"]:.3f} V={pre_qa["summary"]["v_range"]} R={pre_qa["summary"]["r_range"]} adv={pre_qa["summary"]["adv_range"]} warnings={pre_qa["warnings"]}', flush=True)
     update = update_group(pol, optim, eps, cfg['optimizer'], None, cfg['algorithm'], seed=cfg['seed'])
+    if critic_warmup_only:
+        for param in actor_params:
+            param.requires_grad_(True)
+            optim.state.pop(param, None)
+        optim.param_groups[0]['lr'] = cfg['optimizer']['learning_rate']
+        optim.param_groups[1]['lr'] = critic_lr
     expected_steps = int(cfg['optimizer'].get('epochs_per_group', 1))
     assert update['optimizer_steps'] == expected_steps and pol.version == version + expected_steps, (
         f"unexpected PPO update count: steps={update['optimizer_steps']} expected={expected_steps} pol.v={pol.version} v={version}"
@@ -249,7 +277,12 @@ def main(argv=None):
     record = save_checkpoint(tmp, pol, optim, cfg, interface, pol.version)
     for name, h in record['artifacts_sha256'].items():
         assert sha(tmp / name) == h
-    assert record['artifacts_sha256']['adapter/adapter_model.safetensors'] != meta['hashes'][role]
+    if not critic_warmup_only:
+        assert record['artifacts_sha256']['adapter/adapter_model.safetensors'] != meta['hashes'][role]
+    else:
+        assert (
+            record['artifacts_sha256']['adapter/value_head.pt'] != info['artifacts_sha256'].get('adapter/value_head.pt')
+        ), 'critic warmup did not update value_head.pt'
     assert all(math.isfinite(v) for u in update['updates'] for v in u.values() if isinstance(v, float))
     vh_norm_after = float(pol.value_head.weight.norm().item())
     vh_bias_after = float(pol.value_head.bias.item())
@@ -262,6 +295,12 @@ def main(argv=None):
         critic_norm_after=vh_norm_after, critic_bias_after=vh_bias_after,
         update=update,
     ))
+    post_qa = run_post_update_qa(stage.name, role, update, critic_warmup_only=critic_warmup_only)
+    save_qa_report(stage / 'qa_report.json', pre_qa, post_qa)
+    if not post_qa['passed']:
+        print(f'[{stage.name}] [QA-GATE POST-UPDATE] FAILED: {post_qa["violations"]}', flush=True)
+        raise RuntimeError(f'Post-update QA gate failed for {stage.name}: {post_qa["violations"]}')
+    print(f'[{stage.name}] [QA-GATE POST-UPDATE] PASS warnings={post_qa["warnings"]}', flush=True)
     tmp.rename(stage / 'checkpoint')
     def _fmt(val, spec='.4f'):
         return format(val, spec) if isinstance(val, (int, float)) else str(val)

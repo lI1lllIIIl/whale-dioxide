@@ -75,6 +75,12 @@ def objective(inventory):
     diamonds = counts.get('diamond', 0)
     has_diamond_boots = counts.get('diamond_boots', 0) > 0 or feet_name == 'diamond_boots'
     equipped_diamond_boots = feet_name == 'diamond_boots'
+    has_diamond_pick = counts.get('diamond_pickaxe', 0) > 0
+    has_diamond_sword = counts.get('diamond_sword', 0) > 0
+    extra_diamond_armor = sum(
+        1 for piece, slot in (('diamond_helmet', 'head'), ('diamond_chestplate', 'torso'), ('diamond_leggings', 'legs'))
+        if counts.get(piece, 0) > 0 or _slot_name(armor_slots.get(slot)) == piece
+    )
     diamond_progress = min(4, diamonds + (4 if has_diamond_boots else 0))
 
     return dict(
@@ -89,6 +95,9 @@ def objective(inventory):
         diamond_progress=int(diamond_progress),
         has_diamond_boots=bool(has_diamond_boots),
         equipped_diamond_boots=bool(equipped_diamond_boots),
+        has_diamond_pick=bool(has_diamond_pick),
+        has_diamond_sword=bool(has_diamond_sword),
+        extra_diamond_armor=int(extra_diamond_armor),
         complete=bool(has_diamond_boots),
     )
 
@@ -131,11 +140,15 @@ def apply(world, episodes, role, cutoff=None):
     best_diamonds = 0
     seen_boots = False
     seen_equipped = False
+    seen_dia_pick = False
+    seen_dia_sword = False
+    best_extra_dia_armor = 0
 
     def gain(data):
         nonlocal seen_wood_pick, seen_stone_pick, seen_iron_pick, seen_two_iron_picks
         nonlocal seen_lava, seen_shield
         nonlocal best_armor, best_food, best_diamonds, seen_boots, seen_equipped
+        nonlocal seen_dia_pick, seen_dia_sword, best_extra_dia_armor
 
         reward = 0.0
         details = {}
@@ -196,6 +209,22 @@ def apply(world, episodes, role, cutoff=None):
             reward += 0.30
             details['equipped_diamond_boots'] = True
 
+        # Optional post-boots surplus gear bridge (small bonus only; boots remains primary goal)
+        if data.get('has_diamond_boots'):
+            if data.get('has_diamond_pick') and not seen_dia_pick:
+                seen_dia_pick = True
+                reward += 0.15
+                details['diamond_pickaxe'] = True
+            if data.get('has_diamond_sword') and not seen_dia_sword:
+                seen_dia_sword = True
+                reward += 0.10
+                details['diamond_sword'] = True
+            extra_da = int(data.get('extra_diamond_armor', 0))
+            if extra_da > best_extra_dia_armor:
+                reward += 0.10 * (extra_da - best_extra_dia_armor)
+                details['extra_diamond_armor_gain'] = extra_da - best_extra_dia_armor
+                best_extra_dia_armor = extra_da
+
         return reward, details
 
     score_objective(world, episodes, role, cutoff, 'diamond_boots', gain)
@@ -220,10 +249,10 @@ def objective_for(world, pois):
 def extra_learning_config():
     return {
         'optimizer': {
-            'learning_rate': 3.0e-5,
-            'clip_range': 0.2,
-            'kl_beta': 0.01,
-            'epochs_per_group': 3,
+            'learning_rate': 1.0e-5,
+            'clip_range': 0.15,
+            'kl_beta': 0.04,
+            'epochs_per_group': 2,
             'max_grad_norm': 1.0,
             'completion_chunk_tokens': 1024,
         },

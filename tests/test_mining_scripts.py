@@ -103,7 +103,7 @@ class MiningScriptsTest(unittest.IsolatedAsyncioTestCase):
         game = AsyncMock()
         game._request.side_effect = [{'pos': [0.5, 79, -31.5]},
                                      {'pos': [0.5, 78, -32.5], 'on_ground': True}]
-        column = {77: 'air', 78: 'air', 79: 'stone', 80: 'stone'}
+        column = {77: 'air', 78: 'air', 79: 'stone', 80: 'stone', 81: 'stone'}
         operations = []
 
         async def post(path, **body):
@@ -205,3 +205,68 @@ class MiningScriptsTest(unittest.IsolatedAsyncioTestCase):
         res = await excavate(game, 'dig_staircase', {'direction': 'east', 'steps': 2})
         self.assertEqual(res['steps_completed'], 2)
         self.assertEqual(res['position'], {'x': 2, 'y': 62, 'z': 0})
+
+    async def test_excavate_loops_falling_gravel_and_seals_ceiling(self):
+        from harness.game_skills import excavate
+        from harness.mining import cover_opening
+
+        # Bot at (0, 20, 0) digging east staircase to (1, 19, 0).
+        # Column at x=1: floor 18=stone, 19=stone, 20=stone, 21=gravel, 22=gravel (collapses after 21 dug).
+        world = {
+            (1, 18, 0): 'stone',
+            (1, 19, 0): 'stone',
+            (1, 20, 0): 'stone',
+            (1, 21, 0): 'gravel',
+            (1, 22, 0): 'gravel',
+            (1, 23, 0): 'air',
+            (1, 19, -1): 'stone', (1, 19, 1): 'stone',
+            (1, 20, -1): 'stone', (1, 20, 1): 'stone',
+            (1, 21, -1): 'stone', (1, 21, 1): 'stone',
+            (1, 22, -1): 'stone', (1, 22, 1): 'stone',
+        }
+        digs = []
+        places = []
+
+        async def post(path, **body):
+            if path == '/get_block':
+                pos = tuple(body['pos'])
+                return {'name': world.get(pos, 'stone')}
+            if path == '/dig':
+                pos = tuple(body['pos'])
+                digs.append(pos)
+                world[pos] = 'air'
+                # Simulate gravity: if (1, 22, 0) is gravel and (1, 21, 0) just became air, it drops to (1, 21, 0).
+                if pos == (1, 21, 0) and world.get((1, 22, 0)) == 'gravel':
+                    world[(1, 22, 0)] = 'air'
+                    world[(1, 21, 0)] = 'gravel'
+                return {'ok': True}
+            if path == '/place':
+                pos = tuple(body['pos'])
+                places.append((pos, body['item']))
+                world[pos] = body['item']
+                return {'ok': True}
+            if path == '/move_to':
+                tx, ty, tz = body['pos']
+                bot_pos[:] = [tx + 0.5, float(ty), tz + 0.5]
+                return {'distance_to_target': 0}
+            raise AssertionError((path, body))
+
+        bot_pos = [0.5, 20.0, 0.5]
+
+        async def req(method, path):
+            if path == '/inventory':
+                return {'items': [{'name': 'cobblestone', 'count': 16}]}
+            return {'pos': list(bot_pos), 'on_ground': True, 'alive': True}
+
+        game = AsyncMock()
+        game._post.side_effect = post
+        game._request.side_effect = req
+        with patch('harness.game_skills.check_cut_liquids', AsyncMock()), \
+             patch('harness.game_skills.asyncio.sleep', AsyncMock()):
+            res = await excavate(game, 'dig_staircase', {'direction': 'east', 'steps': 1}, protect=cover_opening)
+        self.assertEqual(res['steps_completed'], 1)
+        # Upper block (y=21) dug first, lower blocks (20, 19), plus looped dig of collapsed gravel at (1, 21, 0).
+        self.assertEqual(digs[:3], [(1, 21, 0), (1, 20, 0), (1, 19, 0)])
+        self.assertIn((1, 21, 0), digs[3:])
+        # Ceiling (1, 22, 0) must be sealed with cobblestone after clearing gravel!
+        self.assertIn(((1, 22, 0), 'cobblestone'), places)

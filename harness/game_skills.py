@@ -1,5 +1,6 @@
 """On-demand game guides and bounded excavation over the standard Agent API."""
 import asyncio
+FALLING_BLOCKS = frozenset(('sand', 'red_sand', 'gravel'))
 import math
 from pathlib import Path
 
@@ -221,8 +222,9 @@ async def excavate(game, name, args, *, protect=None, ores=ORES):
                     if actual not in FLOOR and not actual.endswith('_ore'):
                         stop('unsupported_floor', [nx, ny - 1, nz], actual)
 
-            # Clear the line of sight first. Support a solid toe over a void before digging it.
+            # Clear upper blocks first, then lower blocks. Support a solid toe over a void before digging it.
             seal_before_toe = needs_floor and column[ny] not in AIR
+            cleared_falling = False
             for h in range(y + 1, ny - 1, -1):
                 pos = [nx, h, nz]
                 block = column[h]
@@ -240,10 +242,56 @@ async def excavate(game, name, args, *, protect=None, ores=ORES):
                     continue
                 if block in ('water', 'lava', 'bedrock'):
                     stop('blocked_cut', pos, block)
+                if block in FALLING_BLOCKS:
+                    cleared_falling = True
                 if seal_before_toe and h == ny:
                     await seal()
-                dug += await cut_block(game, pos, block, clear_falling=protect is not None, landing_y=y)
-            if protect and not seal_before_toe:
+                cut_count = await cut_block(game, pos, block, clear_falling=protect is not None, landing_y=y)
+                dug += cut_count
+                if cut_count > 1:
+                    cleared_falling = True
+            # Check for falling blocks (gravel/sand) collapsing from above; loop-dig top-to-bottom until settled.
+            ceiling = (await game._post('/get_block', pos=[nx, y + 2, nz]))['name']
+            if ceiling in FALLING_BLOCKS:
+                cleared_falling = True
+            if cleared_falling:
+                settled_clean = False
+                for _ in range(12):
+                    dug_falling = False
+                    for h in range(y + 1, ny - 1, -1):
+                        cur_name = (await game._post('/get_block', pos=[nx, h, nz]))['name']
+                        if cur_name in ('water', 'lava', 'bedrock'):
+                            stop('blocked_cut', [nx, h, nz], cur_name)
+                        if cur_name in FALLING_BLOCKS:
+                            await check_cut_liquids(game, [nx, h, nz])
+                            await game._post('/dig', pos=[nx, h, nz], collection_target=cur_name, collect=False)
+                            dug += 1
+                            dug_falling = True
+                            settled_clean = False
+                    if dug_falling:
+                        await asyncio.sleep(0.35)
+                        continue
+                    ceiling = (await game._post('/get_block', pos=[nx, y + 2, nz]))['name']
+                    if ceiling in ('water', 'lava'):
+                        break
+                    if ceiling in FALLING_BLOCKS:
+                        if settled_clean:
+                            await check_cut_liquids(game, [nx, y + 2, nz])
+                            await game._post('/dig', pos=[nx, y + 2, nz], collection_target=ceiling, collect=False)
+                            dug += 1
+                            settled_clean = False
+                        else:
+                            settled_clean = True
+                        await asyncio.sleep(0.35)
+                        continue
+                    if settled_clean:
+                        break
+                    settled_clean = True
+                    await asyncio.sleep(0.35)
+                else:
+                    stop('blocked_cut', [nx, ny, nz], 'gravel')
+                column['_cleared_falling'] = True
+            if protect and (not seal_before_toe or cleared_falling):
                 await seal()
             dest = [nx, ny, nz]
             move = await game._post('/move_to', pos=dest, range=0)

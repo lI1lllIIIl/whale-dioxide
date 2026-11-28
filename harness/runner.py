@@ -411,6 +411,20 @@ async def _run(options, payload, runtime, handoffs):
                                                entry_payload=payload)
     sessions, seen = runtime.sessions, runtime.seen
     switches, global_progress = runtime.switches, runtime.global_progress
+    consecutive_failures = []
+    _META_TOOLS = {'switch_mode', 'read_skill', 'observe', 'activate_think'}
+
+    def _build_stuck_hint():
+        if len(consecutive_failures) < 3:
+            return None
+        return {
+            'consecutive_failures': len(consecutive_failures),
+            'recent_failures': consecutive_failures[-4:],
+            'hint': (
+                'Repeated tool failures detected. Do NOT repeat the same failing action or skill here; '
+                'diagnose why it failed and try a different approach, direction, or position to get unstuck.'
+            ),
+        }
     for turn in range(runtime.turns, options.max_turns):
         await checkpoint()
         mode = machine.mode
@@ -436,6 +450,22 @@ async def _run(options, payload, runtime, handoffs):
         await checkpoint()
         history_turns = config.history_turns if config.history_turns is not None else options.history_turns
         retained = [compact_turn(batch, fresh_observation=bool(config.observe)) for batch in session.history[-history_turns:]]
+        if mode == Mode.TASK and len(retained) > 1:
+            def _is_switch_only_batch(batch):
+                calls = [
+                    (tc.get('function') or {}).get('name')
+                    for m in batch if m.get('role') == 'assistant'
+                    for tc in (m.get('tool_calls') or [])
+                ]
+                return bool(calls) and all(name == 'switch_mode' for name in calls)
+
+            collapsed = []
+            for batch in retained:
+                if _is_switch_only_batch(batch) and collapsed and _is_switch_only_batch(collapsed[-1]):
+                    collapsed[-1] = batch
+                else:
+                    collapsed.append(batch)
+            retained = collapsed
         context_reserve = options.context_reserve_chars if mode != Mode.INTERRUPT else 0
         skill_messages = []
         if session.loaded_skills:
@@ -447,10 +477,14 @@ async def _run(options, payload, runtime, handoffs):
             if handoffs and handoffs.frame: observation['interrupt'] = clean(handoffs.active_context())
             if global_progress is not None: observation['global_progress'] = clean(global_progress)
             if facts: observation['memory'] = facts
+            stuck_hint = _build_stuck_hint()
+            if stuck_hint and mode != Mode.INTERRUPT:
+                observation['stuck_hint'] = stuck_hint
             fresh = [] if not observation else [{'role': 'user', 'content': json.dumps(observation, ensure_ascii=False, separators=(',', ':'))}]
             while True:
-                messages = [{'role': 'system', 'content': config.prompt}, *session.initial, *skill_messages,
-                            *[m for batch in retained for m in batch], *session.pending, *fresh]
+                messages = [{'role': 'system', 'content': config.prompt},
+                            *[m for batch in retained for m in batch],
+                            *session.initial, *skill_messages, *session.pending, *fresh]
                 if (options.max_context_chars is None or
                         len(json.dumps({'messages': messages, 'tools': tools}, ensure_ascii=False))
                         <= options.max_context_chars - context_reserve):
@@ -519,6 +553,9 @@ async def _run(options, payload, runtime, handoffs):
                 obs_slim['interrupt'] = clean(handoffs.active_context())
             if global_progress is not None:
                 obs_slim['global_progress'] = clean(global_progress)
+            stuck_hint = _build_stuck_hint()
+            if stuck_hint and mode != Mode.INTERRUPT:
+                obs_slim['stuck_hint'] = stuck_hint
             fresh_slim = [] if not obs_slim else [{'role': 'user', 'content': json.dumps(obs_slim, ensure_ascii=False, separators=(',', ':'))}]
 
             candidates_msgs = [
@@ -535,7 +572,7 @@ async def _run(options, payload, runtime, handoffs):
             raise HarnessError('context_budget', 'Mode entry and observation exceed context budget')
         # Formatting and model wrappers preserve message order. Keep the
         # whole-turn boundaries for fitting the final, rendered request.
-        history = (1 + len(session.initial) + len(skill_messages), tuple(map(len, retained)))
+        history = (1, tuple(map(len, retained)))
         if saved:
             messages, tools = copy.deepcopy(saved['messages']), copy.deepcopy(saved['tools'])
             history = saved.get('history', (0, ()))
@@ -789,6 +826,16 @@ async def _run(options, payload, runtime, handoffs):
             if binding:
                 result['_coordinate_dimension'] = binding['dimension']
             session.memory.record(result, args if 'args' in locals() else None)
+            tname = result.get('tool')
+            if tname and tname not in _META_TOOLS:
+                inner_res = (result.get('data') or {}).get('result') if isinstance(result.get('data'), dict) else None
+                failed = result.get('status') == 'failed' or (isinstance(inner_res, dict) and inner_res.get('ok') is False)
+                if failed:
+                    err_obj = result.get('error') if isinstance(result.get('error'), dict) else {}
+                    err_code = err_obj.get('code') or (inner_res.get('code') if isinstance(inner_res, dict) else None) or result.get('status')
+                    consecutive_failures.append({'tool': tname, 'code': err_code})
+                elif result.get('status') == 'succeeded':
+                    consecutive_failures.clear()
             history_result = result
             if mode == Mode.THINKING and result['tool'] == 'read_skill' and result['status'] == 'succeeded':
                 guide = result['data']['result']

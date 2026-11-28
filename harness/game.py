@@ -118,14 +118,21 @@ class GameClient:
             await asyncio.sleep(.5)
 
     async def _observe(self):
-        status = await self._request('GET', '/status')
-        if status.get('alive') is False:
-            status = await self._ready()
-        inventory = await self._request('GET', '/inventory')
-        scan = await self._post('/get_entities', radius=32)
-        entities = scan['entities']
-        blocks = await self._post('/find_blocks', radius=NEARBY_BLOCKS_RADIUS)
-        local_map = await self._read_local_map(status['pos'])
+        for attempt in range(5):
+            try:
+                status = await self._request('GET', '/status')
+                if status.get('alive') is False or status.get('ready') is False:
+                    status = await self._ready()
+                inventory = await self._request('GET', '/inventory')
+                scan = await self._post('/get_entities', radius=32)
+                entities = scan['entities']
+                blocks = await self._post('/find_blocks', radius=NEARBY_BLOCKS_RADIUS)
+                local_map = await self._read_local_map(status['pos'])
+                break
+            except HarnessError as error:
+                if error.code != 'not_ready' or attempt == 4:
+                    raise
+                await self._ready()
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
                 'inventory_items': inventory['items'],
@@ -196,17 +203,33 @@ class GameClient:
             if next_cursor <= cursor:
                 raise TransportError('game_transport', 'Invalid event pagination cursor')
             cursor = next_cursor
-        status = await self._request('GET', '/status')
-        inventory = inventory_counts(await self._request('GET', '/inventory'))
-        try:
-            result = await self._post('/advancements', status='completed', include_recipes=False)
-            advancements_ready = result.get('ready', True)
-            advancements = result['advancements'] if advancements_ready else []
-        except HarnessError as error:
-            if error.code != 'not_ready':
-                raise
-            advancements = []
-            advancements_ready = False
+        for attempt in range(5):
+            try:
+                status = await self._request('GET', '/status')
+                if status.get('alive') is False or status.get('ready') is False:
+                    status = await self._ready()
+                inventory = inventory_counts(await self._request('GET', '/inventory'))
+                break
+            except HarnessError as error:
+                if error.code != 'not_ready' or attempt == 4:
+                    raise
+                await self._ready()
+        advancements = []
+        advancements_ready = False
+        adv_deadline = time.monotonic() + min(10.0, float(self.timeout))
+        while True:
+            try:
+                result = await self._post('/advancements', status='completed', include_recipes=False)
+                advancements_ready = result.get('ready', True)
+                advancements = result['advancements'] if advancements_ready else []
+            except HarnessError as error:
+                if error.code != 'not_ready':
+                    raise
+                advancements = []
+                advancements_ready = False
+            if advancements_ready or time.monotonic() >= adv_deadline:
+                break
+            await asyncio.sleep(0.5)
         progress = tracker.update(status, inventory, events, advancements, baseline=baseline, finalize=finalize,
                                   advancements_ready=advancements_ready)
         tracker.cursor = cursor

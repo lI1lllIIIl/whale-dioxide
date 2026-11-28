@@ -183,7 +183,8 @@ def update_group(policy, optimizer, episodes, settings, deadline=None, algorithm
                                 ref_kl += float((delta.exp()-1-delta).sum())*metric_weight
                     loss = sum(losses)
                     if not torch.isfinite(loss): raise ValueError('Nonfinite RL loss')
-                    loss.backward()
+                    if loss.requires_grad:
+                        loss.backward()
                     del loss, losses, statistics, new, values, actor, actor_loss, critic_loss
                 check_budget()
                 if not all(math.isfinite(v) for v in [actor_total, critic_total, approx_kl, ref_kl, clip_fraction]):

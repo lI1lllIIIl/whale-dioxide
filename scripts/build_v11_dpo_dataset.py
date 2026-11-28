@@ -45,6 +45,15 @@ PRIMITIVE_RELAPSE_TOOLS = {
     'dig_block', 'dig_staircase', 'dig_tunnel', 'smelt',
 }
 INFRA_CODES = {'interrupted', 'not_ready', 'wrong_server', 'backend_unavailable', 'timeout', 'not_connected'}
+# Only errors observable from live obs BEFORE calling the skill justify rejecting a 1st-attempt skill call.
+PRE_OBSERVABLE_TASK_ERRS = {
+    'need_iron_pickaxe',
+    'need_raw_iron_or_ingots',
+    'missing_wooden_pickaxe',
+    'underground_no_trees',
+    'no_food_animal_in_observation',
+    'invalid_arguments',
+}
 TOXIC_SUBSTRINGS = (
     'shear', '1 diamond', 'diamond_block', 'open-air', 'y=7 ', 'y=7,', '}->', 'clear lungs',
     'enriched veins', 'raw diamond',
@@ -80,15 +89,62 @@ def clean_message(msg: dict) -> dict:
     return m
 
 
+def _is_mode_entry_msg(m: dict) -> bool:
+    if m.get('role') != 'user':
+        return False
+    c = m.get('content')
+    if not isinstance(c, str) or '"mode_entry"' not in c:
+        return False
+    try:
+        obj = json.loads(c)
+        return isinstance(obj, dict) and obj.get('kind') == 'mode_entry'
+    except Exception:
+        return False
+
+
+def _is_historical_or_switch_tool(m: dict) -> bool:
+    c = str(m.get('content') or '')
+    if m.get('role') == 'user' and '"historical_mode_entry"' in c:
+        return True
+    if m.get('role') == 'tool' and '"tool":"switch_mode"' in c.replace(' ', ''):
+        return True
+    return False
+
+
 def trim_history(msgs: list[dict], sys_prompt: str, max_tail: int = 8) -> list[dict]:
     out = [clean_message(m) for m in msgs]
     if out and out[0].get('role') == 'system':
         out[0]['content'] = sys_prompt
-    if len(out) > max_tail + 1:
-        out = [out[0]] + out[-max_tail:]
-    while len(out) > 1 and out[1].get('role') == 'tool':
-        out.pop(1)
-    return out
+    if len(out) <= 1:
+        return out
+    sys_msg = out[0]
+    body = out[1:]
+    # Preserve active mode_entry chronologically: AFTER prior-task historical_mode_entry / switch_mode
+    # turns, and BEFORE any current-task actions + latest observation.
+    mode_entries = [m for m in body if _is_mode_entry_msg(m)]
+    active_entry = mode_entries[-1] if mode_entries else None
+    rest = [m for m in body if not _is_mode_entry_msg(m)]
+    if active_entry is not None and rest:
+        split_idx = 0
+        for idx, m in enumerate(rest):
+            if _is_historical_or_switch_tool(m):
+                split_idx = idx + 1
+        old_hist = rest[:split_idx]
+        cur_turn = rest[split_idx:]
+        if not cur_turn:
+            cur_turn = [rest[-1]]
+            old_hist = rest[:-1]
+        budget = max(0, max_tail - 1 - len(cur_turn))
+        if len(old_hist) > budget:
+            old_hist = old_hist[-budget:] if budget > 0 else []
+        while old_hist and old_hist[0].get('role') == 'tool':
+            old_hist.pop(0)
+        return [sys_msg, *old_hist, active_entry, *cur_turn]
+    if len(body) > max_tail:
+        body = body[-max_tail:]
+    while body and body[0].get('role') == 'tool':
+        body.pop(0)
+    return [sys_msg, *body]
 
 
 def last_obs_state(msgs: list[dict]) -> dict | None:
@@ -216,27 +272,42 @@ def deterministic_thinking_chosen(obs: dict) -> dict:
     }
 
 
-def deterministic_task_chosen(obs: dict, rejected_fn: str, err_code: str | None) -> dict:
+def _phase_skill_for_obs(obs: dict, err_code: str | None = None) -> tuple[str, dict]:
+    hp = float(obs.get('health', 20))
+    hostiles = nearby_hostile_count(obs, 10.0)
+    is_day = bool(obs.get('is_day', True))
+    armor_pts = int(obs.get('armor_points', 0))
+    inv = obs.get('inventory') or {}
+    y = float((obs.get('position') or {}).get('y', 64))
+    if hp <= 11 or (hostiles > 0 and err_code in ('hostile_or_low_health', 'night_hostile_danger')):
+        return 'skill_escape_and_heal', {'min_safe_distance': 16}
+    if not is_day and y >= 56 and armor_pts == 0 and hostiles > 0:
+        return 'skill_safe_camp', {}
+    iron_picks = int(inv.get('iron_pickaxe', 0)) + int(inv.get('diamond_pickaxe', 0))
+    stone_picks = int(inv.get('stone_pickaxe', 0))
+    wood_picks = int(inv.get('wooden_pickaxe', 0))
+    if iron_picks >= 1:
+        return 'skill_mine_diamond_boots', {'target_y': -54, 'max_segments': 36}
+    if stone_picks >= 1 or int(inv.get('raw_iron', 0)) + int(inv.get('iron_ingot', 0)) >= 3 or y < 48:
+        return 'skill_smelt_iron_gear', {'target_ingots': 12}
+    if wood_picks >= 1:
+        return 'skill_stone_age', {'target_cobblestone': 16}
+    if y >= 48:
+        return 'skill_gather_wood_and_tools', {'target_logs': 6}
+    return 'switch_mode', {'mode': 'thinking', 'payload': None}
+
+
+def deterministic_task_chosen(obs: dict, rejected_fn: str, err_code: str | None, category: str | None = None) -> dict:
     hp = float(obs.get('health', 20))
     hostiles = nearby_hostile_count(obs, 10.0)
     if hp <= 11 or (hostiles > 0 and err_code in ('hostile_or_low_health', 'night_hostile_danger')):
         fn, args = 'skill_escape_and_heal', {'min_safe_distance': 16}
-    elif rejected_fn in PRIMITIVE_RELAPSE_TOOLS:
-        inv = obs.get('inventory') or {}
-        y = float((obs.get('position') or {}).get('y', 64))
-        iron_picks = int(inv.get('iron_pickaxe', 0)) + int(inv.get('diamond_pickaxe', 0))
-        stone_picks = int(inv.get('stone_pickaxe', 0))
-        wood_picks = int(inv.get('wooden_pickaxe', 0))
-        if iron_picks >= 1:
-            fn, args = 'skill_mine_diamond_boots', {'target_y': -54, 'max_segments': 36}
-        elif stone_picks >= 1 or int(inv.get('raw_iron', 0)) + int(inv.get('iron_ingot', 0)) >= 3 or y < 48:
-            fn, args = 'skill_smelt_iron_gear', {'target_ingots': 12}
-        elif wood_picks >= 1:
-            fn, args = 'skill_stone_age', {'target_cobblestone': 16}
-        elif y >= 48:
-            fn, args = 'skill_gather_wood_and_tools', {'target_logs': 6}
-        else:
-            fn, args = 'switch_mode', {'mode': 'thinking', 'payload': None}
+    elif (
+        rejected_fn in PRIMITIVE_RELAPSE_TOOLS
+        or rejected_fn == 'switch_mode'
+        or category in ('task_primitive_relapse', 'task_hallucinated_tool', 'task_zero_action_bounce')
+    ):
+        fn, args = _phase_skill_for_obs(obs, err_code)
     else:
         fn, args = 'switch_mode', {'mode': 'thinking', 'payload': None}
     return {
@@ -359,6 +430,8 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
     last_th_decision = None
     last_tk_fail_streak = (None, 0)
     last_tk_decision = None
+    acted_in_task_visit = False
+    active_task_subgoal = ''
     seq = 0
 
     for line in ev_path.open(errors='replace'):
@@ -368,7 +441,21 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
             continue
         ev = d.get('type')
         data = d.get('data') or {}
-        if ev == 'harness_model_request':
+        if ev == 'harness_transition':
+            if data.get('to') == 'task':
+                acted_in_task_visit = False
+                last_tk_fail_streak = (None, 0)
+                pl = data.get('payload')
+                if isinstance(pl, str):
+                    try:
+                        pl = json.loads(pl)
+                    except Exception:
+                        pass
+                active_task_subgoal = (
+                    (str(pl.get('subgoal') or '') + ' ' + str(pl.get('next_action') or '')).lower()
+                    if isinstance(pl, dict) else str(pl or '').lower()
+                )
+        elif ev == 'harness_model_request':
             m = data.get('mode')
             if m in ('thinking', 'task'):
                 last_req[m] = data.get('messages') or []
@@ -460,17 +547,30 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
                 if fn in PRIMITIVE_RELAPSE_TOOLS:
                     rec['category'] = 'task_primitive_relapse'
                     tk_cands.append(rec)
+                    acted_in_task_visit = True
                     last_tk_decision = None
-                elif fn not in CLEAN_SKILLS and fn != 'switch_mode':
+                elif fn == 'switch_mode':
+                    if not acted_in_task_visit and parsed_args.get('mode') == 'thinking':
+                        # Reverse contrast pair: ONLY when Thinking explicitly asked for the exact phase skill
+                        # and live obs satisfies its prerequisites (zero subgoal contradiction).
+                        cand_fn, _ = _phase_skill_for_obs(obs)
+                        if cand_fn in CLEAN_SKILLS and cand_fn in active_task_subgoal:
+                            rec['category'] = 'task_zero_action_bounce'
+                            tk_cands.append(rec)
+                    last_tk_decision = None
+                elif fn not in CLEAN_SKILLS:
                     rec['category'] = 'task_hallucinated_tool'
                     tk_cands.append(rec)
+                    acted_in_task_visit = True
                     last_tk_decision = None
                 else:
+                    acted_in_task_visit = True
                     last_tk_decision = rec
         elif ev in ('game_tool_result', 'harness_tool_result'):
-            tool_nm = data.get('tool')
-            status = data.get('status')
-            err = data.get('error') or {}
+            res_obj = data.get('result') if ev == 'harness_tool_result' and isinstance(data.get('result'), dict) else data
+            tool_nm = res_obj.get('tool')
+            status = res_obj.get('status')
+            err = res_obj.get('error') or {}
             code = str(err.get('code') or '')
             if last_tk_decision is not None and tool_nm == last_tk_decision['fn']:
                 if status == 'failed' and code and code not in INFRA_CODES:
@@ -479,8 +579,12 @@ def extract_from_events(ev_path: Path, think_sys: str, task_sys: str, allowed_ta
                     streak = streak + 1 if prev_fn == fn else 1
                     last_tk_fail_streak = (fn, streak)
                     last_tk_decision['err_code'] = code
-                    last_tk_decision['category'] = 'task_repeat_fail_loop' if streak >= 2 else f'task_err_{code}'
-                    tk_cands.append(last_tk_decision)
+                    if streak >= 2:
+                        last_tk_decision['category'] = 'task_repeat_fail_loop'
+                        tk_cands.append(last_tk_decision)
+                    elif code in PRE_OBSERVABLE_TASK_ERRS:
+                        last_tk_decision['category'] = f'task_err_{code}'
+                        tk_cands.append(last_tk_decision)
                     if last_th_decision is not None and code in ('need_iron_pickaxe', 'underground_no_trees', 'missing_wooden_pickaxe', 'night_hostile_danger'):
                         last_th_decision['category'] = f'thinking_downstream_{code}'
                         th_cands.append(last_th_decision)
@@ -525,6 +629,10 @@ def main():
         th_all, tk_all = [], []
         for d in dirs:
             for ev_path in sorted(d.rglob('events.jsonl')):
+                # Skip PPO truncated learning-prefix copies (prevents duplicate trajectories & train/valid leak)
+                # and skip prompt-less v8 iron_pickaxe restore worlds.
+                if 'learning-prefix' in ev_path.parts or ev_path.parent.name.startswith('iron_p-'):
+                    continue
                 th, tk = extract_from_events(ev_path, think_sys, task_sys, allowed_task_props, f'{tag_prefix}_{d.name}')
                 th_all.extend(th)
                 tk_all.extend(tk)
@@ -588,7 +696,7 @@ def main():
 
     final_tk = []
     for item in sel_tk:
-        chosen_msg = deterministic_task_chosen(item['obs'], item['fn'], item['err_code'])
+        chosen_msg = deterministic_task_chosen(item['obs'], item['fn'], item['err_code'], item['category'])
         tc = chosen_msg['tool_calls'][0]['function']
         assert tc['name'] in CLEAN_SKILLS or tc['name'] == 'switch_mode'
         allowed = allowed_task_props.get(tc['name'])
@@ -604,6 +712,27 @@ def main():
             'chosen': [chosen_msg],
             'rejected': item['rejected'],
         })
+    # Balance chosen skills (no single skill >45% of non-switch_mode pairs, and switch_mode <=35% overall).
+    sw_rows = [r for r in final_tk if r['chosen'][0]['tool_calls'][0]['function']['name'] == 'switch_mode']
+    sk_rows = [r for r in final_tk if r['chosen'][0]['tool_calls'][0]['function']['name'] != 'switch_mode']
+    rng.shuffle(sk_rows)
+    by_skill = Counter()
+    balanced_sk = []
+    skill_cap = max(35, int(args.target_per_role * 0.25))
+    for r in sk_rows:
+        sk = r['chosen'][0]['tool_calls'][0]['function']['name']
+        if by_skill[sk] >= skill_cap:
+            continue
+        by_skill[sk] += 1
+        balanced_sk.append(r)
+    sk_rows = balanced_sk
+    if sk_rows:
+        max_sw = max(1, int(len(sk_rows) * 0.35 / 0.65))
+        if len(sw_rows) > max_sw:
+            rng.shuffle(sw_rows)
+            sw_rows = sw_rows[:max_sw]
+        final_tk = sk_rows + sw_rows
+        rng.shuffle(final_tk)
 
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / 'v11_tools.json').write_text(TOOLS_PATH.read_text())
