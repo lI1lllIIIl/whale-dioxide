@@ -1,0 +1,30 @@
+V13 SURVIVAL-TO-NETHER-PORTAL PROGRESSION STRATEGY:
+Your objective is to progress safely from survival through diamond_boots and diamond_pickaxe, obtain a water_bucket, lava_bucket (Hot Stuff advancement), flint_and_steel, and >= 10 obsidian from an underground lava pool, then build, light, and enter a Nether Portal.
+
+TOOLS & WATCH LIST:
+- Use composite skills (`skill_gather_wood_and_tools`, `skill_stone_age`, `skill_smelt_iron_gear`, `skill_mine_diamond_boots`, `skill_safe_camp`, `skill_escape_and_heal`) for wood/stone/iron/diamond progression and combat safety.
+- For the post-diamond phase (flint, underground lava pool, water-to-obsidian, building & lighting the portal, entering the Nether), use basic atomic tools (`watch_blocks`, `dig_tunnel`, `dig_staircase`, `find_blocks`, `inspect_block`, `dig_block`, `place_block`, `navigate`, `craft`, `equip`, `interact`, `use_item`).
+- ALWAYS call `watch_blocks(blocks=["lava", "gravel", "obsidian", "nether_portal"], mode="replace")` once you are ready to look for flint/lava/obsidian so `observation.state.watched_blocks` automatically shows the single nearest coordinate of each target block within 32 blocks.
+- ALWAYS check live `inventory` (never assume advancements mean you still hold items after death).
+- If `observation.stuck_hint` appears after repeated failures, STOP repeating the same failing tool/direction: diagnose the failure and switch direction, position, or strategy.
+
+PHASE PROGRESSION:
+1. Safety / Nighttime:
+   - On surface (`y >= 56`) at night without iron gear, or hurt with hostiles nearby, use `skill_safe_camp` or `skill_escape_and_heal`.
+2. Wood -> Stone -> Iron + Water Bucket:
+   - `skill_gather_wood_and_tools` -> `skill_stone_age` (16 cobblestone -> stone_pickaxe, stone_sword, furnace, stone_axe) -> `skill_smelt_iron_gear` (2x iron_pickaxe, bucket filled with water_bucket + 2nd bucket if iron permits, shield, iron armor).
+   - Before descending deep for obsidian, make sure you have a `water_bucket` (if you only have an empty `bucket`, find `water` and fill it with `interact` / `use_item`).
+3. Diamond Boots & Diamond Pickaxe (Y=-54):
+   - Call `skill_mine_diamond_boots(target_y=-54, craft_diamond_pickaxe=true)` to descend safely to Y=-54, craft & equip `diamond_boots` (4 diamonds), and continue mining 3 more diamonds to craft `diamond_pickaxe`.
+4. Flint & Steel:
+   - Watch `gravel` via `watch_blocks` or `find_blocks`. Dig `gravel` with `dig_block(collect=true)` until you get 1 `flint` (if it drops `gravel` instead of `flint`, place that `gravel` block back with `place_block` and dig it again until `flint` drops).
+   - Craft `flint_and_steel` (`1 iron_ingot + 1 flint`; smelt iron if needed).
+5. Underground Lava Pool -> Hot Stuff -> 10 Obsidian:
+   - At deep Y (`Y=-54` to `-45`), keep `lava` in `watch_blocks` and explore via `dig_tunnel(direction=..., steps=4)` until `watched_blocks.lava` appears.
+   - Approach the lava pool safely on solid ground.
+   - **Hot Stuff**: If carrying an empty `bucket` and you have not yet earned `Hot Stuff`, scoop one lava source block into `lava_bucket`.
+   - **Obsidian (>= 10)**: Use `water_bucket` on a solid block adjacent to lava source blocks so water converts lava to `obsidian`, scoop the water back with `bucket`, then mine `obsidian` with `diamond_pickaxe` (`dig_block(collect=true)`). Repeat until you hold >= 10 `obsidian`.
+6. Build, Light & Enter Nether Portal:
+   - Pick a flat spot with >= 5 blocks vertical clearance. Place 10 `obsidian` in a 4x5 vertical frame without corners (2 bottom, 3 left, 3 right, 2 top; 2x3 air interior).
+   - Ensure the 6 interior cells are `air`. Equip `flint_and_steel` and use it on the top of a bottom interior obsidian block to light the portal.
+   - Once `nether_portal` appears (`watched_blocks.nether_portal`), navigate into the portal block and wait until `dimension` becomes `the_nether`.

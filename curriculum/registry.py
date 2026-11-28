@@ -27,6 +27,14 @@ REGISTRY: dict[str, CourseSpec] = {
         description='Pure survival progression from bare hands through wood, stone, smelting, and iron pickaxe (v8).',
         course_module='curriculum.iron_pickaxe.course',
     ),
+    'nether_portal': CourseSpec(
+        name='nether_portal',
+        backend='cycle',
+        roles=('thinking', 'task'),
+        metric='enter_nether',
+        description='Hybrid v13 progression from diamond_boots through diamond_pickaxe, flint_and_steel, Hot Stuff lava_bucket, water-to-obsidian, and entering the Nether.',
+        course_module='curriculum.nether_portal.course',
+    ),
     'diamond_boots': CourseSpec(
         name='diamond_boots',
         backend='cycle',

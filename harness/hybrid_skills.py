@@ -26,7 +26,7 @@ VALUABLE_DROP_ITEMS = frozenset((
 JUNK_DROP_PRIORITY = (
     'rotten_flesh', 'wheat_seeds', 'melon_seeds', 'pumpkin_seeds', 'beetroot_seeds',
     'short_grass', 'tall_grass', 'fern', 'large_fern', 'dandelion', 'poppy', 'azure_bluet',
-    'oxeye_daisy', 'spider_eye', 'bone', 'string', 'gravel', 'flint', 'diorite', 'granite',
+    'oxeye_daisy', 'spider_eye', 'bone', 'string', 'diorite', 'granite',
     'andesite', 'tuff', 'dirt', 'cobbled_deepslate', 'raw_copper',
 )
 COVER_BLOCK_ITEMS = (
@@ -136,9 +136,31 @@ HYBRID_TOOLS = [
             'properties': {
                 'target_y': {'type': 'integer', 'minimum': -58, 'maximum': -32, 'description': 'Target deep mining Y level (default -54).'},
                 'max_segments': {'type': 'integer', 'minimum': 1, 'maximum': 40, 'description': 'Max bounded mining segments (default 24).'},
+                'craft_diamond_pickaxe': {'type': 'boolean', 'description': 'If true, continue mining after diamond_boots until diamond_pickaxe (3 more diamonds) is also crafted.'},
             },
             'required': [],
             'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'watch_blocks',
+        'description': (
+            'Add, replace, or remove block names in the observation watch list (e.g. ["lava", "gravel", "obsidian", "nether_portal"]). '
+            'Whenever watched blocks are within 32 blocks, observation.state.watched_blocks reports one nearest coordinate per watched block type. '
+            'Pass blocks=[] with mode="replace" to clear.'
+        ),
+        'parameters': {
+            'type': 'object',
+            'additionalProperties': False,
+            'required': ['blocks'],
+            'properties': {
+                'blocks': {
+                    'type': 'array',
+                    'items': {'type': 'string', 'minLength': 1, 'maxLength': 64},
+                    'maxItems': 8,
+                },
+                'mode': {'type': 'string', 'enum': ['replace', 'add', 'remove']},
+            },
         },
     },
 ]
@@ -1281,6 +1303,42 @@ class HybridSkillExecutor:
                 return True
         return int(ctx.inventory().get('lava_bucket', 0)) > 0
 
+    async def _try_scoop_water_bucket(self, ctx, *, radius=16):
+        """If carrying an empty bucket and no water_bucket yet, safely scoop a nearby water source."""
+        inv = ctx.inventory()
+        if int(inv.get('bucket', 0)) <= 0 or int(inv.get('water_bucket', 0)) > 0:
+            return False
+        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 10.0:
+            return False
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 12}, record_step=False)
+        if not (ok and isinstance(found, list)):
+            return False
+        candidates = []
+        for entry in found:
+            if not isinstance(entry, dict) or not isinstance(entry.get('position'), dict):
+                continue
+            props = entry.get('properties') or {}
+            level = props.get('level')
+            if level is not None and str(level) != '0':
+                continue
+            pos = entry['position']
+            if abs(float(pos.get('y', cur_y)) - cur_y) > 4.0:
+                continue
+            candidates.append((_dist3d(cur, pos), pos))
+        for _, pos in sorted(candidates, key=lambda x: x[0])[:3]:
+            if self._nearest_hostile_dist(ctx) <= 6.5:
+                break
+            i_ok, _, _ = await self._substep(ctx, 'interact_with_item', {
+                'position': {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])},
+                'item': 'bucket',
+            })
+            await self._refresh_obs(ctx)
+            if i_ok and int(ctx.inventory().get('water_bucket', 0)) > 0:
+                return True
+        return int(ctx.inventory().get('water_bucket', 0)) > 0
+
     async def _scan_surface_food_target(self, ctx, *, skip_positions=None, skip_entity_ids=None):
         """Find nearest eligible surface food target: hay_block, food animal, sweet_berry_bush, or dropped food."""
         skip_positions = skip_positions or set()
@@ -2378,6 +2436,8 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
         if int(ctx.inventory().get('bucket', 0)) > 0 and int(ctx.inventory().get('lava_bucket', 0)) <= 0:
             lava_scooped = await self._try_scoop_lava_bucket(ctx, radius=16)
+        if int(ctx.inventory().get('bucket', 0)) > 0 and int(ctx.inventory().get('water_bucket', 0)) <= 0:
+            await self._try_scoop_water_bucket(ctx, radius=16)
 
         # 3) shield (1 iron + 6 planks) -> equip off-hand
         if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and int(ctx.inventory().get('iron_ingot', 0)) >= 1:
@@ -2438,6 +2498,15 @@ class HybridSkillExecutor:
                     if c_ok:
                         crafted.append('iron_sword')
                         await self._refresh_obs(ctx)
+
+        total_buckets = sum(int(ctx.inventory().get(b, 0)) for b in ('bucket', 'lava_bucket', 'water_bucket'))
+        if has_iron_pick_now and total_buckets < 2 and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+            c_ok, _ = await self._safe_craft(ctx, 'bucket', 1)
+            if c_ok:
+                crafted.append('bucket')
+                await self._refresh_obs(ctx)
+                if int(ctx.inventory().get('water_bucket', 0)) <= 0:
+                    await self._try_scoop_water_bucket(ctx, radius=16)
 
         await self._maintain_and_place_torch(ctx, min_spacing=9)
         await self._reclaim_nearby_crafting_table(ctx)
@@ -2563,14 +2632,22 @@ class HybridSkillExecutor:
     async def _run_mine_diamond_boots(self, ctx, args):
         target_y = int(args.get('target_y', -54))
         max_segments = int(args.get('max_segments', 36))
+        want_pick = bool(args.get('craft_diamond_pickaxe', False))
 
-        # 1) Already done or already holding 4 diamonds -> craft & equip immediately!
+        def _goal_met():
+            has_boots = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+            has_dpick = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+            return has_boots and (has_dpick or not want_pick)
+
+        # 1) Already done or already holding enough diamonds -> craft & equip immediately!
         if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
             await self._craft_and_equip_diamond_boots(ctx)
-            return True, {'diamond_boots': True, 'already_owned': True}
-        if int(ctx.inventory().get('diamond', 0)) >= 4:
+            if _goal_met():
+                return True, {'diamond_boots': True, 'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'), 'already_owned': True}
+        elif int(ctx.inventory().get('diamond', 0)) >= 4:
             done = await self._craft_and_equip_diamond_boots(ctx)
-            return done, {'diamond_boots': done, 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
+            if done and _goal_met():
+                return True, {'diamond_boots': True, 'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'), 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
 
         # 2) Strictly require iron_pickaxe (or better); if holding raw_iron >= 3 on-site, smelt & craft a fresh iron_pickaxe!
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
@@ -2662,7 +2739,7 @@ class HybridSkillExecutor:
                 await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
             ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
                 'target_y': target_y,
-                'target_diamonds': 4,
+                'target_diamonds': 3 if (_has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots') and want_pick) else 4,
                 'max_steps': 12,
                 'direction': cur_dir,
                 'segment': seg,
@@ -2677,15 +2754,18 @@ class HybridSkillExecutor:
             segments_done += 1
             await self._refresh_obs(ctx)
 
-            if int(ctx.inventory().get('diamond', 0)) >= 4:
+            has_boots_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+            if (not has_boots_now and int(ctx.inventory().get('diamond', 0)) >= 4) or (has_boots_now and want_pick and int(ctx.inventory().get('diamond', 0)) >= 3):
                 crafted = await self._craft_and_equip_diamond_boots(ctx)
-                return crafted, {
-                    'diamond_boots': crafted,
-                    'diamonds': int(ctx.inventory().get('diamond', 0)),
-                    'segments': segments_done,
-                    'lava_scooped': lava_scooped,
-                    'position': ctx.obs.get('position'),
-                }
+                if crafted and _goal_met():
+                    return True, {
+                        'diamond_boots': True,
+                        'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'),
+                        'diamonds': int(ctx.inventory().get('diamond', 0)),
+                        'segments': segments_done,
+                        'lava_scooped': lava_scooped,
+                        'position': ctx.obs.get('position'),
+                    }
 
             if ok and isinstance(res, dict):
                 consecutive_blocked = 0
@@ -2730,10 +2810,12 @@ class HybridSkillExecutor:
                 stop_reason = code or 'mining_stopped'
                 break
 
-        if int(ctx.inventory().get('diamond', 0)) >= 4:
+        has_boots_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+        if (not has_boots_now and int(ctx.inventory().get('diamond', 0)) >= 4) or (has_boots_now and want_pick and int(ctx.inventory().get('diamond', 0)) >= 3):
             crafted = await self._craft_and_equip_diamond_boots(ctx)
-            return crafted, {
+            return (crafted and _goal_met()), {
                 'diamond_boots': crafted,
+                'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'),
                 'diamonds': int(ctx.inventory().get('diamond', 0)),
                 'segments': segments_done,
                 'lava_scooped': lava_scooped,
@@ -2804,6 +2886,34 @@ class HybridSkillExecutor:
         await self._safe_auto_eat(ctx)
         return True, {'health': ctx.obs.get('health'), 'food': ctx.obs.get('food')}
 
+    async def _run_watch_blocks(self, ctx, args):
+        raw = args.get('blocks') or []
+        names = []
+        for item in raw:
+            if isinstance(item, str):
+                cleaned = item.strip().lower()
+                if cleaned.startswith('minecraft:'):
+                    cleaned = cleaned[len('minecraft:'):]
+                if cleaned and cleaned not in names:
+                    names.append(cleaned)
+        mode = args.get('mode', 'replace')
+        current = list(getattr(self.game, 'watched_blocks', []) or [])
+        if mode == 'replace':
+            updated = names[:8]
+        elif mode == 'add':
+            updated = list(current)
+            for n in names:
+                if n not in updated and len(updated) < 8:
+                    updated.append(n)
+        elif mode == 'remove':
+            drop = set(names)
+            updated = [n for n in current if n not in drop]
+        else:
+            updated = names[:8]
+        self.game.watched_blocks = updated
+        obs = await self._refresh_obs(ctx)
+        return True, {'watch_list': list(updated), 'watched_blocks': obs.get('watched_blocks') or {}}
+
     async def _execute_skill(self, call, skill_name, args):
         started = stamped()
         t0 = time.monotonic()
@@ -2822,9 +2932,10 @@ class HybridSkillExecutor:
                 'skill_smelt_iron_gear': self._run_smelt_iron_gear,
                 'skill_safe_camp': self._run_safe_camp,
                 'skill_mine_diamond_boots': self._run_mine_diamond_boots,
+                'watch_blocks': self._run_watch_blocks,
             }
             ok, details = await handlers[skill_name](ctx, args)
-            final_obs = ctx.obs if skill_name == 'skill_hunt_food' else await self._refresh_obs(ctx)
+            final_obs = ctx.obs if skill_name in ('skill_hunt_food', 'watch_blocks') else await self._refresh_obs(ctx)
             summary = {
                 'skill': skill_name,
                 'ok': bool(ok),

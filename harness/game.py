@@ -31,6 +31,7 @@ class GameClient:
         self.tracker = GameProgress()
         self.active_scope = None
         self.local_map = map_settings(local_map)
+        self.watched_blocks = []
 
     @classmethod
     async def start(cls, config_path, events_path, timeout=310, *, local_only=False, local_map=None):
@@ -133,7 +134,18 @@ class GameClient:
                 if error.code != 'not_ready' or attempt == 4:
                     raise
                 await self._ready()
+        watched = None
+        if self.watched_blocks:
+            watched = {}
+            for bname in list(self.watched_blocks):
+                try:
+                    found = await self._post('/find_blocks', types=[bname], radius=32, limit=1)
+                    blks = found.get('blocks') if isinstance(found, dict) else None
+                    watched[bname] = point(blks[0]['pos']) if blks else None
+                except HarnessError:
+                    watched[bname] = None
         return {**status, 'connected': True, 'observed_at': stamped(), 'position': point(status['pos']),
+                **({'watched_blocks': watched} if watched is not None else {}),
                 'inventory': inventory_counts(inventory), 'equipment': inventory['armor'],
                 'inventory_items': inventory['items'],
                 'item_tags': inventory.get('item_tags'), 'enchantment_tags': inventory.get('enchantment_tags'), 'empty_slots': inventory['empty_slots'],
