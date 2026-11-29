@@ -314,6 +314,239 @@ class V12MiningReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res['status'], 'failed', res)
         self.assertEqual(res['error']['code'], 'pickaxe_exhausted')
 
+    async def test_v123_smelt_drains_residual_planks_before_and_after_so_second_batch_succeeds(self):
+        # Reproduces world-03/08 furnace_unavailable: residual planks left in fuel slot are drained cleanly before & after smelt!
+        from harness.game_tools import smelt as game_smelt
+
+        sections = {'input': [], 'fuel': [{'name': 'oak_planks', 'count': 2}], 'output': []}
+        act_ops = []
+
+        class FakeGame:
+            async def _post(self, path, **kw):
+                if path == '/window/view':
+                    return {'window': 'furnace', 'sections': {k: list(v) for k, v in sections.items()}}
+                if path == '/window/act':
+                    ops = kw['ops']
+                    act_ops.append(ops)
+                    for op in ops:
+                        if op['op'] == 'take':
+                            sections[op['from']] = []
+                        elif op['op'] == 'put':
+                            sections[op['to']] = [{'name': op['item'], 'count': op['count']}]
+                    if sections['input'] and sections['fuel']:
+                        # Simulate smelting complete with 1 leftover plank remaining in fuel!
+                        sections['output'] = [{'name': 'iron_ingot', 'count': sections['input'][0]['count']}]
+                        sections['input'] = []
+                        sections['fuel'] = [{'name': 'oak_planks', 'count': 1}]
+                    return {'ok': True}
+                return {}
+
+            async def wait_action(self, sec):
+                return None
+
+        res = await game_smelt(FakeGame(), {
+            'item': 'raw_iron', 'fuel': 'oak_planks', 'count': 3, 'fuel_count': 2,
+            'furnace_position': {'x': 1, 'y': 16, 'z': 1},
+        })
+        self.assertEqual(res['produced'], 3)
+        # Furnace MUST be 100% empty after smelt finishes (leftover fuel taken out too!)
+        self.assertEqual(sections['fuel'], [])
+        self.assertEqual(sections['output'], [])
+        self.assertEqual(sections['input'], [])
+
+    async def test_v123_smelt_iron_gear_multi_coal_batch_and_exact_plank_fuel_ratio(self):
+        # Verifies 12 raw_iron with 2 coal smelts in ONE batch (count=12, fuel_count=2), AND plank fuel uses ceil(b*2/3)!
+        inv = {'raw_iron': 12, 'coal': 2, 'furnace': 1, 'crafting_table': 1, 'stick': 8, 'oak_planks': 12, 'stone_pickaxe': 1}
+        smelt_calls = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [], 'nearby_blocks': {'names': ['crafting_table', 'furnace']},
+                }}}
+            if name == 'place_nearby':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 1, 'y': 16, 'z': 0}}}}
+            if name == 'smelt':
+                smelt_calls.append(dict(args))
+                cnt = min(args['count'], inv.get('raw_iron', 0))
+                inv['raw_iron'] -= cnt
+                inv['iron_ingot'] = inv.get('iron_ingot', 0) + cnt
+                inv[args['fuel']] = max(0, inv.get(args['fuel'], 0) - args['fuel_count'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': cnt}}}
+            if name == 'craft' and args['item'] == 'iron_pickaxe' and inv.get('iron_ingot', 0) >= 3:
+                inv['iron_ingot'] -= 3
+                inv['iron_pickaxe'] = inv.get('iron_pickaxe', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': 'iron_pickaxe', 'inventory': dict(inv)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'sm_coal', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 12})
+        self.assertEqual(res['status'], 'succeeded', res)
+        self.assertEqual(len(smelt_calls), 1)
+        self.assertEqual(smelt_calls[0]['count'], 12)
+        self.assertEqual(smelt_calls[0]['fuel_count'], 2)
+
+        # Plank fuel ratio test: 6 raw_iron with 12 planks -> uses 4 planks (not 6!), leaving zero leftover planks in furnace!
+        inv2 = {'raw_iron': 6, 'oak_planks': 12, 'furnace': 1, 'crafting_table': 1, 'stick': 6, 'stone_pickaxe': 1}
+        smelt_calls2 = []
+
+        async def fake_exec2(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv2), 'held_item': 'stone_pickaxe', 'nearby_entities': [], 'nearby_blocks': {'names': ['crafting_table', 'furnace']},
+                }}}
+            if name == 'place_nearby':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 1, 'y': 16, 'z': 0}}}}
+            if name == 'smelt':
+                smelt_calls2.append(dict(args))
+                cnt = min(args['count'], inv2.get('raw_iron', 0))
+                inv2['raw_iron'] -= cnt
+                inv2['iron_ingot'] = inv2.get('iron_ingot', 0) + cnt
+                inv2['oak_planks'] = max(0, inv2['oak_planks'] - args['fuel_count'])
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': cnt}}}
+            if name == 'craft' and args['item'] == 'iron_pickaxe' and inv2.get('iron_ingot', 0) >= 3:
+                inv2['iron_ingot'] -= 3
+                inv2['iron_pickaxe'] = inv2.get('iron_pickaxe', 0) + 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': 'iron_pickaxe', 'inventory': dict(inv2)}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g2 = AsyncMock(); g2.execute = fake_exec2
+        ex2 = HybridSkillExecutor(g2, fake_exec2)
+        await ex2({'id': 'sm_plank', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 6})
+        self.assertEqual(smelt_calls2[0]['fuel'], 'oak_planks')
+        self.assertEqual(smelt_calls2[0]['count'], 6)
+        self.assertEqual(smelt_calls2[0]['fuel_count'], 4)
+
+    async def test_v123_smelt_iron_gear_crafts_replacement_stone_pick_at_5_iron_and_caps_underground_nav(self):
+        # Reproduces world-05/06 (broke pick at 5 raw_iron) & world-07 (underground route_blocked should not run 8 navs!)
+        inv = {'stone_pickaxe': 1, 'cobblestone': 32, 'stick': 6, 'oak_planks': 12, 'coal': 4, 'furnace': 1, 'crafting_table': 1}
+        state = {'mine_calls': 0, 'nav_calls': 0, 'stone_picks_crafted': 0}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 10, 'y': 16, 'z': 10}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe' if inv.get('stone_pickaxe') else None,
+                    'nearby_entities': [], 'nearby_blocks': {'names': ['crafting_table', 'furnace']},
+                }}}
+            if name == 'mine_iron':
+                state['mine_calls'] += 1
+                if state['mine_calls'] == 1:
+                    inv['raw_iron'] = 5
+                    inv['stone_pickaxe'] = 0
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'need_pickaxe', 'message': 'broke'}}
+                if state['mine_calls'] == 2:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'route_blocked', 'message': 'blocked'}}
+                inv['raw_iron'] = inv.get('raw_iron', 0) + 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'raw_iron_mined': 4}}}
+            if name == 'navigate_1321':
+                state['nav_calls'] += 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'timeout', 'message': 'wall'}}
+            if name == 'craft':
+                it = args['item']
+                if it == 'stone_pickaxe':
+                    state['stone_picks_crafted'] += 1
+                    inv['stone_pickaxe'] = inv.get('stone_pickaxe', 0) + 1
+                    inv['cobblestone'] -= 3
+                    inv['stick'] -= 2
+                elif it == 'iron_pickaxe' and inv.get('iron_ingot', 0) >= 3:
+                    inv['iron_pickaxe'] = inv.get('iron_pickaxe', 0) + 1
+                    inv['iron_ingot'] -= 3
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': it, 'inventory': dict(inv)}}}
+            if name == 'place_nearby':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 11, 'y': 16, 'z': 10}}}}
+            if name == 'smelt':
+                cnt = min(args['count'], inv.get('raw_iron', 0))
+                inv['raw_iron'] -= cnt
+                inv['iron_ingot'] = inv.get('iron_ingot', 0) + cnt
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': cnt}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'sm_5', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 12})
+        self.assertEqual(res['status'], 'succeeded', res)
+        # Crafted replacement stone_pickaxe when breaking at 5 raw_iron (instead of stopping at 1 iron_pickaxe!)
+        self.assertGreaterEqual(state['stone_picks_crafted'], 1)
+        # Underground (Y=16) relocation capped at <= 2 nav attempts instead of 8x5s=40s wall timeout!
+        self.assertLessEqual(state['nav_calls'], 2)
+
+    async def test_v123_mine_diamond_boots_relocates_off_cave_ledge_when_all_tunnels_fail(self):
+        # Reproduces world-06 (-8.6, 14, -109.5): all dig_tunnel fail unsupported_floor -> walks to solid stone wall & resumes!
+        inv = {'iron_pickaxe': 2, 'crafting_table': 1, 'torch': 8, 'cobblestone': 32}
+        state = {'pos': {'x': -8.6, 'y': 14.0, 'z': -109.5}, 'navs': [], 'steps': 0, 'equipped': {}}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'equipment': dict(state['equipped']),
+                    'nearby_entities': [], 'nearby_blocks': {'names': ['stone', 'crafting_table']},
+                }}}
+            if name == 'mine_diamonds_step':
+                state['steps'] += 1
+                if state['pos']['x'] < -5.0:
+                    return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'stagnant_descent', 'message': 'cave ledge'}}
+                inv['diamond'] = 4
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'direction': 'north'}}}
+            if name == 'dig_tunnel':
+                return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'unsupported_floor', 'message': 'air'}}
+            if name == 'find_blocks' and args.get('block') == 'stone':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': -2, 'y': 14, 'z': -109}}]}}
+            if name == 'navigate_1321':
+                state['navs'].append(args['position'])
+                state['pos'] = {'x': float(args['position']['x']), 'y': float(args['position'].get('y', 14)), 'z': float(args['position']['z'])}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': dict(state['pos'])}}}
+            if name == 'craft' and args.get('item') == 'diamond_boots':
+                inv['diamond'] -= 4
+                inv['diamond_boots'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'inventory': dict(inv)}}}
+            if name == 'equip' and args.get('item') == 'diamond_boots':
+                inv.pop('diamond_boots', None)
+                state['equipped']['feet'] = {'name': 'diamond_boots', 'count': 1}
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'ledge1', 'function': {'name': 'skill_mine_diamond_boots'}}, {'target_y': -54, 'max_segments': 6})
+        self.assertEqual(res['status'], 'succeeded', res)
+        self.assertTrue(res['data']['result']['diamond_boots'])
+        self.assertGreaterEqual(len(state['navs']), 1)
+
+    async def test_v123_skill_summary_compacts_steps_and_deduplicates_errors(self):
+        # Prevents 6,256-char tool result bloat (15,835 / 16,384 token overflow!)
+        async def fake_exec(call, args):
+            return {'call_id': call['id'], 'tool': call['function']['name'], 'status': 'succeeded', 'data': {'result': {
+                'position': {'x': 0, 'y': 64, 'z': 0}, 'health': 20, 'food': 20,
+                'inventory': {'oak_log': 10}, 'nearby_entities': [],
+            }}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+
+        async def noisy_handler(ctx, args):
+            for i in range(40):
+                ctx.steps.append({'tool': 'dig_block', 'ok': True})
+            for i in range(20):
+                ctx.errors.append({'tool': 'dig_block', 'code': 'unsafe_route', 'message': 'Unsafe route: ' + 'x' * 200})
+            return True, {'crafted_tools': ['wooden_pickaxe']}
+
+        ex._run_gather_wood_and_tools = noisy_handler
+        res = await ex({'id': 'cmp1', 'function': {'name': 'skill_gather_wood_and_tools'}}, {})
+        summary = res['data']['result']
+        self.assertEqual(summary['step_count'], 40)
+        self.assertLessEqual(len(summary['steps']), 6)
+        self.assertEqual(len(summary['errors']), 1)
+        self.assertLessEqual(len(summary['errors'][0]['message']), 120)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1611,8 +1611,11 @@ class HybridSkillExecutor:
                         break
                     continue
 
-                # No visible food target nearby: exit if countdown has ended, else move to next patrol point.
+                # No visible food target nearby: exit early in barren biomes (0 targets after 3 hops & >=20s) or when countdown ends.
                 if time.monotonic() >= deadline:
+                    exit_reason = 'expired_no_targets'
+                    break
+                if collected_targets == 0 and wp_idx >= 3 and (time.monotonic() - now) >= min(20.0, budget):
                     exit_reason = 'expired_no_targets'
                     break
                 if wp_idx < len(waypoints):
@@ -1819,6 +1822,8 @@ class HybridSkillExecutor:
         return False
 
     async def _quarry_for_stone(self, ctx, target_cobble):
+        if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+            return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         bx, by, bz = int(math.floor(float(cur['x']))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur['z'])))
         skip_air = {'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow'}
@@ -2185,16 +2190,25 @@ class HybridSkillExecutor:
                 fuel = _best_item(inv, PLANK_TYPES)
                 keep = 6 if int(inv.get('crafting_table', 0)) <= 0 else 4
                 spare = min(int(inv.get(fuel, 0)), max(1, planks_total - keep))
-                batch = min(batch, spare)
-                fuel_cnt = batch
+                max_items_from_planks = (spare * 3) // 2
+                batch = min(batch, max(1, max_items_from_planks))
+                fuel_cnt = max(1, min(spare, (batch * 2 + 2) // 3))
             if not fuel or batch <= 0:
                 break
-            s_ok, _, _ = await self._substep(ctx, 'smelt', {
+            s_ok, s_res, _ = await self._substep(ctx, 'smelt', {
                 'item': raw_meat, 'fuel': fuel, 'count': batch,
                 'furnace_position': furnace_pos, 'fuel_count': fuel_cnt,
             })
             if not s_ok:
-                break
+                s_code = s_res.get('code') if isinstance(s_res, dict) else None
+                if s_code == 'furnace_unavailable':
+                    await asyncio.sleep(1.0)
+                    s_ok, _, _ = await self._substep(ctx, 'smelt', {
+                        'item': raw_meat, 'fuel': fuel, 'count': batch,
+                        'furnace_position': furnace_pos, 'fuel_count': fuel_cnt,
+                    })
+                if not s_ok:
+                    break
             cooked_total += batch
             if fuel == 'lava_bucket':
                 await self._substep(ctx, 'transfer_container_item', {
@@ -2328,8 +2342,18 @@ class HybridSkillExecutor:
                         continue
                     break
                 code = m_res.get('code') if isinstance(m_res, dict) else None
-                # If stone_pickaxe broke but we already hold >=3 iron (raw+ingots) and lack 1st iron_pickaxe, smelt & craft iron_pickaxe immediately!
-                if code == 'need_pickaxe' and not has_iron_pick and (raw_iron + ingots) >= 3:
+                # If deep underground (Y<-20, scarce deepslate iron) and step_budget/need_pickaxe yielded nothing, avoid burning 6m digging deepslate.
+                if cur_y < -20 and code in ('step_budget', 'need_pickaxe') and _mine_attempt >= 1 and (raw_iron + ingots) < 3:
+                    break
+                # If stone_pickaxe broke with >=6 iron (enough for 2x iron_pickaxe) OR >=3 iron when we cannot craft another stone_pickaxe, smelt immediately!
+                can_craft_stone_pick = _stone_material_count(ctx.inventory()) >= 3 and (
+                    int(ctx.inventory().get('stick', 0)) >= 2
+                    or _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 >= 2
+                )
+                if code == 'need_pickaxe' and not has_iron_pick and (
+                    (raw_iron + ingots) >= min(iron_goal, 6)
+                    or ((raw_iron + ingots) >= 3 and not can_craft_stone_pick)
+                ):
                     break
                 # If our stone_pickaxe broke mid-descent, craft a fresh one from mined cobblestone/deepslate and continue!
                 if code == 'need_pickaxe' and _stone_material_count(ctx.inventory()) >= 3:
@@ -2355,11 +2379,14 @@ class HybridSkillExecutor:
                     await self._escape_water_to_dry_ground(ctx)
                     blocked_landings.append((float(cur.get('x', 0)), float(cur.get('z', 0))))
                     moved = False
-                    for r_idx in range(8):
+                    # Underground (Y<48): never waste 8x5s=40s pathfinding through solid stone walls! Try at most 2 quick cave hops then tunnel directly.
+                    max_hops = 6 if cur_y >= 48 else 2
+                    hop_timeout = 4000 if cur_y >= 48 else 2000
+                    for r_idx in range(max_hops):
                         ox, oz = reloc_vecs[(_mine_attempt * 3 + r_idx) % len(reloc_vecs)]
                         await self._substep(ctx, 'navigate_1321', {
                             'position': {'x': int(round(float(cur['x']) + ox)), 'z': int(round(float(cur['z']) + oz))},
-                            'allow_partial': True, 'timeout': 5000,
+                            'allow_partial': True, 'timeout': hop_timeout,
                         }, record_step=False)
                         await self._refresh_obs(ctx)
                         if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
@@ -2398,10 +2425,11 @@ class HybridSkillExecutor:
                 for cf in ('coal', 'charcoal'):
                     cnt = int(inv_cur.get(cf, 0))
                     if cnt > 0:
-                        b = min(8, need_raw, cnt * 8)
+                        # Single smelt call supports multi-coal batches (up to 24 items) to avoid redundant furnace reload cycles.
+                        b = min(24, need_raw, cnt * 8)
                         return cf, b, max(1, (b + 7) // 8)
                 if int(inv_cur.get('lava_bucket', 0)) > 0:
-                    return 'lava_bucket', min(8, need_raw), 1
+                    return 'lava_bucket', min(24, need_raw), 1
                 reserve_planks = 8 if int(inv_cur.get('crafting_table', 0)) <= 0 else 4
                 wood_equiv = _count_matching(inv_cur, PLANK_TYPES) + _count_matching(inv_cur, WOOD_LOGS) * 4
                 surplus_planks = max(0, wood_equiv - reserve_planks)
@@ -2409,17 +2437,22 @@ class HybridSkillExecutor:
                     for pf in PLANK_TYPES:
                         cnt = int(inv_cur.get(pf, 0))
                         if cnt > 0:
-                            b = min(8, need_raw, cnt, surplus_planks)
+                            avail_planks = min(cnt, surplus_planks)
+                            # 1 plank smelts 1.5 items -> exact fuel_cnt = ceil(b * 2 / 3) prevents unburned planks jamming the furnace!
+                            b = min(12, need_raw, max(1, (avail_planks * 3) // 2))
+                            f_cnt = max(1, min(avail_planks, (b * 2 + 2) // 3))
                             if b > 0:
-                                return pf, b, b
+                                return pf, b, f_cnt
                     surplus_logs = surplus_planks // 4
                     if surplus_logs > 0:
                         for lf in WOOD_LOGS:
                             cnt = int(inv_cur.get(lf, 0))
                             if cnt > 0:
-                                b = min(8, need_raw, cnt, surplus_logs)
+                                avail_logs = min(cnt, surplus_logs)
+                                b = min(12, need_raw, max(1, (avail_logs * 3) // 2))
+                                f_cnt = max(1, min(avail_logs, (b * 2 + 2) // 3))
                                 if b > 0:
-                                    return lf, b, b
+                                    return lf, b, f_cnt
                 has_stone_pick = _has_any(inv_cur, ctx.obs.get('held_item'), PICKAXES[:4])
                 for wt in ('wooden_hoe', 'wooden_shovel', 'wooden_axe', 'wooden_sword', 'wooden_pickaxe'):
                     if int(inv_cur.get(wt, 0)) > 0 and (wt != 'wooden_pickaxe' or has_stone_pick):
@@ -2491,7 +2524,7 @@ class HybridSkillExecutor:
                     })
                     if not s_ok:
                         s_code = s_res.get('code') if isinstance(s_res, dict) else None
-                        if not tried_fresh_furnace and s_code in ('path_not_found', 'no_window', 'unsafe_route', 'timeout', 'route_blocked'):
+                        if not tried_fresh_furnace and s_code in ('path_not_found', 'no_window', 'unsafe_route', 'timeout', 'route_blocked', 'furnace_unavailable'):
                             tried_fresh_furnace = True
                             fresh_fp = await _ensure_local_furnace(allow_existing=False)
                             if fresh_fp:
@@ -2986,8 +3019,9 @@ class HybridSkillExecutor:
                                 'allow_partial': True, 'timeout': 5000,
                             }, record_step=False)
                             await self._refresh_obs(ctx)
-                        elif code in ('stagnant_descent', 'liquid_at_cut', 'blocked_cut'):
-                            # Underground hazard/aquifer: break out horizontally across up to 3 candidate headings (dig_tunnel max steps=4).
+                        elif code in ('stagnant_descent', 'liquid_at_cut', 'blocked_cut', 'unsupported_floor', 'open_passage'):
+                            # Underground hazard/aquifer/cave-ledge: break out horizontally across up to 3 candidate headings (dig_tunnel max steps=4).
+                            any_tunnel_moved = False
                             for h_off in range(3):
                                 try_dir = headings[(headings.index(cur_dir) + h_off) % len(headings)]
                                 moved_any = False
@@ -2996,10 +3030,53 @@ class HybridSkillExecutor:
                                     if not ok_tun:
                                         break
                                     moved_any = True
+                                    any_tunnel_moved = True
                                 if moved_any:
                                     cur_dir = try_dir
                                     break
                             await self._refresh_obs(ctx)
+                            # Cave-ledge recovery (world-06): if ALL 3 dig_tunnel headings failed (unsupported_floor/open_passage),
+                            # walk along the cave floor onto a nearby solid stone/deepslate wall & clear stale local visited cells!
+                            if not any_tunnel_moved:
+                                cur2 = ctx.obs.get('position') or cur
+                                cx0, cy0, cz0 = float(cur2.get('x', 0)), float(cur2.get('y', 14)), float(cur2.get('z', 0))
+                                # Prune stale visited cells within 6 blocks so the bot is never permanently boxed in.
+                                self._visited_diamond_cells = {
+                                    pt for pt in self._visited_diamond_cells
+                                    if abs(pt[0] - cx0) > 6 or abs(pt[1] - cy0) > 4 or abs(pt[2] - cz0) > 6
+                                }
+                                relocated_cave = False
+                                for wall_blk in ('deepslate', 'stone', 'tuff'):
+                                    f_ok, found_w, _ = await self._substep(ctx, 'find_blocks', {'block': wall_blk, 'radius': 14, 'limit': 24}, record_step=False)
+                                    if not (f_ok and isinstance(found_w, list) and found_w):
+                                        continue
+                                    cands = []
+                                    seen_cols = set()
+                                    for ent in found_w:
+                                        bp = ent.get('position') if isinstance(ent, dict) else None
+                                        if not isinstance(bp, dict):
+                                            continue
+                                        bx1, by1, bz1 = int(bp['x']), int(bp['y']), int(bp['z'])
+                                        if abs(by1 - cy0) > 3:
+                                            continue
+                                        hdist = math.hypot(bx1 - cx0, bz1 - cz0)
+                                        if not (3.5 <= hdist <= 12.0) or (bx1, bz1) in seen_cols:
+                                            continue
+                                        seen_cols.add((bx1, bz1))
+                                        cands.append((hdist, bx1, by1, bz1))
+                                    cands.sort(key=lambda t: t[0])
+                                    for _, bx1, by1, bz1 in cands[:3]:
+                                        await self._substep(ctx, 'navigate_1321', {
+                                            'position': {'x': bx1, 'y': by1 + 1, 'z': bz1},
+                                            'allow_partial': True, 'timeout': 3500,
+                                        }, record_step=False)
+                                        await self._refresh_obs(ctx)
+                                        p_now = ctx.obs.get('position') or cur2
+                                        if math.hypot(float(p_now.get('x', cx0)) - cx0, float(p_now.get('z', cz0)) - cz0) >= 2.5:
+                                            relocated_cave = True
+                                            break
+                                    if relocated_cave:
+                                        break
                         continue
                     stop_reason = code
                     break
@@ -3174,15 +3251,34 @@ class HybridSkillExecutor:
             }
             ok, details = await handlers[skill_name](ctx, args)
             final_obs = ctx.obs if skill_name in ('skill_hunt_food', 'watch_blocks') else await self._refresh_obs(ctx)
+            compact_steps = ctx.steps[-6:] if len(ctx.steps) > 6 else ctx.steps
+            compact_errors = []
+            seen_err = set()
+            for e in reversed(ctx.errors):
+                if not isinstance(e, dict):
+                    continue
+                sig = (e.get('tool'), e.get('code'))
+                if sig in seen_err:
+                    continue
+                seen_err.add(sig)
+                compact_errors.append({
+                    'tool': e.get('tool'),
+                    'code': e.get('code'),
+                    'message': str(e.get('message') or '')[:120],
+                })
+                if len(compact_errors) >= 4:
+                    break
+            compact_errors.reverse()
             summary = {
                 'skill': skill_name,
                 'ok': bool(ok),
-                'steps': ctx.steps,
+                'step_count': len(ctx.steps),
+                'steps': compact_steps,
                 'gained': _inv_delta(ctx.initial_inv, final_obs.get('inventory')),
                 'final_inventory': final_obs.get('inventory') or {},
                 'health': final_obs.get('health'),
                 'food': final_obs.get('food'),
-                **({'errors': ctx.errors} if ctx.errors else {}),
+                **({'errors': compact_errors} if compact_errors else {}),
                 **(details or {}),
             }
             elapsed = round((time.monotonic() - t0) * 1000)
@@ -3196,7 +3292,7 @@ class HybridSkillExecutor:
         except _SkillCancelled as exc:
             raw_err = (exc.raw or {}).get('error') if isinstance(exc.raw, dict) else None
             partial = {
-                'skill': skill_name, 'cancelled': True, 'steps': ctx.steps,
+                'skill': skill_name, 'cancelled': True, 'step_count': len(ctx.steps), 'steps': ctx.steps[-6:],
                 'gained': _inv_delta(ctx.initial_inv, ctx.inventory()),
             }
             return {'call_id': call['id'], 'tool': skill_name, 'started_at': started, 'status': 'cancelled',

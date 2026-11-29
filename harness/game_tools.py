@@ -333,6 +333,17 @@ async def smelt(game, args):
     fuel_count = args.get('fuel_count', 1)
     post = game._post
     window = await post('/window/view', target=target)
+    if window['window'] != 'furnace':
+        raise HarnessError('furnace_unavailable', 'Smelting requires an empty furnace')
+    # If a prior smelt left residual fuel (e.g. unburned planks / empty bucket) or output, drain it cleanly first.
+    drain_ops = []
+    for section in ('output', 'fuel', 'input'):
+        for slot_item in (window['sections'].get(section) or []):
+            if isinstance(slot_item, dict) and slot_item.get('name') and int(slot_item.get('count', 0)) > 0:
+                drain_ops.append({'op': 'take', 'from': section, 'item': slot_item['name'], 'count': int(slot_item['count'])})
+    if drain_ops:
+        await post('/window/act', target=target, ops=drain_ops)
+        window = await post('/window/view', target=target)
     if window['window'] != 'furnace' or any(window['sections'].get(section) for section in ('input', 'fuel', 'output')):
         raise HarnessError('furnace_unavailable', 'Smelting requires an empty furnace')
     await post('/window/act', target=target, ops=[
@@ -346,7 +357,12 @@ async def smelt(game, args):
             output = window['sections']['output']
             if output and output[0]['count'] >= count:
                 item = output[0]['name']
-                await post('/window/act', target=target, ops=[{'op': 'take', 'from': 'output', 'item': item, 'count': count}])
+                take_ops = [{'op': 'take', 'from': 'output', 'item': item, 'count': count}]
+                for rem_sec in ('fuel', 'input'):
+                    for slot_item in (window['sections'].get(rem_sec) or []):
+                        if isinstance(slot_item, dict) and slot_item.get('name') and int(slot_item.get('count', 0)) > 0:
+                            take_ops.append({'op': 'take', 'from': rem_sec, 'item': slot_item['name'], 'count': int(slot_item['count'])})
+                await post('/window/act', target=target, ops=take_ops)
                 return {'item': item, 'produced': count, 'furnace_position': args['furnace_position']}
             await game.wait_action(2)
         raise HarnessError('timeout', 'Furnace did not produce the requested output before the deadline')
