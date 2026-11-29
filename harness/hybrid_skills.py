@@ -2526,6 +2526,24 @@ class HybridSkillExecutor:
                                 await self._refresh_obs(ctx)
                         break
 
+        # 4.5) Craft 3rd backup iron_pickaxe (750 total durability for Y=-54 deep mining on official /dig)
+        # before spending extra ingots on 2nd/3rd/4th iron armor pieces!
+        if (
+            has_iron_pick_now
+            and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+            and _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 3
+            and int(ctx.inventory().get('iron_ingot', 0)) >= 3
+        ):
+            if int(ctx.inventory().get('stick', 0)) < 2:
+                await self._ensure_planks(ctx, 2)
+                if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                    await self._safe_craft(ctx, 'stick', 4)
+            if int(ctx.inventory().get('stick', 0)) >= 2:
+                c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
+                if c_ok:
+                    crafted.append('iron_pickaxe')
+                    await self._refresh_obs(ctx)
+
         # 5) Remaining progressive iron armor pieces + iron_sword (2 iron)
         for piece, need_iron, slot in IRON_ARMOR_PLAN:
             if piece == 'iron_boots' and has_diamond_boots:
@@ -2686,7 +2704,13 @@ class HybridSkillExecutor:
     async def _run_mine_diamond_boots(self, ctx, args):
         target_y = int(args.get('target_y', -54))
         max_segments = int(args.get('max_segments', 36))
-        want_pick = bool(args.get('craft_diamond_pickaxe', False))
+        already_has_boots = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+        already_has_dpick = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+        if 'craft_diamond_pickaxe' in args:
+            want_pick = bool(args.get('craft_diamond_pickaxe', False))
+        else:
+            # Keep immediate 4-diamond exit on first descent; if re-invoked after wearing boots, continue to diamond_pickaxe!
+            want_pick = bool(already_has_boots and not already_has_dpick)
 
         def _goal_met():
             has_boots = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
@@ -2771,15 +2795,38 @@ class HybridSkillExecutor:
                         await self._safe_craft(ctx, 'iron_pickaxe', 1)
                         await self._refresh_obs(ctx)
                         await self._reclaim_nearby_crafting_table(ctx)
+            # Proactive on-site iron refill: if down to last iron_pickaxe (and no diamond_pickaxe),
+            # mine adjacent exposed iron_ore / deepslate_iron_ore so we can smelt a fresh pickaxe underground!
+            if (
+                not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+                and _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') <= 1
+                and int(ctx.inventory().get('iron_ingot', 0)) + int(ctx.inventory().get('raw_iron', 0)) < 3
+                and same_lvl_dist > 7.0
+            ):
+                await self._collect_dry_ore(
+                    ctx,
+                    ('deepslate_iron_ore', 'iron_ore'),
+                    8,
+                    lambda: max(0, 3 - int(ctx.inventory().get('iron_ingot', 0)) - int(ctx.inventory().get('raw_iron', 0))),
+                )
+                await self._refresh_obs(ctx)
+            if (
+                not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+                and _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') <= 1
+                and int(ctx.inventory().get('iron_ingot', 0)) < 3
+                and int(ctx.inventory().get('raw_iron', 0)) >= 3
+            ):
+                await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
+                await self._refresh_obs(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
                 stop_reason = 'pickaxe_exhausted'
                 break
-            # Keep a cheap stone_pickaxe for plain stone/deepslate cuts so iron_pickaxe durability is preserved for Y=-54 diamonds!
+            # Keep 1 backup stone_pickaxe (not 2) so sticks/planks stay reserved for iron/diamond pickaxes!
             can_craft_table = (
                 int(ctx.inventory().get('crafting_table', 0)) > 0
                 or _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 >= 4
             )
-            if int(ctx.inventory().get('stone_pickaxe', 0)) < 2 and _stone_material_count(ctx.inventory()) >= 3 and can_craft_table:
+            if int(ctx.inventory().get('stone_pickaxe', 0)) < 1 and _stone_material_count(ctx.inventory()) >= 3 and can_craft_table:
                 if int(ctx.inventory().get('stick', 0)) < 2:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -2834,10 +2881,14 @@ class HybridSkillExecutor:
                     await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
                     if _cover_block_count(ctx.inventory()) > before_cov:
                         continue
-                if code in ('route_blocked', 'stagnant_descent', 'unsafe_route', 'place_failed', 'path_not_found', 'timeout'):
+                if code in (
+                    'route_blocked', 'stagnant_descent', 'unsafe_route', 'place_failed',
+                    'path_not_found', 'timeout', 'liquid_at_cut', 'blocked_cut',
+                    'unsupported_floor', 'open_passage',
+                ):
                     consecutive_blocked += 1
                     cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
-                    if consecutive_blocked < 4:
+                    if consecutive_blocked < 6:
                         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                         if float(cur.get('y', 64)) >= 48.0:
                             # On uneven surface/coastline, step 6 blocks inland to find a clean staircase start.
@@ -2848,11 +2899,18 @@ class HybridSkillExecutor:
                                 'allow_partial': True, 'timeout': 5000,
                             }, record_step=False)
                             await self._refresh_obs(ctx)
-                        elif code == 'stagnant_descent':
-                            # Underground aquifer/cave trapped descent: break out horizontally in a fresh perpendicular heading (dig_tunnel max steps=4).
-                            for _ in range(2):
-                                ok_tun, _, _ = await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 4}, record_step=False)
-                                if not ok_tun:
+                        elif code in ('stagnant_descent', 'liquid_at_cut', 'blocked_cut'):
+                            # Underground hazard/aquifer: break out horizontally across up to 3 candidate headings (dig_tunnel max steps=4).
+                            for h_off in range(3):
+                                try_dir = headings[(headings.index(cur_dir) + h_off) % len(headings)]
+                                moved_any = False
+                                for _ in range(2):
+                                    ok_tun, _, _ = await self._substep(ctx, 'dig_tunnel', {'direction': try_dir, 'steps': 4}, record_step=False)
+                                    if not ok_tun:
+                                        break
+                                    moved_any = True
+                                if moved_any:
+                                    cur_dir = try_dir
                                     break
                             await self._refresh_obs(ctx)
                         continue
@@ -2887,6 +2945,16 @@ class HybridSkillExecutor:
             or lava_scooped
             or (cur_y <= target_y + 2 and not hard_stop)
         )
+        if has_boots_now:
+            return True, {
+                'diamond_boots': True,
+                'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'),
+                'diamonds': diamonds_now,
+                'segments': segments_done,
+                'lava_scooped': lava_scooped,
+                'reason': stop_reason,
+                'position': ctx.obs.get('position'),
+            }
         return made_progress, {
             'diamond_boots': False,
             'diamonds': diamonds_now,

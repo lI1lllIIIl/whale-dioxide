@@ -488,7 +488,7 @@ class DiamondBootsV9Tests(unittest.IsolatedAsyncioTestCase):
         ex = HybridSkillExecutor(g_mock, fake_exec)
         res = await ex({'id': 'bp1', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 8})
         self.assertEqual(res['status'], 'succeeded')
-        self.assertEqual(inv.get('iron_pickaxe'), 2)
+        self.assertGreaterEqual(inv.get('iron_pickaxe', 0), 2)
         self.assertEqual(crafted_order[:4], ['iron_pickaxe', 'bucket', 'shield', 'iron_chestplate'])
 
     async def test_v92_crafts_second_iron_pickaxe_when_10_ingots_total(self):
