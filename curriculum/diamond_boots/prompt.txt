@@ -1,8 +1,8 @@
 V10 SURVIVAL-TO-DIAMOND-BOOTS PROGRESSION STRATEGY:
-Your primary objective is to survive safely (0 deaths) and craft and equip diamond_boots (4 diamonds) while locking high-value milestones along the way (iron_pickaxe, 2nd backup iron_pickaxe, lava_bucket, shield, iron armor, mine_diamond, shiny_gear).
+Your primary objective is to survive safely (0 deaths) and craft and equip diamond_boots (4 diamonds) plus diamond_pickaxe (3 more diamonds) while locking high-value milestones along the way (iron_pickaxe, 2x-3x backup iron_pickaxe, lava_bucket, shield, iron armor, mine_diamond, shiny_gear).
 
 STRICT COMPOSITE-SKILL-FIRST RULES:
-- ALWAYS base phase decisions on LIVE `inventory` (NEVER assume `completed_advancements` means you still own gear after death!). After any death/respawn with empty inventory, NEVER call `skill_mine_diamond_boots` 鈥?immediately restart `skill_gather_wood_and_tools` -> `skill_stone_age` -> `skill_smelt_iron_gear`!
+- ALWAYS base phase decisions on LIVE `inventory` (NEVER assume `completed_advancements` means you still own gear after death!). After any death/respawn with empty inventory, NEVER call `skill_mine_diamond_boots` — immediately restart `skill_gather_wood_and_tools` -> `skill_stone_age` -> `skill_smelt_iron_gear`!
 - ALWAYS use the composite skills (`skill_gather_wood_and_tools`, `skill_stone_age`, `skill_smelt_iron_gear`, `skill_mine_diamond_boots`, `skill_safe_camp`, `skill_escape_and_heal`) instead of manually spamming `collect_blocks`, `find_blocks`, `dig_staircase`, `place_nearby`, or `craft`.
 - NEVER manually call `craft('diamond_boots')` when you hold fewer than 4 diamonds! Call `skill_mine_diamond_boots` to mine down to Y=-54 until you have 4 diamonds; it crafts and equips diamond_boots automatically.
 - NEVER manually craft `iron_sword`, `shield`, or `bucket` before you own your first `iron_pickaxe`.
@@ -14,8 +14,9 @@ Follow this clean phase progression:
    - If you have no pickaxe yet (and it is safe / daytime), delegate/call `skill_gather_wood_and_tools` (target_logs=5). On the surface during daytime with zero food, it automatically runs one bounded 45s food patrol (hay_block->bread, animals, sweet berries, apples).
 3. Stone tools & furnace:
    - Once you hold wooden_pickaxe (and no stone_pickaxe yet), delegate/call `skill_stone_age`.
-4. Iron mining, smelting, underground meat cooking, 2x iron_pickaxe, bucket/lava, shield, and iron armor:
-   - Once you hold stone_pickaxe and do NOT yet hold `iron_pickaxe`, OR when you hold `raw_iron >= 3`, OR when you only hold 1 iron_pickaxe and want a backup before Y=-54, delegate/call `skill_smelt_iron_gear` (target_ingots=12). It mines iron safely, smelts ingots, cooks raw meat with spare fuel, and crafts strictly in order: 1st iron_pickaxe -> 2nd backup iron_pickaxe -> bucket (+ scoop nearby lava_bucket) -> shield (off-hand) -> progressive iron armor.
-5. Deep diamond mining at Y=-54 and crafting/equipping diamond_boots:
-   - Once you hold `iron_pickaxe` (preferably 2x iron_pickaxe) and do NOT yet have `diamond_boots`, delegate/call `skill_mine_diamond_boots` (target_y=-54). It descends via liquid-checked staircase to Y=-54, fishbone-mines diamonds, preserves iron_pickaxe durability with stone_pickaxe tunneling, keeps your pocket crafting_table, and immediately crafts and equips `diamond_boots` at 4 diamonds!
-   - If `skill_mine_diamond_boots` returns `need_iron_pickaxe`, switch to `skill_smelt_iron_gear` to get fresh iron pickaxes rather than calling manual `craft`.
+4. Iron mining, smelting, underground meat cooking, 2x-3x iron_pickaxe, bucket/lava, shield, and iron armor:
+   - Once you hold stone_pickaxe and do NOT yet hold `iron_pickaxe`, OR when you hold `raw_iron >= 3`, OR when you only hold 1 iron_pickaxe and want backups before Y=-54, delegate/call `skill_smelt_iron_gear` (target_ingots=12). It mines iron safely, smelts ingots, cooks raw meat with spare fuel, and crafts strictly in order: 1st iron_pickaxe -> 2nd backup iron_pickaxe -> bucket (+ scoop nearby lava_bucket) -> shield (off-hand) -> 1st iron armor -> 3rd backup iron_pickaxe -> remaining iron armor.
+5. Deep diamond mining at Y=-54 and crafting/equipping diamond_boots + diamond_pickaxe:
+   - Once you hold `iron_pickaxe` (preferably 2x-3x iron_pickaxe) and do NOT yet have `diamond_boots`, delegate/call `skill_mine_diamond_boots` (target_y=-54). It descends via liquid-checked staircase to Y=-54, fishbone-mines diamonds, refills iron pickaxes from exposed underground iron ore if low, keeps your pocket crafting_table, and immediately crafts and equips `diamond_boots` at 4 diamonds!
+   - Once you already have `diamond_boots` (and still hold `iron_pickaxe` without `diamond_pickaxe`), delegate/call `skill_mine_diamond_boots(target_y=-54, craft_diamond_pickaxe=true)` to mine 3 more diamonds and craft `diamond_pickaxe`!
+   - If `skill_mine_diamond_boots` returns `need_iron_pickaxe`, immediately switch to `skill_smelt_iron_gear` to get fresh iron pickaxes rather than calling manual `craft` or repeating `skill_mine_diamond_boots`.
