@@ -422,16 +422,40 @@ class NetherPortalBuilder:
         if int(inv.get('water_bucket', 0)) > 0:
             return True
         if int(inv.get('bucket', 0)) <= 0:
-            if int(inv.get('iron_ingot', 0)) >= 3:
+            if int(inv.get('iron_ingot', 0)) < 3:
+                # Reproduces world-01 (had 2x iron_pickaxe + diamond_pickaxe at Y=-32, 0 bucket):
+                # automatically mine/smelt 3 iron ingots and craft a bucket instead of immediately looping need_water_bucket!
+                has_pick = any(int(inv.get(p, 0)) > 0 for p in ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'))
+                if has_pick and hasattr(self.ex, '_run_smelt_iron_gear'):
+                    await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 3})
+                    await self.ex._refresh_obs(self.ctx)
+                    inv = self.ctx.inventory()
+            if int(inv.get('water_bucket', 0)) > 0:
+                return True
+            if int(inv.get('bucket', 0)) <= 0 and int(inv.get('iron_ingot', 0)) >= 3:
                 await self.ex._ensure_crafting_table(self.ctx)
                 await self.ex._safe_craft(self.ctx, 'bucket', 1)
                 await self.ex._refresh_obs(self.ctx)
-            else:
-                return False
+                await self.ex._reclaim_nearby_crafting_table(self.ctx)
         if int(self.ctx.inventory().get('bucket', 0)) <= 0:
             return False
-        await self.ex._try_scoop_water_bucket(self.ctx, radius=32)
+        await self.ex._try_scoop_water_bucket(self.ctx, radius=48)
         await self.ex._refresh_obs(self.ctx)
+        if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+            return True
+        # If deep underground without water within 48 blocks, ascend staircase bursts toward aquifer/surface water (Y~60).
+        heading_idx = 0
+        for _ in range(6):
+            cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
+            if cur_y >= 60.0:
+                break
+            climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
+            if climbed < 3:
+                heading_idx += 1
+            await self.ex._try_scoop_water_bucket(self.ctx, radius=48)
+            await self.ex._refresh_obs(self.ctx)
+            if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                return True
         return int(self.ctx.inventory().get('water_bucket', 0)) > 0
 
     async def _find_lava_pool(self, max_segments: int = 8) -> list[dict]:

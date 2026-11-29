@@ -15,7 +15,7 @@ from .runner import HarnessError, validate_message
 def validate_model_options(options):
     """Validate HTTP settings without reading credentials or opening a connection."""
     required = {'endpoint_env', 'model_env', 'timeout_ms', 'max_completion_tokens'}
-    optional = {'provider', 'thinking', 'reasoning_effort', 'enable_thinking', 'cancellation', 'api_key_env', 'api_key_file', 'transient_retries', 'retry_backoff_ms', 'fit_context_tokens'}
+    optional = {'provider', 'thinking', 'reasoning_effort', 'enable_thinking', 'cancellation', 'api_key_env', 'api_key_file', 'transient_retries', 'retry_backoff_ms', 'fit_context_tokens', 'temperature', 'top_p'}
     if not isinstance(options, dict) or not required <= set(options) or set(options)-required-optional:
         raise ValueError('Invalid model configuration fields')
     provider = options.get('provider', 'openai')
@@ -51,6 +51,14 @@ def validate_model_options(options):
         raise ValueError('model.fit_context_tokens must be a boolean for provider=openai')
     if options.get('cancellation', 'acknowledged') not in ('acknowledged', 'client'):
         raise ValueError('model.cancellation must be acknowledged or client')
+    if 'temperature' in options:
+        t_val = options['temperature']
+        if isinstance(t_val, bool) or not isinstance(t_val, (int, float)) or not (0.0 <= float(t_val) <= 2.0):
+            raise ValueError('model.temperature must be a number between 0.0 and 2.0')
+    if 'top_p' in options:
+        p_val = options['top_p']
+        if isinstance(p_val, bool) or not isinstance(p_val, (int, float)) or not (0.0 < float(p_val) <= 1.0):
+            raise ValueError('model.top_p must be a number in (0.0, 1.0]')
 
 
 class ChatModel:
@@ -259,6 +267,11 @@ class ChatModel:
             self.discard()
             body.update(return_token_ids=True, return_tokens_as_token_ids=True, logprobs=True,
                         top_logprobs=0, temperature=1.0, top_p=1.0, top_k=-1, repetition_penalty=1.0)
+        else:
+            if 'temperature' in self.options:
+                body['temperature'] = float(self.options['temperature'])
+            if 'top_p' in self.options:
+                body['top_p'] = float(self.options['top_p'])
         retries = self.options.get('transient_retries', 0)
         backoff_s = self.options.get('retry_backoff_ms', 500) / 1000.0
         async def post():

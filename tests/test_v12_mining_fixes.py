@@ -547,6 +547,112 @@ class V12MiningReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(summary['errors']), 1)
         self.assertLessEqual(len(summary['errors'][0]['message']), 120)
 
+    async def test_v131_model_options_validate_temperature_and_top_p(self):
+        from harness.model import validate_model_options
+        base = {
+            'endpoint_env': 'E', 'model_env': 'M', 'api_key_env': 'K',
+            'timeout_ms': 10000, 'max_completion_tokens': 512,
+            'temperature': 0.2, 'top_p': 0.9,
+        }
+        validate_model_options(base)
+        with self.assertRaises(ValueError):
+            validate_model_options({**base, 'temperature': 2.5})
+        with self.assertRaises(ValueError):
+            validate_model_options({**base, 'top_p': 0.0})
+
+    async def test_v131_safe_camp_reclaims_crafting_table(self):
+        # Reproduces world-03/04: safe_camp must reclaim placed crafting_table so later smelt_iron_gear doesn't fail!
+        inv = {'crafting_table': 1, 'stone_sword': 1}
+        reclaimed = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': -54, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'nearby_entities': [], 'nearby_blocks': {'names': ['deepslate']},
+                }}}
+            if name == 'place_nearby' and args.get('item') == 'crafting_table':
+                inv['crafting_table'] = 0
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': {'x': 1, 'y': -54, 'z': 0}}}}
+            if name == 'find_blocks' and args.get('block') == 'crafting_table':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': -54, 'z': 0}}]}}
+            if name == 'dig_block':
+                reclaimed.append(args.get('position'))
+                inv['crafting_table'] = 1
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'dug': 'crafting_table'}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'sc1', 'function': {'name': 'skill_safe_camp'}}, {})
+        self.assertEqual(res['status'], 'succeeded', res)
+        self.assertEqual(inv.get('crafting_table'), 1)
+        self.assertGreaterEqual(len(reclaimed), 1)
+
+    async def test_v131_mine_diamond_boots_reports_need_sticks_with_3_diamonds(self):
+        # Reproduces world-05: wearing diamond_boots + 3 diamonds in pocket + 0 sticks -> must return need_sticks_for_diamond_pickaxe immediately!
+        inv = {'iron_pickaxe': 1, 'crafting_table': 1, 'diamond': 3, 'cobblestone': 100}
+        mine_calls = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': -54, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'equipment': {'feet': {'name': 'diamond_boots', 'count': 1}},
+                    'nearby_entities': [], 'nearby_blocks': {'names': ['deepslate', 'crafting_table']},
+                }}}
+            if name == 'mine_diamonds_step':
+                mine_calls.append(args)
+            return {'call_id': call['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'missing'}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'st1', 'function': {'name': 'skill_mine_diamond_boots'}}, {'target_y': -54, 'craft_diamond_pickaxe': True})
+        self.assertEqual(res['status'], 'failed', res)
+        self.assertEqual(res['error']['code'], 'need_sticks_for_diamond_pickaxe')
+        self.assertEqual(len(mine_calls), 0)
+
+    async def test_v131_nether_portal_ensure_water_bucket_crafts_bucket_via_smelt_and_scoops(self):
+        # Reproduces world-01: diamond_pickaxe + iron_pickaxe + 0 bucket -> _ensure_water_bucket calls smelt_iron_gear(3) then scoops water!
+        from harness.hybrid_skills import _SkillContext
+        from harness.nether_portal import NetherPortalBuilder
+        inv = {'diamond_pickaxe': 1, 'iron_pickaxe': 2, 'cobblestone': 40}
+        smelt_called = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'nearby_entities': [], 'nearby_blocks': {'names': ['stone', 'water']},
+                }}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+
+        async def fake_smelt(ctx, args):
+            smelt_called.append(args)
+            inv['bucket'] = 1
+            return True, {'crafted': ['bucket']}
+
+        async def fake_scoop(ctx, radius=32):
+            if inv.get('bucket', 0) > 0:
+                inv['bucket'] = 0
+                inv['water_bucket'] = 1
+                return True
+            return False
+
+        ex._run_smelt_iron_gear = fake_smelt
+        ex._try_scoop_water_bucket = fake_scoop
+        ctx = _SkillContext({'id': 'np_wb'}, {'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20, 'inventory': dict(inv)}, dict(inv))
+        ok = await NetherPortalBuilder(ex, ctx)._ensure_water_bucket()
+        self.assertTrue(ok)
+        self.assertEqual(len(smelt_called), 1)
+        self.assertEqual(inv.get('water_bucket'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
