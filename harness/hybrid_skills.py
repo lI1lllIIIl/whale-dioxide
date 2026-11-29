@@ -528,9 +528,13 @@ class HybridSkillExecutor:
 
     async def _escape_water_to_dry_ground(self, ctx):
         """Relocate onto dry surface ground (Y>=62, 2 air blocks above) when in_water/submerged/low oxygen."""
-        if not (ctx.obs.get('in_water') or ctx.obs.get('submerged') or float(ctx.obs.get('oxygen', 20) or 20) < 15):
+        in_water = bool(ctx.obs.get('in_water') or ctx.obs.get('submerged'))
+        low_oxy = float(ctx.obs.get('oxygen', 20) or 20) < 15
+        if not (in_water or low_oxy):
             return False
-        if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
+        # Never refuse to escape water just because health is low (drowning lowers health!).
+        # Only skip if a hostile is in melee range while we still have full air.
+        if self._nearest_hostile_dist(ctx) <= 5.0 and not (ctx.obs.get('submerged') or low_oxy):
             return False
         pos = ctx.obs.get('position') or {'x': 0, 'y': 62, 'z': 0}
         px, pz = float(pos.get('x', 0)), float(pos.get('z', 0))
@@ -1679,6 +1683,7 @@ class HybridSkillExecutor:
 
     async def _run_gather_wood_and_tools(self, ctx, args):
         target_logs = max(8, int(args.get('target_logs', 8)))
+        await self._escape_water_to_dry_ground(ctx)
         if self._is_dangerous_surface_night(ctx):
             await self._run_escape_and_heal(ctx, {'min_safe_distance': 16})
             await self._refresh_obs(ctx)
@@ -1794,12 +1799,32 @@ class HybridSkillExecutor:
             return False, {'reason': 'underground_no_trees', 'y': cur_y_wood}
         return ok, {'crafted_tools': crafted, **({'food_patrol': food_patrol} if food_patrol else {})}
 
+    async def _quarry_cell_has_hazard(
+        self, ctx, x: int, y: int, z: int, *, check_sides: bool = True, check_falling_above: bool = False
+    ) -> bool:
+        """Inspect adjacent blocks before digging a quarry cell so we never breach rivers/lakes or collapse sand/gravel onto ourselves."""
+        hazards = {'water', 'lava', 'flowing_water', 'flowing_lava'}
+        falling = {'sand', 'red_sand', 'gravel'}
+        checks = ((0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)) if check_sides else ((0, 1, 0),)
+        for dx, dy, dz in checks:
+            ok, info, _ = await self._substep(
+                ctx, 'inspect_block', {'position': {'x': x + dx, 'y': y + dy, 'z': z + dz}}, record_step=False
+            )
+            if ok and isinstance(info, dict):
+                nm = str(info.get('name', ''))
+                if nm in hazards or (info.get('properties') or {}).get('waterlogged') in (True, 'true'):
+                    return True
+                if check_falling_above and dy == 1 and nm in falling:
+                    return True
+        return False
+
     async def _quarry_for_stone(self, ctx, target_cobble):
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         bx, by, bz = int(math.floor(float(cur['x']))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur['z'])))
         skip_air = {'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow'}
         hazard = {'water', 'lava', 'flowing_water', 'flowing_lava'}
         chosen = None
+        chosen_check_sides = True
         for min_steps, check_sides in ((4, True), (2, True), (2, False)):
             for dx, dz in ((1, 0), (0, 1), (-1, 0), (0, -1)):
                 safe = True
@@ -1832,6 +1857,7 @@ class HybridSkillExecutor:
                             break
                 if safe:
                     chosen = (dx, dz)
+                    chosen_check_sides = check_sides
                     break
             if chosen is not None:
                 break
@@ -1842,12 +1868,13 @@ class HybridSkillExecutor:
         stone_steps_deep = 0
         tunnel_floor = by - 1
         last_step = 0
-        # Strict 1-block-per-step staircase down to at most 6 blocks deep so return path stays walkable.
-        for step in range(1, 7):
+        # Strict 1-block-per-step staircase down to at most 6 blocks deep (on 1-wide watery island, stay at surface layer step<=2).
+        max_quarry_steps = 7 if chosen_check_sides else 3
+        for step in range(1, max_quarry_steps):
             if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
                 break
             ceiling_y = min(by + 1, by - step + 3)
-            floor_y = by - step
+            floor_y = (by - step) if chosen_check_sides else (by - min(step, 2))
             step_failed = False
             for y in range(ceiling_y, floor_y - 1, -1):
                 if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
@@ -1863,6 +1890,14 @@ class HybridSkillExecutor:
                     break
                 if bname in skip_air:
                     continue
+                need_side_check = chosen_check_sides or (y < by - 2)
+                if await self._quarry_cell_has_hazard(
+                    ctx, dp['x'], dp['y'], dp['z'],
+                    check_sides=need_side_check,
+                    check_falling_above=(y == ceiling_y),
+                ):
+                    step_failed = True
+                    break
                 if bname in ('stone', 'cobblestone'):
                     exposed_stone = True
                 use_collect = by > 64
@@ -1878,6 +1913,9 @@ class HybridSkillExecutor:
                             d_ok = True
                             await asyncio.sleep(0.25)
                 await self._refresh_obs(ctx)
+                if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+                    await self._escape_water_to_dry_ground(ctx)
+                    return exposed_stone
                 if not d_ok:
                     step_failed = True
                     break
@@ -1891,6 +1929,9 @@ class HybridSkillExecutor:
                 'allow_partial': True, 'timeout': 2500,
             }, record_step=False)
             await self._refresh_obs(ctx)
+            if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+                await self._escape_water_to_dry_ground(ctx)
+                return exposed_stone
             if exposed_stone:
                 stone_steps_deep += 1
                 if stone_steps_deep >= 3:
@@ -1912,6 +1953,8 @@ class HybridSkillExecutor:
                         return exposed_stone
                     if bname in skip_air:
                         continue
+                    if await self._quarry_cell_has_hazard(ctx, tp['x'], tp['y'], tp['z'], check_falling_above=(y == tunnel_floor + 2)):
+                        return exposed_stone
                     use_collect2 = by > 64
                     d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': use_collect2})
                     if not d_ok and isinstance(d_err, dict):
@@ -1924,6 +1967,9 @@ class HybridSkillExecutor:
                                 d_ok = True
                                 await asyncio.sleep(0.25)
                     await self._refresh_obs(ctx)
+                    if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+                        await self._escape_water_to_dry_ground(ctx)
+                        return exposed_stone
                     if not d_ok:
                         break
                 # Step into the newly mined horizontal cell so dropped cobblestone is collected and next column stays in reach!
@@ -2023,14 +2069,22 @@ class HybridSkillExecutor:
                                     break
             if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                inland_tries = 0
                 for ox, oz in ((14, 0), (0, 14), (-14, 0), (0, -14), (16, 16), (-16, 16), (-16, -16), (16, -16)):
+                    if inland_tries >= 4:
+                        break
+                    await self._escape_water_to_dry_ground(ctx)
                     await self._substep(ctx, 'navigate_1321', {
                         'position': {'x': int(round(float(base_p['x']) + ox)), 'z': int(round(float(base_p['z']) + oz))},
                         'allow_partial': True, 'timeout': 4500,
                     }, record_step=False)
                     await self._refresh_obs(ctx)
+                    if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+                        await self._escape_water_to_dry_ground(ctx)
+                        continue
                     now_p = ctx.obs.get('position') or base_p
                     if math.hypot(float(now_p.get('x', 0)) - float(base_p.get('x', 0)), float(now_p.get('z', 0)) - float(base_p.get('z', 0))) >= 4.0:
+                        inland_tries += 1
                         await self._quarry_for_stone(ctx, target_cobble)
                         if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
                             break
@@ -2229,8 +2283,17 @@ class HybridSkillExecutor:
                 await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
             reloc_vecs = ((6, 0), (0, 6), (-6, 0), (0, -6), (12, 12), (-12, 12), (-12, -12), (12, -12), (18, 0), (0, 18), (-18, 0), (0, -18))
             blocked_landings = []
-            iron_goal = max(6, min(target_ingots, 9)) if not has_iron_pick else max(3, min(target_ingots, 6))
-            for _mine_attempt in range(4):
+            # Aim for 9-12 raw iron when caller requests >=9 (funds 2x-3x iron_pickaxe + shield/bucket so Y=-54 never hits pickaxe_exhausted!).
+            # Respect smaller target_ingots (e.g. 3 or 6) without forcing extra passes.
+            if not has_iron_pick:
+                iron_goal = max(6, min(target_ingots, 12)) if target_ingots >= 6 else max(3, target_ingots)
+            else:
+                iron_goal = max(3, min(target_ingots, 9))
+            for _mine_attempt in range(5):
+                if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+                    await self._escape_water_to_dry_ground(ctx)
+                    if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+                        break
                 cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 cur_y = int(math.floor(float(cur.get('y', 64))))
                 need_raw = max(iron_goal, target_ingots - ingots - raw_iron)
@@ -2252,8 +2315,16 @@ class HybridSkillExecutor:
                 if raw_iron + ingots >= iron_goal:
                     break
                 if m_ok and raw_iron + ingots >= 3:
-                    # Keep digging a second fishbone pass only if we got <6 total iron and still have a pickaxe & healthy state
-                    if not has_iron_pick and raw_iron + ingots < 6 and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]) and self._nearest_hostile_dist(ctx) > 8.0 and _mine_attempt < 2:
+                    # Keep digging for a 2nd/3rd backup iron pickaxe (9 ingots on attempts 0-1, 6 ingots on attempt 2) when safe & healthy.
+                    min_continue = min(iron_goal, 9 if _mine_attempt < 2 else 6)
+                    if (
+                        not has_iron_pick
+                        and raw_iron + ingots < min_continue
+                        and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4])
+                        and self._nearest_hostile_dist(ctx) > 8.0
+                        and not (ctx.obs.get('in_water') or ctx.obs.get('submerged'))
+                        and _mine_attempt < 3
+                    ):
                         continue
                     break
                 code = m_res.get('code') if isinstance(m_res, dict) else None
@@ -2278,8 +2349,10 @@ class HybridSkillExecutor:
                     await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
                     if _cover_block_count(ctx.inventory()) > before_cov:
                         continue
-                # On blocked landing (e.g. water/cave edge), relocate away from ALL previously blocked landings (anti-ping-pong!).
-                if code in ('route_blocked', 'unsafe_route') and raw_iron + ingots < 3:
+                # On blocked/unsafe/place_failed landing, relocate away from ALL previously blocked landings until we have >=6 iron (2 pickaxes)!
+                reloc_min_iron = min(iron_goal, 6)
+                if code in ('route_blocked', 'unsafe_route', 'place_failed') and raw_iron + ingots < reloc_min_iron:
+                    await self._escape_water_to_dry_ground(ctx)
                     blocked_landings.append((float(cur.get('x', 0)), float(cur.get('z', 0))))
                     moved = False
                     for r_idx in range(8):
@@ -2289,6 +2362,9 @@ class HybridSkillExecutor:
                             'allow_partial': True, 'timeout': 5000,
                         }, record_step=False)
                         await self._refresh_obs(ctx)
+                        if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
+                            await self._escape_water_to_dry_ground(ctx)
+                            continue
                         now_p = ctx.obs.get('position') or cur
                         nx, nz = float(now_p.get('x', 0)), float(now_p.get('z', 0))
                         if all(math.hypot(nx - bx0, nz - bz0) >= 3.5 for bx0, bz0 in blocked_landings):
@@ -2390,6 +2466,7 @@ class HybridSkillExecutor:
                         return found_f2[0].get('position')
                 return None
 
+            await self._escape_water_to_dry_ground(ctx)
             furnace_pos = await _ensure_local_furnace(allow_existing=True)
             tried_fresh_furnace = False
             refilled_fuel = False
@@ -2589,10 +2666,20 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
         await self._equip_best_weapon(ctx)
         await self._safe_auto_eat(ctx)
-        # Never lie and report succeeded if we still lack iron_pickaxe while sitting on >=3 ingots (world-03!).
+        # Never lie and report succeeded if we still lack iron_pickaxe (world-03 >=3 ingots, or world-06 only 1-2 ingots!).
         if not has_iron_pick_now and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
             return False, {
                 'reason': 'failed_to_craft_iron_pickaxe',
+                'smelted': smelted,
+                'iron_ingot': int(ctx.inventory().get('iron_ingot', 0)),
+                'meat_cooked': meat_cooked,
+                'crafted': crafted,
+                'equipped': equipped,
+                'lava_scooped': lava_scooped,
+            }
+        if not has_iron_pick and not has_iron_pick_now and not crafted:
+            return False, {
+                'reason': 'need_more_iron_for_pickaxe',
                 'smelted': smelted,
                 'iron_ingot': int(ctx.inventory().get('iron_ingot', 0)),
                 'meat_cooked': meat_cooked,
@@ -2936,6 +3023,30 @@ class HybridSkillExecutor:
 
         cur_y = float((ctx.obs.get('position') or {}).get('y', 64))
         diamonds_now = int(ctx.inventory().get('diamond', 0))
+        has_dpick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+        if stop_reason == 'pickaxe_exhausted' and not _goal_met():
+            # If we JUST crafted diamond_boots in this call, report success; otherwise report honest need_iron_pickaxe
+            # so Task/Thinking immediately call skill_smelt_iron_gear instead of looping skill_mine_diamond_boots!
+            if has_boots_now and not already_has_boots:
+                return True, {
+                    'diamond_boots': True,
+                    'diamond_pickaxe': has_dpick_now,
+                    'diamonds': diamonds_now,
+                    'segments': segments_done,
+                    'lava_scooped': lava_scooped,
+                    'reason': stop_reason,
+                    'position': ctx.obs.get('position'),
+                }
+            return False, {
+                'diamond_boots': has_boots_now,
+                'diamond_pickaxe': has_dpick_now,
+                'diamonds': diamonds_now,
+                'segments': segments_done,
+                'lava_scooped': lava_scooped,
+                'reason': 'pickaxe_exhausted',
+                'hint': 'All iron pickaxes broke underground; call skill_smelt_iron_gear to craft fresh iron_pickaxe(s) before continuing diamond mining.',
+                'position': ctx.obs.get('position'),
+            }
         hard_stop = stop_reason in (
             'pickaxe_exhausted', 'hostile_or_low_health', 'unsafe_route',
             'place_failed', 'route_blocked', 'stagnant_descent', 'mining_stopped',
@@ -2948,7 +3059,7 @@ class HybridSkillExecutor:
         if has_boots_now:
             return True, {
                 'diamond_boots': True,
-                'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'),
+                'diamond_pickaxe': has_dpick_now,
                 'diamonds': diamonds_now,
                 'segments': segments_done,
                 'lava_scooped': lava_scooped,
