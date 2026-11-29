@@ -19,8 +19,11 @@ PHASE PROGRESSION:
 4. Flint & Steel:
    - Watch `gravel` via `watch_blocks` or `find_blocks`. Dig `gravel` with `dig_block(collect=true)` until you get 1 `flint` (if it drops `gravel` instead of `flint`, place that `gravel` block back with `place_block` and dig it again until `flint` drops).
    - Craft `flint_and_steel` (`1 iron_ingot + 1 flint`; smelt iron if needed).
-5. Underground Lava Pool -> Hot Stuff -> 10 Obsidian:
-   - At deep Y (`Y=-54` to `-45`), keep `lava` in `watch_blocks` and explore via `dig_tunnel(direction=..., steps=4)` until `watched_blocks.lava` appears.
+5. Reach Deep Lava Layer & Underground Lava Pool -> Hot Stuff -> 10 Obsidian:
+   - Check your current `position.y` first:
+     * If `position.y > -45` (for example, you spawned on the surface with a diamond_pickaxe or returned to the surface for water), do NOT wander on the surface looking for lava — first descend safely down to `Y=-54` using `dig_staircase(direction=..., steps=4)` (rotating direction if blocked by water/cave).
+     * If `position.y <= -45` (you are already underground after mining diamonds), skip descending and stay at deep Y (`Y=-54` to `-45`).
+   - Once at deep Y (`Y=-54` to `-45`), keep `lava` (and `gravel`, `obsidian`, `nether_portal`) in `watch_blocks` and explore horizontally via `dig_tunnel(direction=..., steps=4)` until `watched_blocks.lava` appears.
    - Approach the lava pool safely on solid ground.
    - **Hot Stuff**: If carrying an empty `bucket` and you have not yet earned `Hot Stuff`, scoop one lava source block into `lava_bucket`.
    - **Obsidian (>= 10)**: Use `water_bucket` on a solid block adjacent to lava source blocks so water converts lava to `obsidian`, scoop the water back with `bucket`, then mine `obsidian` with `diamond_pickaxe` (`dig_block(collect=true)`). Repeat until you hold >= 10 `obsidian`.
