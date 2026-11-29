@@ -59,7 +59,8 @@
         "skill_hunt_food",
         "skill_smelt_iron_gear",
         "skill_safe_camp",
-        "skill_mine_diamond_boots"
+        "skill_mine_diamond_boots",
+        "skill_build_nether_portal"
       ]
     },
     "thinking": {

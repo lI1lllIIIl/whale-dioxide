@@ -37,8 +37,8 @@ GPU_LOCK = HOST / '.runtime/local-map-gpu0.lock'
 
 GOAL = (
     'Survive in this natural world, progress through wood, stone, and iron gear '
-    '(iron_pickaxe, lava_bucket, shield, iron armor), descend safely to Y=-54, '
-    'mine 4 diamonds, and craft and equip diamond_boots.'
+    '(iron_pickaxe, bucket, shield, iron armor), descend safely to Y=-54, '
+    'craft and equip diamond_boots and diamond_pickaxe, then build, light, and enter a Nether Portal.'
 )
 
 
