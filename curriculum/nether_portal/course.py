@@ -243,7 +243,7 @@ def create_course(checkpoint_manifest):
         objective=objective_for,
         prompt=Path(__file__).with_name('prompt.txt'),
         excluded_task_tools=(),
-        extra_tools=(('task', ('watch_blocks',)),),
+        extra_tools=(('task', ('watch_blocks',)), ('task', ('skill_build_nether_portal',))),
         metric='enter_nether',
         extra_learning_config=extra_learning_config,
     )

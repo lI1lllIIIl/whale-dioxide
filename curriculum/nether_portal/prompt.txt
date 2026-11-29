@@ -2,7 +2,7 @@ V13 SURVIVAL-TO-NETHER-PORTAL PROGRESSION STRATEGY:
 Your objective is to progress safely from survival through diamond_boots and diamond_pickaxe, obtain a water_bucket, lava_bucket (Hot Stuff advancement), flint_and_steel, and >= 10 obsidian from an underground lava pool, then build, light, and enter a Nether Portal.
 
 TOOLS & WATCH LIST:
-- Use composite skills (`skill_gather_wood_and_tools`, `skill_stone_age`, `skill_smelt_iron_gear`, `skill_mine_diamond_boots`, `skill_safe_camp`, `skill_escape_and_heal`) for wood/stone/iron/diamond progression and combat safety.
+- Use composite skills (`skill_gather_wood_and_tools`, `skill_stone_age`, `skill_smelt_iron_gear`, `skill_mine_diamond_boots`, `skill_build_nether_portal`, `skill_safe_camp`, `skill_escape_and_heal`) as primary actions across the entire survival-to-nether progression.
 - For the post-diamond phase (flint, underground lava pool, water-to-obsidian, building & lighting the portal, entering the Nether), use basic atomic tools (`watch_blocks`, `dig_tunnel`, `dig_staircase`, `find_blocks`, `inspect_block`, `dig_block`, `place_block`, `navigate`, `craft`, `equip`, `interact`, `use_item`).
 - ALWAYS call `watch_blocks(blocks=["lava", "gravel", "obsidian", "nether_portal"], mode="replace")` once you are ready to look for flint/lava/obsidian so `observation.state.watched_blocks` automatically shows the single nearest coordinate of each target block within 32 blocks.
 - ALWAYS check live `inventory` (never assume advancements mean you still hold items after death).
@@ -16,7 +16,11 @@ PHASE PROGRESSION:
    - Before descending deep for obsidian, make sure you have a `water_bucket` (if you only have an empty `bucket`, find `water` and fill it with `interact` / `use_item`).
 3. Diamond Boots & Diamond Pickaxe (Y=-54):
    - Call `skill_mine_diamond_boots(target_y=-54, craft_diamond_pickaxe=true)` to descend safely to Y=-54, craft & equip `diamond_boots` (4 diamonds), and continue mining 3 more diamonds to craft `diamond_pickaxe`.
-4. Flint & Steel:
+4. Nether Portal (PRIMARY — use `skill_build_nether_portal`):
+   - Once you hold `diamond_pickaxe` (or >=10 `obsidian`), `water_bucket` (or empty `bucket` near water), and >=1 `iron_ingot` (or `flint_and_steel`), call `skill_build_nether_portal(enter_nether=true)` directly! It deterministically gathers flint, crafts flint_and_steel, finds an underground lava pool, scoops optional `lava_bucket` (Hot Stuff) with a spare bucket, water-casts and mines 10 obsidian, builds a 4x5 cornerless portal frame, lights it, and enters `the_nether`.
+   - Only fall back to manual atomic tools below if `skill_build_nether_portal` reports a missing prerequisite (e.g. `need_diamond_pickaxe` -> `skill_mine_diamond_boots(craft_diamond_pickaxe=true)`, `need_water_bucket` / `need_iron_for_flint_and_steel` -> `skill_smelt_iron_gear`).
+
+5. Atomic Fallback (Flint & Steel / Obsidian / Portal):
    - Watch `gravel` via `watch_blocks` or `find_blocks`. Dig `gravel` with `dig_block(collect=true)` until you get 1 `flint` (if it drops `gravel` instead of `flint`, place that `gravel` block back with `place_block` and dig it again until `flint` drops).
    - Craft `flint_and_steel` (`1 iron_ingot + 1 flint`; smelt iron if needed).
 5. Reach Deep Lava Layer & Underground Lava Pool -> Hot Stuff -> 10 Obsidian:

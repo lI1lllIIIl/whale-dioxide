@@ -143,6 +143,26 @@ HYBRID_TOOLS = [
         },
     },
     {
+        'name': 'skill_build_nether_portal',
+        'description': (
+            'Deterministic Nether Portal workflow: obtains flint_and_steel (gravel place/dig loop + iron), '
+            'ensures water_bucket, finds an underground lava pool (optional Hot Stuff lava_bucket with spare bucket), '
+            'water-casts and mines >=10 obsidian with diamond_pickaxe, builds a 4x5 obsidian portal frame, '
+            'lights it with flint_and_steel, and walks inside to enter the_nether.'
+        ),
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'target_obsidian': {'type': 'integer', 'minimum': 10, 'maximum': 14, 'description': 'Obsidian count to collect before building (default 10).'},
+                'enter_nether': {'type': 'boolean', 'description': 'If true (default), walk into the lit portal until dimension becomes the_nether.'},
+                'max_search_segments': {'type': 'integer', 'minimum': 1, 'maximum': 16, 'description': 'Max bounded staircase/tunnel segments when searching for lava (default 8).'},
+                'get_hot_stuff': {'type': 'boolean', 'description': 'If true (default) and holding a spare empty bucket, scoop 1 lava_bucket before water-casting.'},
+            },
+            'required': [],
+            'additionalProperties': False,
+        },
+    },
+    {
         'name': 'watch_blocks',
         'description': (
             'Add, replace, or remove block names in the observation watch list (e.g. ["lava", "gravel", "obsidian", "nether_portal"]). '
@@ -1339,6 +1359,39 @@ class HybridSkillExecutor:
                 return True
         return int(ctx.inventory().get('water_bucket', 0)) > 0
 
+    async def _try_grab_one_gravel(self, ctx, *, radius=14):
+        """Opportunistically pocket 1 nearby dry gravel block while on surface/stone layer for later flint_and_steel."""
+        inv = ctx.inventory()
+        if int(inv.get('gravel', 0)) > 0 or int(inv.get('flint', 0)) > 0 or int(inv.get('flint_and_steel', 0)) > 0:
+            return False
+        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 12.0:
+            return False
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'gravel', 'radius': radius, 'limit': 8}, record_step=False)
+        if not (ok and isinstance(found, list)):
+            return False
+        cands = []
+        for entry in found:
+            pos = entry.get('position') if isinstance(entry, dict) else None
+            if not isinstance(pos, dict):
+                continue
+            if abs(float(pos.get('y', cur_y)) - cur_y) > 4.0:
+                continue
+            cands.append((_dist3d(cur, pos), pos))
+        for dist, pos in sorted(cands, key=lambda x: x[0])[:2]:
+            if dist > 12.0 or self._nearest_hostile_dist(ctx) <= 6.5:
+                break
+            d_ok, _, _ = await self._substep(ctx, 'dig_block', {
+                'position': {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])},
+                'collect': True,
+            })
+            await self._refresh_obs(ctx)
+            inv2 = ctx.inventory()
+            if d_ok and (int(inv2.get('gravel', 0)) > 0 or int(inv2.get('flint', 0)) > 0):
+                return True
+        return False
+
     async def _scan_surface_food_target(self, ctx, *, skip_positions=None, skip_entity_ids=None):
         """Find nearest eligible surface food target: hay_block, food animal, sweet_berry_bush, or dropped food."""
         skip_positions = skip_positions or set()
@@ -2438,6 +2491,7 @@ class HybridSkillExecutor:
             lava_scooped = await self._try_scoop_lava_bucket(ctx, radius=16)
         if int(ctx.inventory().get('bucket', 0)) > 0 and int(ctx.inventory().get('water_bucket', 0)) <= 0:
             await self._try_scoop_water_bucket(ctx, radius=16)
+        await self._try_grab_one_gravel(ctx, radius=14)
 
         # 3) shield (1 iron + 6 planks) -> equip off-hand
         if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and int(ctx.inventory().get('iron_ingot', 0)) >= 1:
@@ -2886,6 +2940,10 @@ class HybridSkillExecutor:
         await self._safe_auto_eat(ctx)
         return True, {'health': ctx.obs.get('health'), 'food': ctx.obs.get('food')}
 
+    async def _run_build_nether_portal(self, ctx, args):
+        from .nether_portal import run_build_nether_portal
+        return await run_build_nether_portal(self, ctx, args or {})
+
     async def _run_watch_blocks(self, ctx, args):
         raw = args.get('blocks') or []
         names = []
@@ -2932,6 +2990,7 @@ class HybridSkillExecutor:
                 'skill_smelt_iron_gear': self._run_smelt_iron_gear,
                 'skill_safe_camp': self._run_safe_camp,
                 'skill_mine_diamond_boots': self._run_mine_diamond_boots,
+                'skill_build_nether_portal': self._run_build_nether_portal,
                 'watch_blocks': self._run_watch_blocks,
             }
             ok, details = await handlers[skill_name](ctx, args)
