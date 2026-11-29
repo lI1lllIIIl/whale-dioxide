@@ -385,9 +385,10 @@ class V12MiningReliabilityTests(unittest.IsolatedAsyncioTestCase):
         ex = HybridSkillExecutor(g, fake_exec)
         res = await ex({'id': 'sm_coal', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 12})
         self.assertEqual(res['status'], 'succeeded', res)
-        self.assertEqual(len(smelt_calls), 1)
-        self.assertEqual(smelt_calls[0]['count'], 12)
-        self.assertEqual(smelt_calls[0]['fuel_count'], 2)
+        self.assertEqual(len(smelt_calls), 2)
+        self.assertEqual([c['count'] for c in smelt_calls], [8, 4])
+        self.assertTrue(all(1 <= c['count'] <= 8 for c in smelt_calls))
+        self.assertEqual([c['fuel_count'] for c in smelt_calls], [1, 1])
 
         # Plank fuel ratio test: 6 raw_iron with 12 planks -> uses 4 planks (not 6!), leaving zero leftover planks in furnace!
         inv2 = {'raw_iron': 6, 'oak_planks': 12, 'furnace': 1, 'crafting_table': 1, 'stick': 6, 'stone_pickaxe': 1}
@@ -656,3 +657,87 @@ class V12MiningReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+    async def test_v133_smelt_iron_never_exceeds_schema_max_count_8(self):
+        """Reproduces eval-v13.2 world-02/06/08: carrying 12 raw_iron must smelt in batches <= 8 (official mc-agent-api schema)."""
+        inv = {'raw_iron': 12, 'coal': 4, 'stone_pickaxe': 1, 'furnace': 1, 'crafting_table': 1, 'stick': 8, 'oak_planks': 16}
+        smelt_counts = []
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': 'observe', 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [], 'time': {'is_day': True},
+                }}}
+            if name == 'find_blocks':
+                if args.get('block') == 'furnace':
+                    return {'call_id': call['id'], 'tool': 'find_blocks', 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': 16, 'z': 0}}]}}
+                return {'call_id': call['id'], 'tool': 'find_blocks', 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'smelt':
+                cnt = int(args.get('count', 0))
+                fcnt = int(args.get('fuel_count', 1))
+                smelt_counts.append((cnt, fcnt))
+                if cnt > 8 or cnt < 1:
+                    return {'call_id': call['id'], 'tool': 'smelt', 'status': 'failed', 'error': {'code': 'invalid_arguments', 'message': f'range=[1, 8]; got={cnt}'}}
+                inv['raw_iron'] = max(0, inv['raw_iron'] - cnt)
+                inv['iron_ingot'] = inv.get('iron_ingot', 0) + cnt
+                inv['coal'] = max(0, inv['coal'] - fcnt)
+                return {'call_id': call['id'], 'tool': 'smelt', 'status': 'succeeded', 'data': {'result': {'produced': cnt}}}
+            if name == 'craft':
+                item = args['item']
+                if item == 'iron_pickaxe' and inv.get('iron_ingot', 0) >= 3 and inv.get('stick', 0) >= 2:
+                    inv['iron_ingot'] -= 3; inv['stick'] -= 2; inv['iron_pickaxe'] = inv.get('iron_pickaxe', 0) + 1
+                elif item == 'bucket' and inv.get('iron_ingot', 0) >= 3:
+                    inv['iron_ingot'] -= 3; inv['bucket'] = inv.get('bucket', 0) + 1
+                elif item == 'shield' and inv.get('iron_ingot', 0) >= 1:
+                    inv['iron_ingot'] -= 1; inv['shield'] = inv.get('shield', 0) + 1
+                elif item == 'stick' and inv.get('oak_planks', 0) >= 2:
+                    inv['oak_planks'] -= 2; inv['stick'] = inv.get('stick', 0) + 4
+                return {'call_id': call['id'], 'tool': 'craft', 'status': 'succeeded', 'data': {'result': {}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'sm12', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 12})
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertTrue(len(smelt_counts) >= 2)
+        self.assertTrue(all(1 <= c <= 8 for c, _ in smelt_counts), f'Invalid smelt counts: {smelt_counts}')
+        self.assertGreaterEqual(inv.get('iron_pickaxe', 0), 2)
+
+    async def test_v133_mine_diamond_boots_deep_auto_refills_iron_pickaxe(self):
+        """Reproduces eval-v13.2 world-03/04/05: deep at Y=-54 with 0 iron_pickaxe + stone_pickaxe + table triggers auto-smelt."""
+        inv = {'stone_pickaxe': 1, 'crafting_table': 1, 'cobblestone': 64, 'stick': 4, 'diamond': 2}
+        smelt_invoked = []
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': 'observe', 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': -54, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [], 'time': {'is_day': True},
+                }}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        async def fake_smelt_iron(ctx, sargs):
+            smelt_invoked.append(sargs)
+            inv['iron_pickaxe'] = 2
+            return True, {'crafted': ['iron_pickaxe', 'iron_pickaxe']}
+        ex._run_smelt_iron_gear = fake_smelt_iron
+        # Stub mine_diamonds_step to immediately add 2 diamonds -> 4 diamonds -> diamond_boots!
+        async def fake_exec2(call, args):
+            name = call['function']['name']
+            if name == 'mine_diamonds_step':
+                inv['diamond'] = inv.get('diamond', 0) + 2
+                return {'call_id': call['id'], 'tool': 'mine_diamonds_step', 'status': 'succeeded', 'data': {'result': {'diamonds_found': 2}}}
+            if name == 'craft' and args.get('item') == 'diamond_boots':
+                inv['diamond'] -= 4; inv['diamond_boots'] = 1
+                return {'call_id': call['id'], 'tool': 'craft', 'status': 'succeeded', 'data': {'result': {}}}
+            return await fake_exec(call, args)
+        g.execute = fake_exec2
+        ex.execute = fake_exec2
+        res = await ex({'id': 'dp_refill', 'function': {'name': 'skill_mine_diamond_boots'}}, {'target_y': -54, 'max_segments': 4})
+        self.assertEqual(len(smelt_invoked), 1)
+        self.assertEqual(res['status'], 'succeeded')
+        self.assertEqual(inv.get('diamond_boots', 0), 1)
+

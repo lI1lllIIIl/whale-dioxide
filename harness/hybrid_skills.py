@@ -2345,7 +2345,7 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
             if _cover_block_count(ctx.inventory()) < COVER_BLOCK_RESERVE:
                 await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
-            reloc_vecs = ((6, 0), (0, 6), (-6, 0), (0, -6), (12, 12), (-12, 12), (-12, -12), (12, -12), (18, 0), (0, 18), (-18, 0), (0, -18))
+            reloc_vecs = ((8, 0), (0, 8), (-8, 0), (0, -8), (14, 14), (-14, 14), (-14, -14), (14, -14), (24, 0), (0, 24), (-24, 0), (0, -24))
             blocked_landings = []
             # Aim for 9-12 raw iron when caller requests >=9 (funds 2x iron_pickaxe + bucket/shield so Y=-54 & Nether Portal never run dry!).
             # Respect smaller target_ingots (e.g. 3 or 6) without forcing extra passes.
@@ -2430,6 +2430,31 @@ class HybridSkillExecutor:
                     await self._escape_water_to_dry_ground(ctx)
                     blocked_landings.append((float(cur.get('x', 0)), float(cur.get('z', 0))))
                     moved = False
+                    # world-01 fix: when surface/riverbank mine_iron hits unsafe_route (deep water), actively seek dry high ground (y>=63) first!
+                    if code == 'unsafe_route' and cur_y >= 48:
+                        for dry_blk in ('grass_block', 'stone', 'dirt'):
+                            f_ok, dry_cands, _ = await self._substep(ctx, 'find_blocks', {'block': dry_blk, 'radius': 32, 'limit': 24}, record_step=False)
+                            if not (f_ok and isinstance(dry_cands, list)):
+                                continue
+                            for dc in dry_cands:
+                                dp = dc.get('position') if isinstance(dc, dict) else None
+                                if not isinstance(dp, dict) or float(dp.get('y', 0)) < 63.0:
+                                    continue
+                                dx0, dz0 = float(dp['x']), float(dp['z'])
+                                if any(math.hypot(dx0 - bx0, dz0 - bz0) < 7.0 for bx0, bz0 in blocked_landings):
+                                    continue
+                                await self._substep(ctx, 'navigate_1321', {
+                                    'position': {'x': int(dp['x']), 'y': int(dp['y']) + 1, 'z': int(dp['z'])},
+                                    'allow_partial': True, 'timeout': 5000,
+                                }, record_step=False)
+                                await self._refresh_obs(ctx)
+                                if not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+                                    now_p0 = ctx.obs.get('position') or cur
+                                    if all(math.hypot(float(now_p0.get('x', 0)) - bx0, float(now_p0.get('z', 0)) - bz0) >= 4.0 for bx0, bz0 in blocked_landings):
+                                        moved = True
+                                        break
+                            if moved:
+                                break
                     # Underground (Y<48): never waste 8x5s=40s pathfinding through solid stone walls! Try at most 2 quick cave hops then tunnel directly.
                     max_hops = 6 if cur_y >= 48 else 2
                     hop_timeout = 4000 if cur_y >= 48 else 2000
@@ -2476,11 +2501,11 @@ class HybridSkillExecutor:
                 for cf in ('coal', 'charcoal'):
                     cnt = int(inv_cur.get(cf, 0))
                     if cnt > 0:
-                        # Single smelt call supports multi-coal batches (up to 24 items) to avoid redundant furnace reload cycles.
-                        b = min(24, need_raw, cnt * 8)
+                        # Official mc-agent-api smelt schema strictly enforces count in [1, 8]; outer while loop smelts multi-batch totals cleanly!
+                        b = min(8, need_raw, cnt * 8)
                         return cf, b, max(1, (b + 7) // 8)
                 if int(inv_cur.get('lava_bucket', 0)) > 0:
-                    return 'lava_bucket', min(24, need_raw), 1
+                    return 'lava_bucket', min(8, need_raw), 1
                 reserve_planks = 8 if int(inv_cur.get('crafting_table', 0)) <= 0 else 4
                 wood_equiv = _count_matching(inv_cur, PLANK_TYPES) + _count_matching(inv_cur, WOOD_LOGS) * 4
                 surplus_planks = max(0, wood_equiv - reserve_planks)
@@ -2489,8 +2514,8 @@ class HybridSkillExecutor:
                         cnt = int(inv_cur.get(pf, 0))
                         if cnt > 0:
                             avail_planks = min(cnt, surplus_planks)
-                            # 1 plank smelts 1.5 items -> exact fuel_cnt = ceil(b * 2 / 3) prevents unburned planks jamming the furnace!
-                            b = min(12, need_raw, max(1, (avail_planks * 3) // 2))
+                            # 1 plank smelts 1.5 items -> exact fuel_cnt = ceil(b * 2 / 3), strictly capped at count <= 8!
+                            b = min(8, need_raw, max(1, (avail_planks * 3) // 2))
                             f_cnt = max(1, min(avail_planks, (b * 2 + 2) // 3))
                             if b > 0:
                                 return pf, b, f_cnt
@@ -2500,7 +2525,7 @@ class HybridSkillExecutor:
                             cnt = int(inv_cur.get(lf, 0))
                             if cnt > 0:
                                 avail_logs = min(cnt, surplus_logs)
-                                b = min(12, need_raw, max(1, (avail_logs * 3) // 2))
+                                b = min(8, need_raw, max(1, (avail_logs * 3) // 2))
                                 f_cnt = max(1, min(avail_logs, (b * 2 + 2) // 3))
                                 if b > 0:
                                     return lf, b, f_cnt
@@ -2510,12 +2535,12 @@ class HybridSkillExecutor:
                         return wt, 1, 1
                 surplus_sticks = max(0, int(inv_cur.get('stick', 0)) - 6)
                 if surplus_sticks >= 2:
-                    b = min(8, need_raw, surplus_sticks // 2)
+                    b = min(4, need_raw, surplus_sticks // 2)
                     return 'stick', b, b * 2
                 for wf in ('white_wool', 'brown_wool', 'gray_wool', 'light_gray_wool', 'black_wool', 'pink_wool'):
                     cnt = int(inv_cur.get(wf, 0))
                     if cnt >= 2:
-                        b = min(8, need_raw, cnt // 2)
+                        b = min(4, need_raw, cnt // 2)
                         return wf, b, b * 2
                 return None, 0, 0
 
@@ -2926,6 +2951,21 @@ class HybridSkillExecutor:
                 await self._safe_craft(ctx, 'iron_pickaxe', 1)
                 await self._refresh_obs(ctx)
                 await self._reclaim_nearby_crafting_table(ctx)
+        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
+            cur_y_ip = float((ctx.obs.get('position') or {}).get('y', 64))
+            inv_ip = ctx.inventory()
+            has_deep_refill_kit = (
+                cur_y_ip < 0.0
+                and int(inv_ip.get('crafting_table', 0)) > 0
+                and (
+                    _has_any(inv_ip, ctx.obs.get('held_item'), PICKAXES[:4])
+                    or (_stone_material_count(inv_ip) >= 3 and (int(inv_ip.get('stick', 0)) >= 2 or _count_matching(inv_ip, PLANK_TYPES) + _count_matching(inv_ip, WOOD_LOGS) * 4 >= 2))
+                )
+            )
+            if has_deep_refill_kit:
+                # Reproduces world-03/04/05 post-pickaxe_exhausted deadlock: ascend & smelt 6 iron -> 2x iron_pickaxe seamlessly!
+                await self._run_smelt_iron_gear(ctx, {'target_ingots': 6})
+                await self._refresh_obs(ctx)
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
             return False, {'reason': 'need_iron_pickaxe', 'hint': 'Live inventory has NO iron_pickaxe (check inventory, not advancements). Rebuild wood -> stone -> iron_pickaxe first.'}
         # Guarantee a pocket crafting_table before descending deep so Y=-54 pickaxe refills never fail with need_crafting_table!

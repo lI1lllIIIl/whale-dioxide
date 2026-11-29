@@ -26,7 +26,7 @@
         "transient_retries": 3,
         "retry_backoff_ms": 1000,
         "enable_thinking": false,
-        "temperature": 0.1,
+        "temperature": 0.35,
         "top_p": 0.9
       },
       "prompt_file": "prompts/distilled-v2/task.txt",
