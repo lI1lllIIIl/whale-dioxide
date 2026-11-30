@@ -408,6 +408,22 @@ class NetherPortalBuilder:
                     await self.ex._refresh_obs(self.ctx)
                     inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0:
+            has_pick = any(int(inv.get(p, 0)) > 0 for p in ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'))
+            if has_pick and hasattr(self.ex, '_run_smelt_iron_gear'):
+                cur_y_i = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                if cur_y_i < -16.0:
+                    hi = 0
+                    for _ in range(8):
+                        if float((self.ctx.obs.get('position') or {}).get('y', 64)) >= 4.0:
+                            break
+                        climbed_i = await self._ascend_staircase_steps(CARDINAL_HEADINGS[hi % 4], steps=8)
+                        if climbed_i < 3:
+                            hi += 1
+                        await self.ex._refresh_obs(self.ctx)
+                await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 1})
+                await self.ex._refresh_obs(self.ctx)
+                inv = self.ctx.inventory()
+        if int(inv.get('iron_ingot', 0)) <= 0:
             return False, 'need_iron_for_flint_and_steel'
 
         # Step 2: Ensure flint >= 1 via radius-64 gravel scan; if in deepslate (y<10) ascend to stone/surface layer!
@@ -706,23 +722,23 @@ class NetherPortalBuilder:
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             heading = CARDINAL_HEADINGS[heading_idx % 4]
             if cur_y > -48:
-                ok, err, _ = await self.ex._substep(
+                ok, res_or_err, _ = await self.ex._substep(
                     self.ctx,
                     'dig_staircase',
                     {'direction': heading, 'steps': 8},
                 )
             else:
-                ok, err, _ = await self.ex._substep(
+                ok, res_or_err, _ = await self.ex._substep(
                     self.ctx,
                     'dig_tunnel',
                     {'direction': heading, 'steps': 4},
                 )
             await self.ex._refresh_obs(self.ctx)
             new_y = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
-            if not ok and isinstance(err, dict):
-                code = err.get('code') or ''
-                last_err_msg = str(err.get('message') or code)
-                details = err.get('details') if isinstance(err.get('details'), dict) else {}
+            if not ok and isinstance(res_or_err, dict):
+                code = res_or_err.get('code') or ''
+                last_err_msg = str(res_or_err.get('message') or code)
+                details = res_or_err.get('details') if isinstance(res_or_err.get('details'), dict) else {}
                 if code == 'liquid_at_cut' and details.get('block') == 'lava':
                     lava = await _scan()
                     if lava:
@@ -730,6 +746,19 @@ class NetherPortalBuilder:
                 heading_idx += 1
                 if cur_y > -48 and (cur_y - new_y) < 1.5:
                     consecutive_blocked += 1
+                else:
+                    consecutive_blocked = 0
+            elif ok and isinstance(res_or_err, dict) and res_or_err.get('stopped') == 'iron_exposed':
+                ore_p = res_or_err.get('ore_position')
+                if isinstance(ore_p, dict) and {'x', 'y', 'z'} <= set(ore_p.keys()):
+                    opos = (int(ore_p['x']), int(ore_p['y']), int(ore_p['z']))
+                    if await self._is_safe_to_dig(opos):
+                        await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*opos), 'collect': True}, record_step=False)
+                        await self.ex._refresh_obs(self.ctx)
+                if int(res_or_err.get('steps_completed') or 0) == 0:
+                    heading_idx += 1
+                    if cur_y > -48 and (cur_y - new_y) < 1.5:
+                        consecutive_blocked += 1
                 else:
                     consecutive_blocked = 0
             else:
@@ -1135,6 +1164,7 @@ class NetherPortalBuilder:
                 rejected_lava.add(lava_pos)
                 continue
 
+            obs_before_cast = int(self.ctx.inventory().get('obsidian', 0))
             # Pour water at bank edge so water flows across lava and converts surface to obsidian
             await self._step_away_from({pour}, preferred=stand)
             p_ok, _, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*pour), 'item': 'water_bucket'})
@@ -1212,6 +1242,17 @@ class NetherPortalBuilder:
             if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
                 break
             meta['obsidian_mined'] += await self._mine_safe_obsidian_nearby(target_obsidian, stand_pos=stand)
+            if int(self.ctx.inventory().get('obsidian', 0)) <= obs_before_cast:
+                rejected_lava.add(lava_pos)
+                ckey0 = (lava_pos[0] // 14, lava_pos[1] // 6, lava_pos[2] // 14)
+                cluster_fail_counts[ckey0] = cluster_fail_counts.get(ckey0, 0) + 1
+                if cluster_fail_counts[ckey0] >= 2:
+                    for entry in lava:
+                        lp = entry.get('position') if isinstance(entry, dict) else None
+                        if isinstance(lp, dict):
+                            ex_x, ex_y, ex_z = int(lp['x']), int(lp['y']), int(lp['z'])
+                            if math.hypot(ex_x - lava_pos[0], ex_z - lava_pos[2]) <= 16.0 and abs(ex_y - lava_pos[1]) <= 6:
+                                rejected_lava.add((ex_x, ex_y, ex_z))
 
         ok_final = int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian
         if not ok_final:
@@ -1567,11 +1608,22 @@ class NetherPortalBuilder:
         if not obs_ok:
             return False, obs_meta
 
-        # Phase 2: Ensure ignition (flint_and_steel via gravel scan / stone-layer ascent, or lava+wood fallback)
+        # Phase 1.5: Opportunistic Hot Stuff (+15 pts) & backup lava ignition while still near the lava pool
+        hot_done_now = hasattr(self.ex, '_hot_stuff_done') and self.ex._hot_stuff_done(self.ctx)
+        if get_hot_stuff and not hot_done_now and int(self.ctx.inventory().get('bucket', 0)) > 0 and int(self.ctx.inventory().get('lava_bucket', 0)) <= 0:
+            if hasattr(self.ex, '_try_scoop_lava_bucket'):
+                if await self.ex._try_scoop_lava_bucket(self.ctx, radius=14):
+                    obs_meta['hot_stuff_scooped'] = True
+
+        # Phase 2: Ensure ignition (flint_and_steel via gravel scan / iron smelt / ascent, or lava+wood fallback)
         fas_ok, fas_err = await self._ensure_flint_and_steel()
         ignition_mode = 'flint_and_steel'
         if not fas_ok:
             inv_now = self.ctx.inventory()
+            if int(inv_now.get('lava_bucket', 0)) <= 0 and int(inv_now.get('bucket', 0)) > 0 and _first_flammable_wood(inv_now) is not None and hasattr(self.ex, '_try_scoop_lava_bucket'):
+                await self.ex._try_scoop_lava_bucket(self.ctx, radius=24)
+                await self.ex._refresh_obs(self.ctx)
+                inv_now = self.ctx.inventory()
             if int(inv_now.get('lava_bucket', 0)) > 0 and _first_flammable_wood(inv_now) is not None:
                 ignition_mode = 'lava_wood_fallback'
             else:
