@@ -346,6 +346,11 @@ class V139RegressionTests(unittest.IsolatedAsyncioTestCase):
                 staircase_calls.append(args)
                 pos['y'] = -54.0
                 return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'steps_completed': 8}}}
+            if name in ('navigate', 'navigate_1321') and isinstance(args.get('position'), dict):
+                for k in ('x', 'y', 'z'):
+                    if k in args['position']:
+                        pos[k] = float(args['position'][k])
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'position': dict(pos)}}}
             if name == 'interact_with_item':
                 if args.get('item') == 'water_bucket':
                     inv['obsidian'] = 10  # simulate obsidian cast & mined
@@ -464,12 +469,88 @@ class V139RegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mgr.check(Mode.THINKING))
         self.assertGreater(mgr.replan_grace_until, now[0])
 
-        # 2) Live post-respawn zombie hit at t+3.5s dropping HP to 13.0 must break grace & wake interrupt!
-        now[0] = 103.5
-        mgr.feed({'seq': 2, 'type': 'hurt', 'health': 13.0, 'damage': 3})
+        # 2) Live post-respawn zombie beatdown at t+4.0s dropping HP to 9.0 must break breakable grace & wake interrupt!
+        now[0] = 104.0
+        mgr.feed({'seq': 2, 'type': 'hurt', 'health': 9.0, 'damage': 3})
         self.assertEqual(mgr.replan_grace_until, 0.0)
         self.assertTrue(mgr.check(Mode.THINKING))
         self.assertTrue(mgr.wake.is_set())
+
+        # 3) Unbreakable consecutive-death grace (45s) stays active even on hurt<=10 so Thinking can escape spawn!
+        mgr.grant_replan_grace(45.0, breakable=False)
+        now[0] = 110.0
+        mgr.feed({'seq': 3, 'type': 'hurt', 'health': 7.0, 'damage': 3})
+        self.assertFalse(mgr.check(Mode.THINKING))
+
+    async def test_v13_10_bugA_refuses_to_pour_water_when_failed_to_reach_stand_ledge(self):
+        """Reproduces eval-v13.9 world-01: failed navigate leaves bot at Y=-51 while pour is Y=-54 -> MUST NOT pour water!"""
+        inv = {'diamond_pickaxe': 1, 'water_bucket': 1, 'cobblestone': 32}
+        pos = {'x': -122.5, 'y': -51.0, 'z': -136.6}
+        pours = []
+        async def fake_exec(call_obj, args=None):
+            name = call_obj['function']['name']
+            args = args or {}
+            if name == 'observe':
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': dict(pos), 'health': 20, 'food': 20, 'inventory': dict(inv), 'nearby_entities': [],
+                }}}
+            if name == 'find_blocks' and args.get('block') == 'lava':
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [
+                    {'position': {'x': -123, 'y': -55, 'z': -136}, 'properties': {'level': 0}},
+                ]}}
+            if name == 'inspect_block':
+                p = args['position']
+                k = (p['x'], p['y'], p['z'])
+                if k in ((-124, -55, -136), (-125, -55, -136)):
+                    return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'deepslate'}}}
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'name': 'air'}}}
+            if name in ('navigate', 'navigate_1321'):
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'failed', 'error': {'code': 'unsafe_route', 'message': 'lava'}}
+            if name == 'interact_with_item' and args.get('item') == 'water_bucket':
+                pours.append(args)
+            return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [] if name == 'find_blocks' else {}}}
+        ex = HybridSkillExecutor(_DummyGame(fake_exec), fake_exec)
+        ctx = _SkillContext({'id': 'w1_ledge'}, {'position': dict(pos), 'health': 20, 'food': 20, 'inventory': dict(inv)}, dict(inv))
+        ok, _meta = await NetherPortalBuilder(ex, ctx)._collect_obsidian(target_obsidian=10, get_hot_stuff=False)
+        self.assertFalse(ok)
+        self.assertEqual(pours, [], 'Must NEVER pour water_bucket when bot did not arrive at stand!')
+        self.assertEqual(inv.get('water_bucket'), 1)
+
+    async def test_v13_10_bugB_smelt_iron_mines_for_bucket_when_holding_1_ingot_and_diamond_pickaxe(self):
+        """Reproduces eval-v13.9 world-04: 0 bucket, 1 iron_ingot, 2 iron_pickaxe, 1 diamond_pickaxe must still mine iron for bucket!"""
+        inv = {'iron_ingot': 1, 'iron_pickaxe': 2, 'diamond_pickaxe': 1, 'crafting_table': 1, 'furnace': 1, 'coal': 4, 'cobblestone': 32}
+        mined_iron_calls = []
+        async def fake_exec(call_obj, args=None):
+            name = call_obj['function']['name']
+            args = args or {}
+            if name == 'observe':
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0.0, 'y': 11.0, 'z': 0.0}, 'health': 20, 'food': 20, 'inventory': dict(inv), 'nearby_entities': [], 'nearby_blocks': {'names': []},
+                }}}
+            if name == 'mine_iron':
+                mined_iron_calls.append(args)
+                inv['raw_iron'] = 3
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'raw_iron': 3}}}
+            if name == 'find_blocks':
+                if args.get('block') == 'furnace':
+                    return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': 11, 'z': 0}}]}}
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'smelt':
+                c = int(args.get('count', 1))
+                inv['raw_iron'] = max(0, inv.get('raw_iron', 0) - c)
+                inv['iron_ingot'] = inv.get('iron_ingot', 0) + c
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'smelted': c}}}
+            if name == 'craft' and args.get('item') == 'bucket':
+                inv['iron_ingot'] -= 3
+                inv['bucket'] = 1
+                return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'crafted': 'bucket', 'inventory': dict(inv)}}}
+            return {'call_id': call_obj['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+        ex = HybridSkillExecutor(_DummyGame(fake_exec), fake_exec)
+        ctx = _SkillContext({'id': 'w4_bkt'}, {'position': {'x': 0.0, 'y': 11.0, 'z': 0.0}, 'health': 20, 'food': 20, 'inventory': dict(inv)}, dict(inv))
+        ok, _meta = await ex._run_smelt_iron_gear(ctx, {'target_ingots': 3})
+        self.assertTrue(ok)
+        self.assertTrue(mined_iron_calls, 'Must call mine_iron when 0 bucket and only 1 iron_ingot!')
+        self.assertEqual(inv.get('bucket'), 1)
 
 
 if __name__ == '__main__':

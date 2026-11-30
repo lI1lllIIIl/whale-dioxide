@@ -2864,9 +2864,11 @@ class HybridSkillExecutor:
         has_iron_pick = iron_pick_count > 0 or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
 
         # Ensure stone+ pickaxe whenever we still need to mine iron (including when caller wants >=3 ingots for bucket/shield/backup iron_pickaxe!).
+        has_any_bucket_top = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
         need_more_iron = (
             (raw_iron == 0 and ingots == 0)
             or (not has_iron_pick and raw_iron + ingots < 3)
+            or (not has_any_bucket_top and target_ingots >= 3 and (raw_iron + ingots) < 3)
             or (ingots == 0 and raw_iron < min(3, target_ingots) and iron_pick_count < 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'))
         )
         if need_more_iron and not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
@@ -2927,9 +2929,11 @@ class HybridSkillExecutor:
             )
             raw_iron = int(ctx.inventory().get('raw_iron', 0))
             ingots = int(ctx.inventory().get('iron_ingot', 0))
+            has_any_bucket_top = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
             need_more_iron = (
                 (raw_iron == 0 and ingots == 0)
                 or (not has_iron_pick and raw_iron + ingots < 3)
+                or (not has_any_bucket_top and target_ingots >= 3 and (raw_iron + ingots) < 3)
                 or (ingots == 0 and raw_iron < min(3, target_ingots) and iron_pick_count < 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'))
             )
 

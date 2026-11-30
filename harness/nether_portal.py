@@ -832,6 +832,14 @@ class NetherPortalBuilder:
 
             await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.5)
             await self.ex._refresh_obs(self.ctx)
+            cur_at_stand = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+            if _dist3(cur_at_stand, stand) > 2.8 or abs(float(cur_at_stand.get('y', 0)) - float(stand[1])) > 1.8:
+                # Never pour water from a high ledge or unreachable spot (world-01 Y=-51 -> Y=-54 lost_water_bucket!)
+                rejected_lava.add(lava_pos)
+                if float(cur_at_stand.get('y', 0)) > float(stand[1]) + 1.8:
+                    await self.ex._substep(self.ctx, 'dig_staircase', {'direction': CARDINAL_HEADINGS[cycle % 4], 'steps': 4})
+                    await self.ex._refresh_obs(self.ctx)
+                continue
 
             for cpos in bank.get('carve') or ():
                 if await self._is_safe_to_dig(cpos):
@@ -926,6 +934,19 @@ class NetherPortalBuilder:
                                     break
                         if recovered:
                             break
+                    if not recovered and attempt == 2:
+                        # Last-resort scan: if water landed on an adjacent ledge (e.g. deepslate lip), find_blocks('water', r=6) and scoop it back!
+                        ok_fw, found_fw, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'water', 'radius': 6, 'limit': 12}, record_step=False)
+                        if ok_fw and isinstance(found_fw, list):
+                            for w_ent in found_fw:
+                                wp = w_ent.get('position') if isinstance(w_ent, dict) else None
+                                wlvl = (w_ent.get('properties') or {}).get('level') if isinstance(w_ent, dict) else None
+                                if isinstance(wp, dict) and (wlvl is None or str(wlvl) == '0'):
+                                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': {'x': int(wp['x']), 'y': int(wp['y']), 'z': int(wp['z'])}, 'item': 'bucket'})
+                                    await self.ex._refresh_obs(self.ctx)
+                                    if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                                        recovered = True
+                                        break
                 meta['water_recovered'] = recovered
 
             # Wait briefly for flowing water to recede, then do ONE dry sweep to pick up all dropped obsidian!

@@ -25,10 +25,15 @@ async def run_native_interrupt(game, manager, world, log):
             if tick['error']:
                 raise RuntimeError(tick['error'])
             if tick['dead']:
-                manager.grant_replan_grace(8.)
+                manager.consecutive_interrupt_deaths = getattr(manager, 'consecutive_interrupt_deaths', 0) + 1
+                if manager.consecutive_interrupt_deaths >= 2:
+                    manager.grant_replan_grace(45., breakable=False)
+                else:
+                    manager.grant_replan_grace(18., breakable=True)
                 return Mode.THINKING, json.dumps(dict(kind='interrupt_return', source=source.value,
                                                       reason='interrupt_death', report=tick))
             if tick.get('handoff_at_ms') is not None:
+                manager.consecutive_interrupt_deaths = 0
                 reason = (tick.get('failed_hunt') or {}).get('reason', 'policy_handoff')
                 return manager.exit(source, json.dumps(tick), await game.observe(), native_reason=reason)
             quiet_s = manager.clock() - manager.last_event
