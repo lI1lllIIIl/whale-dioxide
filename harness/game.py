@@ -96,6 +96,10 @@ class GameClient:
         raise TransportError('game_transport', f'Invalid game HTTP response (HTTP {response.status_code})')
 
     async def _post(self, path, **body):
+        scope = ACTION_SCOPE.get()
+        if (scope is not None and scope['cancelled'].is_set()
+                and path not in ('/stop', '/events', '/status', '/ticks/stop', '/disconnect')):
+            raise HarnessError('interrupted', 'Action cancelled by interrupt')
         try:
             return await self._request('POST', path, body)
         except TransportError:
@@ -291,7 +295,13 @@ class GameClient:
         """Stop the current tool chain and wait for its outstanding call to exit."""
         scope = self.active_scope
         if scope is not None: scope['cancelled'].set()
-        await self._post('/stop')
+        try:
+            await self._post('/stop')
+        except HarnessError as error:
+            # Instant death (e.g. creeper explosion) can briefly put the bot in not_ready/respawning state;
+            # let the active scope drain and respawn instead of aborting the whole episode with interrupt_stop_failed!
+            if error.code not in ('not_ready', 'bot_dead', 'dead'):
+                raise
         if scope is not None: await scope['done'].wait()
 
     async def wait_action(self, seconds):

@@ -55,7 +55,7 @@ class RuntimeConfig:
     base_seed: int = 20261122
     training_base_9b: str | None = None
     native_interrupt: bool = True
-    native_interrupt_checkpoint: str = str(ROOT / 'models/interrupt-survival-food-v4-hunt-round8-20261128/checkpoint.pt')
+    native_interrupt_checkpoint: str = str(ROOT / 'models/interrupt-survival-food-v4-round8-20261126/checkpoint.pt')
 
     @classmethod
     def load(cls, path: Path | str | None = None, *, stages: tuple[str, ...] | None = None) -> 'RuntimeConfig':
@@ -106,7 +106,7 @@ class RuntimeConfig:
             ),
             native_interrupt_checkpoint=_get(
                 'native_interrupt_checkpoint', 'AIMC_NATIVE_INTERRUPT_CHECKPOINT',
-                str(ROOT / 'models/interrupt-survival-food-v4-hunt-round8-20261128/checkpoint.pt'), str,
+                str(ROOT / 'models/interrupt-survival-food-v4-round8-20261126/checkpoint.pt'), str,
             ),
         )
 

@@ -2713,7 +2713,7 @@ class HybridSkillExecutor:
                     break
                 if m_ok and raw_iron + ingots >= 3:
                     # Keep digging for a 2nd/3rd backup iron pickaxe (9 ingots on attempts 0-1, 6 ingots on attempt 2) when safe & healthy.
-                    min_continue = min(iron_goal, 9 if _mine_attempt < 2 else 6)
+                    min_continue = min(iron_goal, 9)
                     if (
                         not has_iron_pick
                         and raw_iron + ingots < min_continue
@@ -3036,33 +3036,7 @@ class HybridSkillExecutor:
                         break
             has_iron_pick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
 
-        # 2) Progressive 2nd iron_pickaxe + bucket:
-        #    - If remaining iron_ingot >= 6 (i.e. >=9 total after 1st pick), craft 2nd iron_pickaxe then bucket (both guaranteed!).
-        #    - If remaining iron_ingot is 3..5 and we have NO bucket yet, craft bucket first so Y=-54 never lacks a bucket!
-        has_any_bucket = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
-        if (
-            has_iron_pick_now
-            and _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 2
-            and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
-            and (int(ctx.inventory().get('iron_ingot', 0)) >= 6 or has_any_bucket)
-        ):
-            if int(ctx.inventory().get('stick', 0)) < 2:
-                await self._ensure_planks(ctx, 2)
-                if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
-                    await self._safe_craft(ctx, 'stick', 4)
-            if int(ctx.inventory().get('stick', 0)) >= 2:
-                c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
-                if c_ok:
-                    crafted.append('iron_pickaxe')
-                    await self._refresh_obs(ctx)
-
-        has_any_bucket = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
-        if has_iron_pick_now and not has_any_bucket and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
-            c_ok, _ = await self._safe_craft(ctx, 'bucket', 1)
-            if c_ok:
-                crafted.append('bucket')
-                await self._refresh_obs(ctx)
-
+        # 2) ALWAYS craft 2nd backup iron_pickaxe (500 total durability) BEFORE bucket so Y=-54 descent never breaks pickaxe!
         if (
             has_iron_pick_now
             and _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 2
@@ -3078,6 +3052,14 @@ class HybridSkillExecutor:
                 if c_ok:
                     crafted.append('iron_pickaxe')
                     await self._refresh_obs(ctx)
+
+        # 2.5) bucket (3 iron) immediately after 2x iron_pickaxe (funded by iron_goal>=9!)
+        has_any_bucket = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
+        if has_iron_pick_now and not has_any_bucket and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+            c_ok, _ = await self._safe_craft(ctx, 'bucket', 1)
+            if c_ok:
+                crafted.append('bucket')
+                await self._refresh_obs(ctx)
 
         # Reclaim placed crafting_table BEFORE wandering 14-40 blocks away for lava/water/gravel (fixes eval-v13.3 world-01/04!)
         if int(ctx.inventory().get('crafting_table', 0)) <= 0:

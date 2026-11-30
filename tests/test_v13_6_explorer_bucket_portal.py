@@ -412,3 +412,43 @@ class V136ExplorerBucketPortalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok, meta)
         self.assertGreaterEqual(inv['obsidian'], 10)
 
+    # ------------------------------------------------------------------
+    # 5. v13.7 fixes: immediate _post cancellation on interrupt & respawn-safe stop_action
+    # ------------------------------------------------------------------
+    async def test_game_post_cancels_immediately_and_stop_action_tolerates_not_ready(self):
+        import asyncio
+        from harness.game import ACTION_SCOPE, GameClient
+        from harness.runner import HarnessError
+
+        game = GameClient.__new__(GameClient)
+        game.active_scope = None
+        calls = []
+
+        async def fake_request(method, path, body=None):
+            calls.append((method, path))
+            if path == '/stop':
+                raise HarnessError('not_ready', 'Bot is dead/respawning')
+            return {'ok': True}
+
+        game._request = fake_request
+
+        # 1) Cancelled scope must immediately abort /get_block before hitting HTTP (prevents 5s drain timeout!)
+        scope = {'cancelled': asyncio.Event(), 'done': asyncio.Event()}
+        scope['cancelled'].set()
+        tok = ACTION_SCOPE.set(scope)
+        try:
+            with self.assertRaises(HarnessError) as ctx_err:
+                await game._post('/get_block', pos=[0, 64, 0])
+            self.assertEqual(ctx_err.exception.code, 'interrupted')
+            self.assertEqual(calls, [])
+        finally:
+            ACTION_SCOPE.reset(tok)
+
+        # 2) stop_action must tolerate not_ready on instant creeper death and wait cleanly for scope['done']
+        scope2 = {'cancelled': asyncio.Event(), 'done': asyncio.Event()}
+        scope2['done'].set()
+        game.active_scope = scope2
+        await game.stop_action()
+        self.assertTrue(scope2['cancelled'].is_set())
+        self.assertEqual(calls, [('POST', '/stop')])
+

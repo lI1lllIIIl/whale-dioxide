@@ -32,7 +32,7 @@ from scripts.minecraft_assets import server_command
 EULA = HOST / '.runtime/harness-audit-20261116-src/servers/aimc-1.21.11-84/eula.txt'
 MODEL_9B = HOST / 'models/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a'
 VLLM_BIN = HOST / '.runtime/vllm-rocm721/venv/bin/vllm'
-NATIVE_CKPT = ROOT / 'models/interrupt-survival-food-v4-hunt-round8-20261128/checkpoint.pt'
+NATIVE_CKPT = ROOT / 'models/interrupt-survival-food-v4-round8-20261126/checkpoint.pt'
 GPU_LOCK = HOST / '.runtime/local-map-gpu0.lock'
 
 GOAL = (
