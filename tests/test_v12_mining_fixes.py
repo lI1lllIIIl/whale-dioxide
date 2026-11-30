@@ -786,3 +786,42 @@ if __name__ == '__main__':
         self.assertEqual(inv.get('crafting_table', 0), 1)
         self.assertIn(('reclaim_table',), events)
 
+    async def test_v135_deep_smelt_iron_never_sends_target_y_above_cur_y(self):
+        """Reproduces eval-v13.4 world-01/02/03: mine_iron must NEVER receive target_y > cur_y (below_target error)."""
+        inv = {'stone_pickaxe': 2, 'crafting_table': 1, 'furnace': 1, 'cobblestone': 64, 'stick': 6, 'coal': 4}
+        mine_iron_calls = []
+        cur_y = -48
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': 'observe', 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': cur_y, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [], 'time': {'is_day': True},
+                }}}
+            if name == 'mine_iron':
+                mine_iron_calls.append(dict(args))
+                if args['target_y'] > cur_y:
+                    return {'call_id': call['id'], 'tool': 'mine_iron', 'status': 'failed', 'error': {'code': 'below_target', 'message': 'below_target'}}
+                inv['raw_iron'] = inv.get('raw_iron', 0) + 6
+                return {'call_id': call['id'], 'tool': 'mine_iron', 'status': 'succeeded', 'data': {'result': {'mined': 6}}}
+            if name == 'find_blocks':
+                if args.get('block') == 'furnace':
+                    return {'call_id': call['id'], 'tool': 'find_blocks', 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': cur_y, 'z': 0}}]}}
+                return {'call_id': call['id'], 'tool': 'find_blocks', 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'smelt':
+                cnt = int(args.get('count', 0))
+                inv['raw_iron'] = max(0, inv.get('raw_iron', 0) - cnt)
+                inv['iron_ingot'] = inv.get('iron_ingot', 0) + cnt
+                return {'call_id': call['id'], 'tool': 'smelt', 'status': 'succeeded', 'data': {'result': {'produced': cnt}}}
+            if name == 'craft' and args.get('item') == 'iron_pickaxe' and inv.get('iron_ingot', 0) >= 3:
+                inv['iron_ingot'] -= 3; inv['iron_pickaxe'] = inv.get('iron_pickaxe', 0) + 1
+                return {'call_id': call['id'], 'tool': 'craft', 'status': 'succeeded', 'data': {'result': {}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'v135_bt', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 6})
+        self.assertTrue(len(mine_iron_calls) >= 1)
+        self.assertTrue(all(c['target_y'] <= cur_y for c in mine_iron_calls), f'Sent target_y > cur_y: {mine_iron_calls}')
+        self.assertEqual(res['status'], 'succeeded', res)
+

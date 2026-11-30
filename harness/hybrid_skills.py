@@ -2314,6 +2314,10 @@ class HybridSkillExecutor:
             if int(ctx.inventory().get('crafting_table', 0)) <= 0 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
                 await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
                 await self._refresh_obs(ctx)
+            # Keep a 2nd spare crafting_table before going underground so Y=-54 diamond crafting NEVER hits need_crafting_table (world-01/04/05)!
+            if int(ctx.inventory().get('crafting_table', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 12:
+                await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
+                await self._refresh_obs(ctx)
 
         # Opportunistically mine exposed dry surface/mountain/cave iron before descending (v8 fast-path!).
         if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
@@ -2338,7 +2342,7 @@ class HybridSkillExecutor:
                 from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
                 climber = NetherPortalBuilder(self, ctx)
                 h_idx = 0
-                for _ in range(5):
+                for _ in range(10):
                     cy_now = float((ctx.obs.get('position') or {}).get('y', 64))
                     if cy_now >= 4.0:
                         break
@@ -2353,7 +2357,7 @@ class HybridSkillExecutor:
             # Aim for 9-12 raw iron when caller requests >=9 (funds 2x iron_pickaxe + bucket/shield so Y=-54 & Nether Portal never run dry!).
             # Respect smaller target_ingots (e.g. 3 or 6) without forcing extra passes.
             if not has_iron_pick:
-                iron_goal = max(6, min(target_ingots, 12)) if target_ingots >= 6 else max(3, target_ingots)
+                iron_goal = max(9, min(target_ingots, 12)) if target_ingots >= 8 else (max(6, target_ingots) if target_ingots >= 6 else max(3, target_ingots))
             else:
                 iron_goal = max(3, min(target_ingots, 9))
             has_any_bucket_init = any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'lava_bucket', 'water_bucket'))
@@ -2368,7 +2372,7 @@ class HybridSkillExecutor:
                 alt_y_plan = (16, 16, 28, 8, 36)
                 plan_y = alt_y_plan[_mine_attempt % len(alt_y_plan)]
                 m_ok, m_res, _ = await self._substep(ctx, 'mine_iron', {
-                    'target_y': plan_y if cur_y < -16 else min(plan_y, cur_y),
+                    'target_y': min(plan_y, cur_y),
                     'count': min(24, need_raw),
                     'max_steps': 128,
                     '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-250:],

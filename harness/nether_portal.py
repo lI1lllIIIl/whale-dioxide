@@ -447,7 +447,10 @@ class NetherPortalBuilder:
         heading_idx = 0
         for _ in range(6):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
-            if cur_y >= 60.0:
+            is_day_wb = (self.ctx.obs.get('time') or {}).get('is_day')
+            if is_day_wb is None:
+                is_day_wb = self.ctx.obs.get('is_day', True)
+            if cur_y >= (60.0 if bool(is_day_wb) else 44.0):
                 break
             climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
             if climbed < 3:
