@@ -8,7 +8,7 @@ const registry = require('prismarine-registry')
 const injectPhysics = require('mineflayer/lib/plugins/physics')
 const { Vec3 } = require('vec3')
 const { Physics } = require('prismarine-physics')
-const { installMovementCompatibility, installCollisionEpsilon, installEffectLifecycle, installOxygenFix } = require('../src/movement-compat')
+const { installMovementCompatibility, installCollisionEpsilon, installEffectLifecycle, installOxygenFix, installCreeperReflex } = require('../src/movement-compat')
 const { hasLocalPhysicsChunks } = require('../src/session')
 
 function fixture(version = '1.21.11') {
@@ -280,4 +280,98 @@ test('oxygen fix ignores nearby entity air_supply metadata and tracks only bot o
   // Respawn resets oxygen to 20
   bot.emit('respawn')
   assert.equal(bot.oxygenLevel, 20)
+})
+
+
+test('installCreeperReflex places zero-gap blast shield block at 3.2m when holding cobblestone', async () => {
+  const bot = new EventEmitter()
+  bot.physicsEnabled = true
+  bot.health = 20
+  bot.game = { gameMode: 'survival' }
+  bot.entity = { id: 1, position: new Vec3(0.5, 64, 0.5) }
+  const creeper = { id: 2, name: 'creeper', isValid: true, position: new Vec3(3.7, 64, 0.5) }
+  bot.entities = { 1: bot.entity, 2: creeper }
+  const cobble = { name: 'cobblestone', count: 12 }
+  bot.inventory = { slots: {}, items: () => [cobble] }
+  bot.blockAt = pos => ({ name: pos.y <= 63 ? 'stone' : 'air', position: pos })
+
+  const calls = []
+  bot.equip = async (item, slot) => { calls.push(['equip', item.name, slot]) }
+  bot.placeBlock = async (ref, face) => { calls.push(['placeBlock', ref.position.x, ref.position.y, ref.position.z, face.y]) }
+  bot.lookAt = async () => {}
+
+  installCreeperReflex(bot, { forceEnable: true })
+  bot.emit('physicsTick')
+  await new Promise(r => setImmediate(r))
+
+  assert.equal(calls[0][0], 'equip')
+  assert.equal(calls[0][1], 'cobblestone')
+  assert.equal(calls[1][0], 'placeBlock')
+  assert.deepEqual(calls[1].slice(1), [1, 63, 0, 1])
+})
+
+test('installCreeperReflex at point-blank <2.5m with shield NEVER swaps to block and holds shield until safe', async () => {
+  const bot = new EventEmitter()
+  bot.physicsEnabled = true
+  bot.health = 20
+  bot.game = { gameMode: 'survival' }
+  bot.entity = { id: 1, position: new Vec3(0.5, 64, 0.5) }
+  const creeper = { id: 2, name: 'creeper', isValid: true, position: new Vec3(2.3, 64, 0.5) }
+  bot.entities = { 1: bot.entity, 2: creeper }
+  const cobble = { name: 'cobblestone', count: 12 }
+  const shield = { name: 'shield', count: 1 }
+  bot.inventory = { slots: { 45: shield }, items: () => [cobble] }
+  bot.blockAt = pos => ({ name: pos.y <= 63 ? 'stone' : 'air', position: pos })
+
+  const events = []
+  bot.equip = async (item, slot) => { events.push(['equip', item.name, slot]) }
+  bot.placeBlock = async () => { events.push(['placeBlock']) }
+  bot.lookAt = async () => { events.push(['lookAt']) }
+  bot.activateItem = offhand => { events.push(['activateItem', offhand]) }
+  bot.deactivateItem = () => { events.push(['deactivateItem']) }
+
+  const handle = installCreeperReflex(bot, { forceEnable: true })
+  bot.emit('physicsTick')
+  await new Promise(r => setImmediate(r))
+
+  assert.equal(events.some(e => e[0] === 'placeBlock'), false, 'Must NOT swap to cobble at <2.5m when owning shield')
+  assert.equal(events.some(e => e[0] === 'activateItem' && e[1] === true), true)
+  assert.equal(handle.isHoldingShield(), true)
+
+  creeper.isValid = false
+  bot.emit('physicsTick')
+  assert.equal(handle.isHoldingShield(), false)
+  assert.equal(events.some(e => e[0] === 'deactivateItem'), true)
+})
+
+test('installCreeperReflex with 0 blocks & 0 shield punches creeper for knockback and sprints away', async () => {
+  const bot = new EventEmitter()
+  bot.physicsEnabled = true
+  bot.health = 20
+  bot.game = { gameMode: 'survival' }
+  bot.entity = { id: 1, position: new Vec3(0.5, 64, 0.5) }
+  const creeper = { id: 2, name: 'creeper', isValid: true, position: new Vec3(3.0, 64, 0.5) }
+  bot.entities = { 1: bot.entity, 2: creeper }
+  bot.inventory = { slots: {}, items: () => [] }
+  bot.blockAt = pos => ({ name: pos.y <= 63 ? 'stone' : 'air', position: pos })
+
+  const attacked = []
+  const controls = []
+  bot.lookAt = async () => {}
+  bot.attack = e => { attacked.push(e.id) }
+  bot.setControlState = (k, v) => { controls.push([k, v]) }
+
+  const handle = installCreeperReflex(bot, { forceEnable: true })
+  bot.emit('physicsTick')
+  await new Promise(r => setImmediate(r))
+
+  assert.deepEqual(attacked, [2])
+  assert.equal(controls.some(([k, v]) => k === 'sprint' && v === true), true)
+  handle.reset()
+})
+
+test('installCreeperReflex tolerates minimal mock bots without throwing', () => {
+  const bot = new EventEmitter()
+  installCreeperReflex(bot, { forceEnable: true })
+  assert.doesNotThrow(() => bot.emit('physicsTick'))
 })

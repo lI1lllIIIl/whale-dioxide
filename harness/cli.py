@@ -114,7 +114,7 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
     hybrid = config.get('distilled_hybrid', False)
     if hybrid:
         from .distilled_models import HybridInterruptModel, HybridTaskModel
-        from .task_controller import InterruptGuardModel, TaskBudgetController, TaskBudgetModel
+        from .task_controller import InterruptGuardModel, TaskBudgetController, TaskBudgetModel, ThinkingStateSyncModel
         peer_switches = json.loads((ROOT/'configs/harness/distilled-peer-switches.json').read_text())
     directory = Path(output).resolve()
     if not directory.is_relative_to(ROOT/'runs') or directory == ROOT/'runs':
@@ -184,6 +184,7 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
                     if hybrid and mode == Mode.TASK: model = HybridTaskModel(model)
                     if hybrid and mode == Mode.INTERRUPT: model = HybridInterruptModel(model)
                     model = WorldCoordinateModel(model, mode=mode.value, log=log, identifiers=runtime.identifiers)
+                    if hybrid and mode == Mode.THINKING: model = ThinkingStateSyncModel(model, controller)
                     if hybrid and mode == Mode.TASK: model = TaskBudgetModel(model, controller)
                     if hybrid and mode == Mode.INTERRUPT: model = InterruptGuardModel(model)
                     modes[mode] = ModeOptions(model=model, prompt=prompts[mode], tools=tools, execute=execute,

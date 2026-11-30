@@ -133,6 +133,21 @@ class _ModelWrapper:
         return None, None
 
 
+class ThinkingStateSyncModel(_ModelWrapper):
+    """Keeps TaskBudgetController.latest_state synced with Thinking observations so post-death replans never false-trigger task_death."""
+
+    def __init__(self, inner, controller):
+        super().__init__(inner)
+        self.controller = controller
+
+    async def complete(self, messages, tools):
+        _, obs = self._extract_observation(messages)
+        state = obs.get('state') if obs else None
+        if isinstance(state, dict):
+            self.controller.latest_state = copy.deepcopy(state)
+        return await self.inner.complete(messages, tools)
+
+
 class TaskBudgetModel(_ModelWrapper):
     """Wraps Task ChatModel to enforce budget/death returns and inject logical_task."""
 

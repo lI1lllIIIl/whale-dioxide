@@ -18,6 +18,7 @@ export function tickController(bot) {
  let latencySum=0, missed=0, request=new KillRequest(), handoffAt=null, lastTargetKillTick=null, huntMeats=new Set()
  let strictHandoff=false
  let failedHunt=null, survivalFood=null, lootSnapshot=null, targetLootAtHandoff=null, tracksLoot=false
+ let wallStuckCount=0, lastMovePos=null
  bot.on('playerCollect', (collector, item)=>{ if(running) survivalFood?.collect(collector, item) })
 function handoffContext(sfObs = survivalFood?.observe(lootSnapshot?.())) {
   if (!survivalFood) return null
@@ -71,14 +72,92 @@ function observe(tick=false){
   return {observation:{...hazardState(bot),combat_observation_schema:HOSTILE_HEALTH_SCHEMA,...(sfObs && {survival_food:sfObs}),...(equipment && {equipment}),...(meleeState && {melee_state:meleeState}),requested_remaining:request.remaining,handoff_locked:handoffBlocked(bot,mobs,handoffContext(sfObs)),block_mask:blocks.mask(origin),...(bowState && {bow_state:bowState}),position:point(p.toArray()),local_map:{radius:4,origin:origin.toArray(),layers},nearby_entities:mobs,...(shield && {shield_state:shield.state()}),...(food && {food_state:food.state()})},targets}
 }
 
+function wallStuckDefense(requestedDir){
+  const mePos=bot.entity?.position
+  const mobs=current?.mobs ?? []
+  if(!mePos || !mobs.length) return null
+  const distOf=m=>{const e=bot.entities[m.id];return e?.position ? e.position.distanceTo(mePos) : (m.dist ?? m.distance ?? 99)}
+  const hostiles=mobs.filter(m=>m && m.type==='hostile' && bot.entities[m.id]?.isValid!==false)
+  if(!hostiles.length) return null
+  const nearest=hostiles.reduce((a,b)=>distOf(b)<distOf(a)?b:a, hostiles[0])
+  const rangedOrCreeper=hostiles.find(m=>m.name==='creeper' && distOf(m)<=5.5)
+    ?? hostiles.find(m=>(m.name==='skeleton'||m.name==='stray'||m.name==='pillager'||m.name==='drowned') && distOf(m)<=16)
+
+  // Priority 1: Raise shield facing creeper or ranged shooter instead of pushing into a wall!
+  if(rangedOrCreeper && shield && shield.state().can_raise && !shield.state().raised){
+    if(bot.targetDigBlock) bot.stopDigging()
+    food?.interrupt(); bow?.cancel()
+    return shield.raise(hostiles)
+  }
+
+  // Priority 2: Counter-attack any non-creeper hostile in melee reach (world-05/06/08 tunnel zombie!)
+  const meleeTarget=hostiles.find(m=>m.name!=='creeper' && canMelee(bot,bot.entities[m.id]))
+  if(meleeTarget){
+    const ent=bot.entities[meleeTarget.id]
+    if(bot.targetDigBlock) bot.stopDigging()
+    shield?.lower(); food?.interrupt(); bow?.cancel()
+    if(meleeHand && !meleeHand.select()) return 'staging_melee_hand'
+    if(!meleeHand) bot.setQuickBarSlot(0)
+    bot.attack(ent); melee?.reset(physicsTicks)
+    return 'wall_stuck_melee'
+  }
+
+  // Priority 3: Underground (y<52) tunnel block-seal between bot and mob (blocks arrows & approaching zombies!)
+  if(mePos.y<52 && blocks && current?.origin && nearest.position){
+    const d=distOf(nearest)
+    if(d>=2.0 && d<=12.0 && Math.abs(nearest.position.y - mePos.y)<=2.5){
+      const dx=nearest.position.x - mePos.x, dz=nearest.position.z - mePos.z
+      const sealDir=Math.abs(dx)>=Math.abs(dz) ? (dx>0?'东':'西') : (dz>0?'南':'北')
+      for(const h of ['+0','+1']){
+        const act=`<放${sealDir}${h}>`
+        if(actions.includes(act)){
+          const res=blocks.dispatch(act,current.origin)
+          if(res==='place_sent' || res==='staging_block') return 'wall_stuck_seal'
+        }
+      }
+    }
+  }
+
+  // Priority 4: Redirect from blocked wall direction to an ACTUALLY OPEN cardinal direction away from nearest hostile!
+  if(current?.origin && nearest.position){
+    let bestDir=null, bestScore=-Infinity
+    for(const [dName,[ddx,ddz]] of Object.entries(dirs)){
+      if(dName===requestedDir) continue
+      const foot=bot.blockAt(current.origin.offset(ddx,0,ddz))
+      const head=bot.blockAt(current.origin.offset(ddx,1,ddz))
+      if(!foot || foot.boundingBox!=='empty' || !head || head.boundingBox!=='empty') continue
+      const nx=mePos.x+ddx, nz=mePos.z+ddz
+      const score=Math.hypot(nx - nearest.position.x, nz - nearest.position.z)
+      if(score>bestScore){ bestScore=score; bestDir=dName }
+    }
+    if(bestDir){
+      if(shield?.state().raised){moveFacing(bot,...dirs[bestDir]);return 'wall_stuck_redirect'}
+      const key={东:'right',西:'left',南:'back',北:'forward'}[bestDir]
+      bot.setControlState(key,true); return 'wall_stuck_redirect'
+    }
+  }
+  return null
+}
+
 function dispatch(a){
   if(a===HANDOFF) return 'handoff'
   if(a==='<nop>') return 'nop'
   if(a.startsWith('<向')){
+    const curP=bot.entity?.position
+    if(curP && lastMovePos){
+      const moved=Math.hypot(curP.x - lastMovePos.x, curP.z - lastMovePos.z)
+      wallStuckCount = moved < 0.25 ? wallStuckCount + 1 : 0
+    }
+    if(curP) lastMovePos={x:curP.x, z:curP.z}
+    if(wallStuckCount >= 4){
+      const override=wallStuckDefense(a[2])
+      if(override) return override
+    }
     if(shield?.state().raised){moveFacing(bot,...dirs[a[2]]);return 'move'}
     const key={东:'right',西:'left',南:'back',北:'forward'}[a[2]]
     bot.setControlState(key,true); return 'move'
   }
+  wallStuckCount=0
   if(a.startsWith('<射')){
     const slot=Number(a.slice(2,-1)),id=current.targets.get(slot)
     current.targetId=id
@@ -201,6 +280,8 @@ function dispatch(a){
   lastTargetKillTick = null
   physicsTicks = 0
   stepSubTick = 0
+  wallStuckCount = 0
+  lastMovePos = null
   targetLootAtHandoff = null
   lootSnapshot = null
   if (tracksLoot && process.env.AIMC_LOOT_LEDGER && lootTargetIds.length) {

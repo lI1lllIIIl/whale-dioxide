@@ -1,3 +1,4 @@
+const { installCreeperReflex } = require('./creeper-reflex')
 'use strict'
 
 const TO_RADIANS = Math.PI / 180
@@ -197,6 +198,7 @@ function installOxygenFix(bot, airKey = 1) {
 function installMovementCompatibility(bot) {
   installCollisionEpsilon()
   installEffectLifecycle(bot)
+  installCreeperReflex(bot)
   const data = require('minecraft-data')(bot.version)
   if (!data) {
     installOxygenFix(bot, 1)
@@ -209,4 +211,4 @@ function installMovementCompatibility(bot) {
   if (positionFields?.some(field => field.name === 'dx')) installTeleportVelocity(bot)
 }
 
-module.exports = { installMovementCompatibility, installCollisionEpsilon, installEffectLifecycle, installOxygenFix }
+module.exports = { installMovementCompatibility, installCollisionEpsilon, installEffectLifecycle, installOxygenFix, installCreeperReflex }

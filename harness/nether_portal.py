@@ -6,6 +6,7 @@ recorded cleanly in events.jsonl and remains cancellable by the interrupt manage
 """
 from __future__ import annotations
 
+import asyncio
 import math
 
 AIR_BLOCKS = frozenset(('air', 'cave_air', 'void_air'))
@@ -16,6 +17,7 @@ NON_SOLID_BLOCKS = AIR_BLOCKS | LIQUID_BLOCKS | frozenset((
     'nether_portal', 'vine', 'glow_lichen', 'seagrass', 'tall_seagrass', 'kelp',
 ))
 UNDIGGABLE_BLOCKS = frozenset(('bedrock', 'barrier', 'end_portal_frame', 'command_block', 'reinforced_deepslate'))
+FALLING_BLOCKS = frozenset(('gravel', 'sand', 'red_sand'))
 SCAFFOLD_ITEMS = (
     'cobblestone', 'cobbled_deepslate', 'netherrack', 'stone', 'deepslate',
     'dirt', 'tuff', 'andesite', 'diorite', 'granite', 'oak_planks', 'spruce_planks',
@@ -243,6 +245,7 @@ class NetherPortalBuilder:
         await self.ex._ensure_crafting_table(self.ctx)
         await self.ex._safe_craft(self.ctx, 'diamond_pickaxe', 1)
         await self.ex._refresh_obs(self.ctx)
+        await self.ex._reclaim_nearby_crafting_table(self.ctx)
         return int(self.ctx.inventory().get('diamond_pickaxe', 0)) > 0
 
     async def _ensure_scaffold_blocks(self, min_count: int = 4) -> str | None:
@@ -294,8 +297,8 @@ class NetherPortalBuilder:
                 return True
         return False
 
-    async def _ascend_staircase_steps(self, direction: str, steps: int = 8) -> int:
-        """Safely carve an ascending 1x2 staircase (+1 forward, +1 up per step), collecting any gravel hit."""
+    async def _ascend_staircase_steps(self, direction: str, steps: int = 8, *, stop_on_gravel: bool = False) -> int:
+        """Safely carve an ascending 1x2 staircase (+1 forward, +1 up per step), guarding against falling gravel/sand."""
         dx, dz = HEADING_DELTA[direction]
         climbed = 0
         for _ in range(steps):
@@ -304,7 +307,8 @@ class NetherPortalBuilder:
             y = math.floor(float(pos['y']))
             z = math.floor(float(pos['z']))
             nx, ny, nz = x + dx, y + 1, z + dz
-            need_clear = ((x, y + 2, z), (nx, ny, nz), (nx, ny + 1, nz))
+            overhead = (x, y + 2, z)
+            need_clear = (overhead, (nx, ny, nz), (nx, ny + 1, nz))
 
             blocked = False
             for cpos in need_clear:
@@ -314,10 +318,32 @@ class NetherPortalBuilder:
                 if not await self._is_safe_to_dig(cpos):
                     blocked = True
                     break
-                want_collect = (name == 'gravel') and int(self.ctx.inventory().get('flint', 0)) <= 0 and int(self.ctx.inventory().get('gravel', 0)) <= 0
-                d_ok, _, _ = await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*cpos), 'collect': want_collect})
-                if not d_ok and await self._inspect(cpos) not in AIR_BLOCKS:
+                # Never dig an overhead ceiling block directly supporting falling gravel/sand above player's head (fixes world-04 suffocation!).
+                above_name = await self._inspect((cpos[0], cpos[1] + 1, cpos[2]))
+                if cpos == overhead and above_name in FALLING_BLOCKS:
                     blocked = True
+                    break
+                # For forward cells, drain falling gravel/sand column safely before stepping in.
+                had_falling = (name in FALLING_BLOCKS or above_name in FALLING_BLOCKS)
+                for _fall_try in range(6):
+                    cur_name = name if _fall_try == 0 else await self._inspect(cpos)
+                    if cur_name in AIR_BLOCKS:
+                        break
+                    if _fall_try > 0 and not await self._is_safe_to_dig(cpos):
+                        blocked = True
+                        break
+                    want_collect = (cur_name == 'gravel') and int(self.ctx.inventory().get('flint', 0)) <= 0 and int(self.ctx.inventory().get('gravel', 0)) <= 0
+                    d_ok, _, _ = await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*cpos), 'collect': want_collect})
+                    if not d_ok:
+                        if await self._inspect(cpos) not in AIR_BLOCKS:
+                            blocked = True
+                        break
+                    if had_falling or cur_name in FALLING_BLOCKS:
+                        await asyncio.sleep(0.25)
+                        if await self._inspect(cpos) not in AIR_BLOCKS:
+                            continue
+                    break
+                if blocked:
                     break
             if blocked:
                 break
@@ -338,12 +364,16 @@ class NetherPortalBuilder:
                 if not await self._place_at(scaf, floor_pos, ref=under_floor):
                     break
 
+            # Final suffocation guard: if gravel/sand sat above forward head cell, ensure it didn't refill before stepping in.
+            if await self._inspect((nx, ny + 2, nz)) in FALLING_BLOCKS and await self._inspect((nx, ny + 1, nz)) not in AIR_BLOCKS:
+                break
+
             m_ok, _, _ = await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(nx, ny, nz), 'range': 0.7, 'timeout': 8000}, record_step=False)
             await self.ex._refresh_obs(self.ctx)
             if not m_ok:
                 break
             climbed += 1
-            if int(self.ctx.inventory().get('flint', 0)) > 0 or int(self.ctx.inventory().get('gravel', 0)) > 0:
+            if stop_on_gravel and (int(self.ctx.inventory().get('flint', 0)) > 0 or int(self.ctx.inventory().get('gravel', 0)) > 0):
                 break
         return climbed
 
@@ -374,7 +404,7 @@ class NetherPortalBuilder:
                         cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
                         heading = CARDINAL_HEADINGS[heading_idx % 4]
                         if cur_y < 60:
-                            climbed = await self._ascend_staircase_steps(heading, steps=8)
+                            climbed = await self._ascend_staircase_steps(heading, steps=8, stop_on_gravel=True)
                             if climbed < 3:
                                 heading_idx += 1
                         else:
