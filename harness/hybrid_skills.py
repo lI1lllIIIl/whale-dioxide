@@ -405,6 +405,7 @@ class HybridSkillExecutor:
         self._surface_explorer = SurfaceExplorer(cell_size=24)
         self._hot_stuff_achieved = False
         self._cached_water_pit = None
+        self._last_creeper_reflex_ts = 0.0
 
     async def __call__(self, call, args):
         fn_name = (call.get('function') or {}).get('name')
@@ -449,10 +450,136 @@ class HybridSkillExecutor:
                 ctx.steps.append({'tool': tool_name, 'ok': False, 'code': code})
         return ok, (result if ok else err), raw
 
+    def _find_close_creeper(self, ctx, *, max_dist=4.5, max_dy=2.5):
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        by = float(pos.get('y', 64))
+        best = None
+        for ent in _iter_entities(ctx.obs.get('nearby_entities')):
+            name = str(ent.get('name') or '').lower()
+            if name != 'creeper':
+                continue
+            ep = ent.get('position') or ent.get('pos')
+            if not isinstance(ep, dict):
+                continue
+            if abs(float(ep.get('y', by)) - by) > max_dy:
+                continue
+            d = _dist3d(pos, ep)
+            if d <= max_dist and (best is None or d < best[0]):
+                best = (d, ent)
+        return best if best is not None else (None, None)
+
+    async def _place_creeper_blast_shield(self, ctx, creeper):
+        """Place 1 cheap solid non-gravity block between player and creeper (closer to player's feet)."""
+        inv = ctx.inventory()
+        shield_blocks = (*COVER_BLOCK_ITEMS, 'netherrack', 'sandstone', *PLANK_TYPES)
+        block_item = next((b for b in shield_blocks if int(inv.get(b, 0)) > 0), None)
+        if not block_item:
+            return False
+        bot_pos = ctx.obs.get('position')
+        ep = creeper.get('position') or creeper.get('pos') if isinstance(creeper, dict) else None
+        if not isinstance(bot_pos, dict) or not isinstance(ep, dict):
+            return False
+
+        bx, by, bz = float(bot_pos.get('x', 0)), float(bot_pos.get('y', 64)), float(bot_pos.get('z', 0))
+        cx, cz = float(ep.get('x', bx)), float(ep.get('z', bz))
+        bfx, bfy, bfz = int(math.floor(bx)), int(math.floor(by)), int(math.floor(bz))
+        dx, dz = cx - bx, cz - bz
+        horiz = math.hypot(dx, dz)
+        nx, nz = (dx / horiz, dz / horiz) if horiz > 0.05 else (1.0, 0.0)
+
+        # Candidate 1: 1 block directly in front of player (closer to bot -> zero gap, blocks blast rays cleanly!)
+        candidates = []
+        close_x, close_z = int(math.floor(bx + nx * 1.0)), int(math.floor(bz + nz * 1.0))
+        if (close_x, close_z) != (bfx, bfz):
+            candidates.append((close_x, close_z))
+        # Candidate 2: midpoint fallback
+        mid_x, mid_z = int(math.floor((bx + cx) / 2.0)), int(math.floor((bz + cz) / 2.0))
+        if (mid_x, mid_z) != (bfx, bfz) and (mid_x, mid_z) not in candidates:
+            candidates.append((mid_x, mid_z))
+
+        air_like = {'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'snow', 'fern'}
+        non_support = air_like | {'water', 'flowing_water', 'lava', 'flowing_lava', 'bedrock'}
+        for tx, tz in candidates:
+            for dy in (0, -1, 1):
+                ty = bfy + dy
+                ok_t, t_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
+                if ok_t and isinstance(t_res, dict):
+                    tname = str(t_res.get('name') or t_res.get('block') or '')
+                    if tname and tname not in air_like:
+                        continue
+                ok_u, u_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
+                if ok_u and isinstance(u_res, dict):
+                    uname = str(u_res.get('name') or u_res.get('block') or '')
+                    if uname and uname in non_support:
+                        continue
+                p_ok, _, _ = await self._substep(ctx, 'place_block', {
+                    'item': block_item,
+                    'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
+                    'face': 'up',
+                })
+                if p_ok:
+                    return True
+        return False
+
+    async def _creeper_blast_shield_reflex(self, ctx, creeper=None, *, dist=None):
+        """3-tier Creeper defense: block blast-shield (closer to bot) + off-hand shield raise + step back."""
+        if getattr(ctx, '_in_creeper_reflex', False):
+            return False
+        now = time.monotonic()
+        if now - self._last_creeper_reflex_ts < 1.5:
+            return False
+        if creeper is None:
+            dist, creeper = self._find_close_creeper(ctx, max_dist=4.8)
+        if creeper is None or dist is None:
+            return False
+
+        ctx._in_creeper_reflex = True
+        self._last_creeper_reflex_ts = now
+        try:
+            inv = ctx.inventory()
+            has_shield = _has_equipped_or_inv(ctx.obs, inv, 'shield')
+            placed = False
+            # Rule from battle-tested L0 reflex: at point-blank (<2.5m) WITH shield, NEVER waste ticks swapping to dirt!
+            if not has_shield or dist >= 2.5:
+                placed = await self._place_creeper_blast_shield(ctx, creeper)
+
+            # Tier 2: Raise shield facing creeper whenever shield is owned
+            if has_shield:
+                if int(inv.get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
+                    await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'}, record_step=False)
+                use_args = {'item': 'shield', 'ms': 2200}
+                if creeper.get('id') is not None:
+                    use_args['entity_id'] = int(creeper['id'])
+                elif isinstance(creeper.get('position') or creeper.get('pos'), dict):
+                    ep = creeper.get('position') or creeper.get('pos')
+                    use_args['position'] = {'x': int(round(float(ep['x']))), 'y': int(round(float(ep['y']))), 'z': int(round(float(ep['z'])))}
+                await self._substep(ctx, 'use_item', use_args)
+                return True
+
+            # Tier 3: Step directly backward behind the blast-shield block (or sprint away if 0 blocks & 0 shield)
+            bot_pos = ctx.obs.get('position')
+            ep = creeper.get('position') or creeper.get('pos')
+            if isinstance(bot_pos, dict) and isinstance(ep, dict):
+                bx, bz = float(bot_pos.get('x', 0)), float(bot_pos.get('z', 0))
+                dx, dz = bx - float(ep.get('x', bx)), bz - float(ep.get('z', bz))
+                horiz = math.hypot(dx, dz) or 1.0
+                retreat_dist = 5.0 if placed else 12.0
+                await self._substep(ctx, 'navigate_1321', {
+                    'position': {'x': int(round(bx + (dx / horiz) * retreat_dist)), 'z': int(round(bz + (dz / horiz) * retreat_dist))},
+                    'allow_partial': True, 'timeout': 2500 if placed else 4000,
+                }, record_step=False)
+            return placed or True
+        finally:
+            ctx._in_creeper_reflex = False
+
     async def _refresh_obs(self, ctx):
         ok, res, _ = await self._substep(ctx, 'observe', {}, record_step=False)
         if ok and isinstance(res, dict):
             ctx.obs = res
+            if not getattr(ctx, '_in_creeper_reflex', False):
+                c_dist, c_ent = self._find_close_creeper(ctx, max_dist=4.5, max_dy=2.5)
+                if c_ent is not None:
+                    await self._creeper_blast_shield_reflex(ctx, c_ent, dist=c_dist)
         return ctx.obs
 
     async def _stepwise_move(self, ctx, target_pos, *, max_hop=18.0, arrival_dist=2.5, stop_on=None):
@@ -1921,6 +2048,9 @@ class HybridSkillExecutor:
 
     async def _run_escape_and_heal(self, ctx, args):
         safe_dist = int(args.get('min_safe_distance', 12))
+        c_dist, c_ent = self._find_close_creeper(ctx, max_dist=4.8, max_dy=2.5)
+        if c_ent is not None:
+            await self._creeper_blast_shield_reflex(ctx, c_ent, dist=c_dist)
         pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         hostiles = [e for e in _iter_entities(ctx.obs.get('nearby_entities'))
                     if e.get('type') == 'hostile' and _dist3d(pos, e.get('position') or e.get('pos')) <= 20.0]

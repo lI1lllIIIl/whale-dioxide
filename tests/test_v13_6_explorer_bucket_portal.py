@@ -452,3 +452,99 @@ class V136ExplorerBucketPortalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(scope2['cancelled'].is_set())
         self.assertEqual(calls, [('POST', '/stop')])
 
+    # ------------------------------------------------------------------
+    # 6. 3-tier Creeper Blast Shield reflex (inspired by bot_bridge/server.js)
+    # ------------------------------------------------------------------
+    async def test_creeper_blast_shield_places_block_closer_to_bot_and_retreats(self):
+        placed = []
+        navs = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'inspect_block':
+                y = args['position']['y']
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'name': 'air' if y >= 64 else 'stone',
+                }}}
+            if name == 'place_block':
+                placed.append(args)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'ok': True}}}
+            if name == 'navigate_1321':
+                navs.append(args)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'ok': True}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        obs = {
+            'position': {'x': 0.5, 'y': 64.0, 'z': 0.5}, 'health': 20,
+            'inventory': {'cobblestone': 8},
+            'nearby_entities': [{'id': 77, 'name': 'creeper', 'type': 'hostile', 'position': {'x': 4.0, 'y': 64.0, 'z': 0.5}}],
+        }
+        ctx = _mk_ctx('cr1', obs)
+        ok = await ex._creeper_blast_shield_reflex(ctx)
+        self.assertTrue(ok)
+        self.assertEqual(len(placed), 1)
+        # Must place block directly adjacent to bot's feet at (1, 64, 0) on reference (1, 63, 0) face='up'
+        self.assertEqual(placed[0]['item'], 'cobblestone')
+        self.assertEqual(placed[0]['reference_position'], {'x': 1, 'y': 63, 'z': 0})
+        self.assertEqual(placed[0]['face'], 'up')
+        # Must step backward (negative X, away from creeper at X=4)
+        self.assertTrue(navs and navs[0]['position']['x'] < 0)
+
+    async def test_creeper_point_blank_with_shield_raises_shield_without_dropping_to_place_block(self):
+        placed = []
+        used = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'place_block':
+                placed.append(args)
+            elif name == 'use_item':
+                used.append(args)
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'ok': True}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        obs = {
+            'position': {'x': 0.5, 'y': 64.0, 'z': 0.5}, 'health': 20,
+            'inventory': {'cobblestone': 8, 'shield': 1}, 'offhand_item': 'shield',
+            'nearby_entities': [{'id': 88, 'name': 'creeper', 'type': 'hostile', 'position': {'x': 2.2, 'y': 64.0, 'z': 0.5}}],
+        }
+        ctx = _mk_ctx('cr2', obs)
+        ok = await ex._creeper_blast_shield_reflex(ctx)
+        self.assertTrue(ok)
+        # Point-blank (<2.5m) with shield MUST raise shield immediately, NOT waste ticks swapping to dirt!
+        self.assertEqual(placed, [])
+        self.assertEqual(len(used), 1)
+        self.assertEqual(used[0]['item'], 'shield')
+        self.assertEqual(used[0]['entity_id'], 88)
+
+    async def test_refresh_obs_auto_triggers_creeper_blast_shield_mid_skill(self):
+        placed = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0.5, 'y': 64.0, 'z': 0.5}, 'health': 20,
+                    'inventory': {'dirt': 4},
+                    'nearby_entities': [{'id': 99, 'name': 'creeper', 'type': 'hostile', 'position': {'x': 0.5, 'y': 64.0, 'z': 3.5}}],
+                }}}
+            if name == 'inspect_block':
+                y = args['position']['y']
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {
+                    'name': 'air' if y >= 64 else 'stone',
+                }}}
+            if name == 'place_block':
+                placed.append(args)
+                return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'ok': True}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {'ok': True}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _mk_ctx('cr3', {'position': {'x': 0.5, 'y': 64.0, 'z': 0.5}, 'inventory': {'dirt': 4}})
+        await ex._refresh_obs(ctx)
+        self.assertEqual(len(placed), 1)
+        self.assertEqual(placed[0]['item'], 'dirt')
+
