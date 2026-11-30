@@ -578,11 +578,99 @@ class NetherPortalBuilder:
                     return True
         return int(self.ctx.inventory().get('water_bucket', 0)) > 0
 
-    async def _find_lava_pool(self, max_segments: int = 8, *, exclude: set[tuple[int, int, int]] | None = None) -> list[dict]:
+    async def _relocate_for_descent(self, last_err_msg: str = '', attempt: int = 0) -> bool:
+        """Escape tree canopy (leaves), riverbanks, or underground water aquifers blocking all 4 staircase headings."""
+        cur = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cx, cy, cz = float(cur.get('x', 0)), float(cur.get('y', 64)), float(cur.get('z', 0))
+        msg_l = str(last_err_msg or '').lower()
+
+        # Case A: Standing on tree canopy / leaves (e.g. dark_oak_leaves at Y=90) -> find real ground below or step off canopy!
+        if cy >= 62.0 and ('leaves' in msg_l or 'log' in msg_l):
+            for ground_blk in ('grass_block', 'dirt', 'stone', 'podzol', 'coarse_dirt'):
+                ok_g, found_g, _ = await self.ex._substep(
+                    self.ctx, 'find_blocks', {'block': ground_blk, 'radius': 24, 'limit': 24}, record_step=False
+                )
+                if ok_g and isinstance(found_g, list) and found_g:
+                    cands = []
+                    for ent in found_g:
+                        p = ent.get('position') if isinstance(ent, dict) else None
+                        if isinstance(p, dict) and float(p.get('y', cy)) <= cy - 2.0 and float(p.get('y', cy)) >= 58.0:
+                            cands.append((_dist3(cur, p), p))
+                    cands.sort(key=lambda x: x[0])
+                    for _, gp in cands[:4]:
+                        g_feet = (int(gp['x']), int(gp['y']) + 1, int(gp['z']))
+                        if (await self._inspect(g_feet)) in AIR_BLOCKS:
+                            await self.ex._stepwise_move(self.ctx, _pt(*g_feet), max_hop=10.0, arrival_dist=2.5)
+                            await self.ex._refresh_obs(self.ctx)
+                            new_p = self.ctx.obs.get('position') or cur
+                            if float(new_p.get('y', cy)) <= cy - 2.0 or _dist3(cur, new_p) >= 5.0:
+                                return True
+            # Fallback: break leaf block directly beneath feet if solid/safe below, or walk outward 12 blocks
+            below_pos = (int(math.floor(cx)), int(math.floor(cy)) - 1, int(math.floor(cz)))
+            below_name = await self._inspect(below_pos)
+            if 'leaves' in below_name:
+                await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*below_pos), 'collect': False}, record_step=False)
+                await self.ex._refresh_obs(self.ctx)
+                return True
+
+        # Case B: Surface riverbank / coastal water (Y>=58) -> walk inland onto higher dry solid ground!
+        if cy >= 58.0:
+            for ground_blk in ('grass_block', 'stone', 'dirt', 'sandstone', 'sand'):
+                ok_g, found_g, _ = await self.ex._substep(
+                    self.ctx, 'find_blocks', {'block': ground_blk, 'radius': 32, 'limit': 32}, record_step=False
+                )
+                if ok_g and isinstance(found_g, list) and found_g:
+                    cands = []
+                    for ent in found_g:
+                        p = ent.get('position') if isinstance(ent, dict) else None
+                        if not isinstance(p, dict):
+                            continue
+                        d_h = math.hypot(float(p['x']) - cx, float(p['z']) - cz)
+                        py = float(p.get('y', cy))
+                        if d_h >= 8.0 and py >= max(63.0, cy):
+                            # Prefer dry ground slightly higher than sea level Y=62
+                            cands.append((abs(d_h - 14.0) - min(6.0, py - 62.0), p))
+                    cands.sort(key=lambda x: x[0])
+                    for _, gp in cands[:4]:
+                        g_feet = (int(gp['x']), int(gp['y']) + 1, int(gp['z']))
+                        if (await self._inspect(g_feet)) in AIR_BLOCKS:
+                            await self.ex._stepwise_move(self.ctx, _pt(*g_feet), max_hop=12.0, arrival_dist=3.0)
+                            await self.ex._refresh_obs(self.ctx)
+                            new_p = self.ctx.obs.get('position') or cur
+                            if math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 5.0:
+                                return True
+            # Directional inland step fallback
+            dirs = ((14, 0), (0, 14), (-14, 0), (0, -14))
+            dx, dz = dirs[attempt % 4]
+            await self.ex._stepwise_move(self.ctx, {'x': int(round(cx + dx)), 'z': int(round(cz + dz))}, max_hop=10.0, arrival_dist=3.0)
+            await self.ex._refresh_obs(self.ctx)
+            new_p = self.ctx.obs.get('position') or cur
+            return math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 3.0
+
+        # Case C: Underground water aquifer (Y<58) -> tunnel horizontally 8-10 blocks (or climb 4 + tunnel) to bypass!
+        for k in range(4):
+            t_dir = CARDINAL_HEADINGS[(attempt + k) % 4]
+            t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 8}, record_step=False)
+            await self.ex._refresh_obs(self.ctx)
+            new_p = self.ctx.obs.get('position') or cur
+            if t_ok or math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 3.0:
+                return True
+        # Climb 4 steps out of flooded pocket then tunnel
+        climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[attempt % 4], steps=4)
+        if climbed >= 2:
+            for k in range(4):
+                t_dir = CARDINAL_HEADINGS[(attempt + k + 1) % 4]
+                t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 8}, record_step=False)
+                await self.ex._refresh_obs(self.ctx)
+                if t_ok:
+                    return True
+        return False
+
+    async def _find_lava_pool(self, max_segments: int = 20, *, exclude: set[tuple[int, int, int]] | None = None) -> list[dict]:
         """Find nearby lava blocks, descending to Y=-54 and tunneling safely if needed."""
         excluded = exclude or set()
         async def _scan() -> list[dict]:
-            ok, found, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'lava', 'radius': 64, 'limit': 64}, record_step=False)
+            ok, found, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'lava', 'radius': 64, 'limit': 40}, record_step=False)
             if ok and isinstance(found, list):
                 out = []
                 for e in found:
@@ -599,8 +687,14 @@ class NetherPortalBuilder:
         if lava:
             return lava
 
+        cur_y0 = float((self.ctx.obs.get('position') or {}).get('y', 64))
+        eff_segments = max(max_segments, min(28, int(max(0.0, cur_y0 + 54.0) / 7.0) + 6)) if cur_y0 > -40.0 else max_segments
+
         heading_idx = 0
-        for _ in range(max_segments):
+        consecutive_blocked = 0
+        relocate_attempts = 0
+        last_err_msg = ''
+        for _ in range(eff_segments):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             heading = CARDINAL_HEADINGS[heading_idx % 4]
             if cur_y > -48:
@@ -616,14 +710,28 @@ class NetherPortalBuilder:
                     {'direction': heading, 'steps': 4},
                 )
             await self.ex._refresh_obs(self.ctx)
+            new_y = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
             if not ok and isinstance(err, dict):
                 code = err.get('code') or ''
+                last_err_msg = str(err.get('message') or code)
                 details = err.get('details') if isinstance(err.get('details'), dict) else {}
                 if code == 'liquid_at_cut' and details.get('block') == 'lava':
                     lava = await _scan()
                     if lava:
                         return lava
                 heading_idx += 1
+                if cur_y > -48 and (cur_y - new_y) < 1.5:
+                    consecutive_blocked += 1
+                else:
+                    consecutive_blocked = 0
+            else:
+                consecutive_blocked = 0
+
+            if consecutive_blocked >= 4 and cur_y > -48 and relocate_attempts < 4:
+                await self._relocate_for_descent(last_err_msg=last_err_msg, attempt=relocate_attempts)
+                relocate_attempts += 1
+                consecutive_blocked = 0
+
             lava = await _scan()
             if lava:
                 return lava
@@ -772,7 +880,7 @@ class NetherPortalBuilder:
         self._last_pending_obsidian = pending_drops
         return mined
 
-    async def _collect_obsidian(self, target_obsidian: int, *, max_segments: int = 8, get_hot_stuff: bool = True) -> tuple[bool, dict]:
+    async def _collect_obsidian(self, target_obsidian: int, *, max_segments: int = 20, get_hot_stuff: bool = True) -> tuple[bool, dict]:
         meta = {'obsidian_mined': 0, 'hot_stuff_scooped': False, 'water_recovered': True}
         if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
             return True, meta
@@ -1377,7 +1485,7 @@ class NetherPortalBuilder:
     async def run(self, args: dict) -> tuple[bool, dict]:
         target_obsidian = max(10, min(14, int((args or {}).get('target_obsidian', 10))))
         want_enter = bool((args or {}).get('enter_nether', True))
-        max_segments = max(1, min(16, int((args or {}).get('max_search_segments', 8))))
+        max_segments = max(1, min(28, int((args or {}).get('max_search_segments', 20))))
         get_hot_stuff = bool((args or {}).get('get_hot_stuff', True))
 
         if _in_nether(self.ctx.obs):

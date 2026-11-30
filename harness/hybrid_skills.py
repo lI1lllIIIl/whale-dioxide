@@ -1488,23 +1488,73 @@ class HybridSkillExecutor:
             await self._refresh_obs(ctx)
         return ok
 
+    async def _find_dry_bank_beside(self, ctx, target_pos):
+        """Return a dry solid shoreline stand tile adjacent to liquid target_pos so navigate avoids deep water."""
+        wx, wy, wz = int(target_pos['x']), int(target_pos['y']), int(target_pos['z'])
+        cur = ctx.obs.get('position') or {'x': wx, 'y': wy, 'z': wz}
+        non_solid = {'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'short_grass', 'tall_grass', 'seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'unknown'}
+        air_like = {'air', 'cave_air', 'void_air', 'short_grass', 'snow'}
+        banks = []
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0), (0, 2), (0, -2)):
+            for dy in (0, 1):
+                fx, fy, fz = wx + dx, wy + dy, wz + dz
+                ok_f, res_f, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': fx, 'y': fy, 'z': fz}}, record_step=False)
+                fname = str((res_f or {}).get('name') or '').removeprefix('minecraft:') if (ok_f and isinstance(res_f, dict)) else ''
+                if not fname or fname in non_solid:
+                    continue
+                ok_a, res_a, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': fx, 'y': fy + 1, 'z': fz}}, record_step=False)
+                aname = str((res_a or {}).get('name') or '').removeprefix('minecraft:') if (ok_a and isinstance(res_a, dict)) else ''
+                if aname not in air_like:
+                    continue
+                stand = {'x': fx, 'y': fy + 1, 'z': fz}
+                banks.append((_dist3d(cur, stand), stand))
+        if banks:
+            banks.sort(key=lambda x: x[0])
+            return banks[0][1]
+        return None
+
     async def _approach_liquid_safely(self, ctx, target_pos, *, max_reach=3.8, approach_range=2.5):
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         if _dist3d(cur, target_pos) <= max_reach:
             return True
+        bank_pos = await self._find_dry_bank_beside(ctx, target_pos)
+        nav_goal = bank_pos or {'x': int(target_pos['x']), 'y': int(target_pos['y']), 'z': int(target_pos['z'])}
         if _dist3d(cur, target_pos) > 7.0 or abs(float(cur.get('y', 64)) - float(target_pos.get('y', 64))) > 3.0:
-            await self._stepwise_move(ctx, {'x': int(target_pos['x']), 'z': int(target_pos['z'])}, max_hop=10.0, arrival_dist=3.0)
+            await self._stepwise_move(ctx, {'x': int(nav_goal['x']), 'z': int(nav_goal['z'])}, max_hop=10.0, arrival_dist=2.5)
             await self._refresh_obs(ctx)
             cur = ctx.obs.get('position') or cur
             if _dist3d(cur, target_pos) <= 4.2:
                 return True
         await self._substep(ctx, 'navigate_1321', {
-            'position': {'x': int(target_pos['x']), 'y': int(target_pos['y']), 'z': int(target_pos['z'])},
-            'range': approach_range, 'allow_partial': True, 'timeout': 3500,
+            'position': {'x': int(nav_goal['x']), 'y': int(nav_goal['y']), 'z': int(nav_goal['z'])},
+            'range': 1.6 if bank_pos else approach_range, 'allow_partial': True, 'timeout': 3500,
         }, record_step=False)
         await self._refresh_obs(ctx)
         cur2 = ctx.obs.get('position') or cur
-        return _dist3d(cur2, target_pos) <= 4.5
+        if _dist3d(cur2, target_pos) <= 4.5:
+            return True
+        # Cliff/hill descent fallback (w01 at Y=76 overlooking Y=62 river): staircase down toward water bank when navigate hits path_not_found!
+        dy_drop = float(cur2.get('y', 64)) - float(target_pos.get('y', 64))
+        if dy_drop >= 5.0 and _dist3d(cur2, target_pos) <= 32.0:
+            dx_w = float(nav_goal['x']) - float(cur2.get('x', 0))
+            dz_w = float(nav_goal['z']) - float(cur2.get('z', 0))
+            h_dir = ('east' if dx_w > 0 else 'west') if abs(dx_w) >= abs(dz_w) else ('south' if dz_w > 0 else 'north')
+            s_ok, _, _ = await self._substep(ctx, 'dig_staircase', {'direction': h_dir, 'steps': max(3, min(8, int(dy_drop)))}, record_step=False)
+            await self._refresh_obs(ctx)
+            if s_ok:
+                await self._stepwise_move(ctx, {'x': int(nav_goal['x']), 'z': int(nav_goal['z'])}, max_hop=10.0, arrival_dist=2.5)
+                await self._refresh_obs(ctx)
+                cur3 = ctx.obs.get('position') or cur2
+                if _dist3d(cur3, target_pos) <= 4.5:
+                    return True
+                await self._substep(ctx, 'navigate_1321', {
+                    'position': {'x': int(nav_goal['x']), 'y': int(nav_goal['y']), 'z': int(nav_goal['z'])},
+                    'range': 1.8 if bank_pos else approach_range, 'allow_partial': True, 'timeout': 3500,
+                }, record_step=False)
+                await self._refresh_obs(ctx)
+                cur3 = ctx.obs.get('position') or cur3
+                return _dist3d(cur3, target_pos) <= 4.5
+        return False
 
     async def _try_breach_1block_wall_to_water(self, ctx, target_pos):
         """If interact_with_item on water returned changed=False (walled off), safely dig 1 blocking stone block."""
@@ -1593,7 +1643,7 @@ class HybridSkillExecutor:
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
-        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 16}, record_step=False)
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 40}, record_step=False)
         if not (ok and isinstance(found, list)):
             return False
         candidates = []
@@ -1612,12 +1662,31 @@ class HybridSkillExecutor:
             if key in self._unreachable_liquid_coords:
                 continue
             candidates.append((_dist3d(cur, pos), pos))
-        for _, pos in sorted(candidates, key=lambda x: x[0])[:5]:
+        candidates.sort(key=lambda x: x[0])
+        # Spread candidates across distinct 4x4 shoreline patches so 16 blocks in one cliffside pool don't exhaust retries!
+        picked = []
+        seen_patches = set()
+        for dist_w, pos in candidates:
+            patch = (int(pos['x']) // 4, int(pos['z']) // 4)
+            if patch not in seen_patches:
+                seen_patches.add(patch)
+                picked.append((dist_w, pos))
+            if len(picked) >= 6:
+                break
+        if len(picked) < 5:
+            for item in candidates:
+                if item not in picked:
+                    picked.append(item)
+                if len(picked) >= 5:
+                    break
+        for _, pos in picked:
             if self._nearest_hostile_dist(ctx) <= 6.5:
                 break
             tpos = {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])}
             if not await self._approach_liquid_safely(ctx, tpos):
-                self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
+                cur_after = ctx.obs.get('position') or cur
+                if _dist3d(cur_after, tpos) <= 6.5:
+                    self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
                 continue
             i_ok, i_res, _ = await self._substep(ctx, 'interact_with_item', {
                 'position': tpos,

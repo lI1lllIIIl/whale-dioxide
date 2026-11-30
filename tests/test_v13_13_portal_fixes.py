@@ -1,0 +1,124 @@
+import ast
+import glob
+import os
+import unittest
+
+from harness.nether_portal import NetherPortalBuilder
+
+
+class FakeCtx:
+    def __init__(self, obs, inv=None):
+        self.obs = obs
+        self._inv = dict(inv or {})
+
+    def inventory(self):
+        return self._inv
+
+
+class FakeEx:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = []
+        self.moves = []
+
+    async def _substep(self, ctx, tool, args, record_step=True):
+        self.calls.append((tool, dict(args)))
+        return await self.handler(ctx, tool, args)
+
+    async def _refresh_obs(self, ctx):
+        return ctx.obs
+
+    async def _stepwise_move(self, ctx, target, max_hop=10.0, arrival_dist=2.5):
+        self.moves.append(dict(target))
+        if 'x' in target:
+            ctx.obs['position']['x'] = float(target['x'])
+        if 'y' in target:
+            ctx.obs['position']['y'] = float(target['y'])
+        if 'z' in target:
+            ctx.obs['position']['z'] = float(target['z'])
+        return True
+
+
+class TestV1313PortalFixes(unittest.IsolatedAsyncioTestCase):
+    def test_no_find_blocks_limit_exceeds_schema_max_40(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for path in glob.glob(os.path.join(repo_root, "harness", "*.py")):
+            with open(path, "r", encoding="utf-8") as _f:
+                src = _f.read()
+            tree = ast.parse(src, filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Dict):
+                    kv = {}
+                    for k, v in zip(node.keys, node.values):
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                            kv[k.value] = v
+                    if "block" in kv and "radius" in kv and "limit" in kv:
+                        lim = kv["limit"]
+                        if isinstance(lim, ast.Constant) and isinstance(lim.value, int):
+                            self.assertLessEqual(
+                                lim.value,
+                                40,
+                                f"{os.path.basename(path)}:{node.lineno} passes find_blocks limit={lim.value} > 40",
+                            )
+
+    async def test_find_lava_relocates_off_tree_canopy_leaves(self):
+        ctx = FakeCtx(obs={"position": {"x": -6.5, "y": 90.0, "z": -3.5}})
+
+        async def handler(c, tool, args):
+            pos = c.obs["position"]
+            if tool == "find_blocks":
+                if args.get("block") == "lava":
+                    self.assertLessEqual(args.get("limit", 0), 40)
+                    if pos["y"] <= -48:
+                        return True, [{"position": {"x": 10, "y": -54, "z": 10}, "properties": {"level": 0}}], None
+                    return True, [], None
+                if args.get("block") == "grass_block":
+                    return True, [{"position": {"x": 2, "y": 72, "z": 4}}], None
+            if tool == "inspect_block":
+                return True, {"name": "air"}, None
+            if tool == "dig_staircase":
+                if pos["y"] >= 88:
+                    return False, {"code": "unsupported_floor", "message": "unsupported_floor at [-8, 88, -4]: dark_oak_leaves"}, None
+                pos["y"] -= 8.0
+                return True, {}, None
+            return True, {}, None
+
+        ex = FakeEx(handler)
+        builder = NetherPortalBuilder(ex, ctx)
+        lava = await builder._find_lava_pool(max_segments=8)
+        self.assertTrue(lava, "Should relocate off dark_oak_leaves and descend all the way to Y=-54 lava")
+        self.assertLessEqual(ctx.obs["position"]["y"], -48.0)
+        self.assertTrue(ex.moves, "Should have relocated off tree canopy onto grass_block")
+
+    async def test_find_lava_escapes_underground_water_aquifer(self):
+        ctx = FakeCtx(obs={"position": {"x": -106.5, "y": 56.0, "z": -83.5}})
+        escaped = {"done": False}
+
+        async def handler(c, tool, args):
+            pos = c.obs["position"]
+            if tool == "find_blocks":
+                if args.get("block") == "lava":
+                    if pos["y"] <= -48:
+                        return True, [{"position": {"x": -90, "y": -54, "z": -80}, "properties": {"level": 0}}], None
+                    return True, [], None
+            if tool == "dig_staircase":
+                if not escaped["done"]:
+                    return False, {"code": "unsupported_floor", "message": "unsupported_floor at [-107, 55, -83]: water"}, None
+                pos["y"] -= 8.0
+                return True, {}, None
+            if tool == "dig_tunnel":
+                escaped["done"] = True
+                pos["x"] += 8.0
+                return True, {}, None
+            return True, {}, None
+
+        ex = FakeEx(handler)
+        builder = NetherPortalBuilder(ex, ctx)
+        lava = await builder._find_lava_pool(max_segments=8)
+        self.assertTrue(lava, "Should tunnel out of underground water aquifer and reach Y=-54 lava")
+        self.assertTrue(escaped["done"])
+        self.assertLessEqual(ctx.obs["position"]["y"], -48.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
