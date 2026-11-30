@@ -109,6 +109,8 @@ def compute_portal_layout(
     left = [_add(_add(origin, u, 0), up, k) for k in (1, 2, 3)]
     right = [_add(_add(origin, u, 3), up, k) for k in (1, 2, 3)]
     top_scaffold = _add(_add(origin, u, 0), up, 4)
+    top_right_scaffold = _add(_add(origin, u, 3), up, 4)
+    top_corners = [top_scaffold, top_right_scaffold]
     top = [_add(_add(origin, u, 1), up, 4), _add(_add(origin, u, 2), up, 4)]
     interior = [_add(_add(origin, u, i), up, k) for i in (1, 2) for k in (1, 2, 3)]
     stand_floor = [_add(_add(origin, u, i), v, 1) for i in (1, 2)]
@@ -126,6 +128,8 @@ def compute_portal_layout(
         'left': left,
         'right': right,
         'top_scaffold': top_scaffold,
+        'top_right_scaffold': top_right_scaffold,
+        'top_corners': top_corners,
         'top': top,
         'interior': interior,
         'stand_floor': stand_floor,
@@ -417,35 +421,73 @@ class NetherPortalBuilder:
             return True, None
         return False, 'craft_flint_and_steel_failed'
 
+    async def _try_acquire_local_water(self, *, radius_water: int = 48, radius_ice: int = 36) -> bool:
+        """Try to obtain water_bucket locally from water sources or ice melt, safely dumping lava_bucket if needed."""
+        if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+            return True
+        if hasattr(self.ex, '_recover_cached_water_pit'):
+            if await self.ex._recover_cached_water_pit(self.ctx):
+                return True
+        inv = self.ctx.inventory()
+        if int(inv.get('bucket', 0)) > 0:
+            await self.ex._try_scoop_water_bucket(self.ctx, radius=radius_water)
+            await self.ex._refresh_obs(self.ctx)
+            if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                return True
+            if hasattr(self.ex, '_try_melt_ice_for_water'):
+                if await self.ex._try_melt_ice_for_water(self.ctx, radius=radius_ice):
+                    return True
+        elif int(inv.get('lava_bucket', 0)) > 0 and hasattr(self.ex, '_sync_bucket_state'):
+            # Only dump lava_bucket once actual water or ice is confirmed nearby!
+            await self.ex._sync_bucket_state(self.ctx, radius_lava=0, radius_water=radius_water, allow_ice_melt=True)
+            await self.ex._refresh_obs(self.ctx)
+            if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                return True
+        return int(self.ctx.inventory().get('water_bucket', 0)) > 0
+
     async def _ensure_water_bucket(self) -> bool:
         inv = self.ctx.inventory()
         if int(inv.get('water_bucket', 0)) > 0:
             return True
-        if int(inv.get('bucket', 0)) <= 0:
+        if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
+            return True
+
+        inv = self.ctx.inventory()
+        has_any_b = int(inv.get('bucket', 0)) > 0 or int(inv.get('lava_bucket', 0)) > 0
+        if not has_any_b:
             if int(inv.get('iron_ingot', 0)) < 3:
-                # Reproduces world-01 (had 2x iron_pickaxe + diamond_pickaxe at Y=-32, 0 bucket):
-                # automatically mine/smelt 3 iron ingots and craft a bucket instead of immediately looping need_water_bucket!
+                # Reproduces eval-v13.5 world-01/03 at Y=-54 with 0 bucket: climb to iron/coal-rich Y>=0 BEFORE smelting 3 iron!
                 has_pick = any(int(inv.get(p, 0)) > 0 for p in ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'))
                 if has_pick and hasattr(self.ex, '_run_smelt_iron_gear'):
+                    cur_y0 = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                    if cur_y0 < -16.0 and int(inv.get('raw_iron', 0)) + int(inv.get('iron_ingot', 0)) < 3:
+                        h0 = 0
+                        for _ in range(12):
+                            if float((self.ctx.obs.get('position') or {}).get('y', 64)) >= 4.0:
+                                break
+                            climbed0 = await self._ascend_staircase_steps(CARDINAL_HEADINGS[h0 % 4], steps=8)
+                            if climbed0 < 3:
+                                h0 += 1
+                            await self.ex._refresh_obs(self.ctx)
                     await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 3})
                     await self.ex._refresh_obs(self.ctx)
                     inv = self.ctx.inventory()
             if int(inv.get('water_bucket', 0)) > 0:
                 return True
-            if int(inv.get('bucket', 0)) <= 0 and int(inv.get('iron_ingot', 0)) >= 3:
+            if int(inv.get('bucket', 0)) <= 0 and int(inv.get('lava_bucket', 0)) <= 0 and int(inv.get('iron_ingot', 0)) >= 3:
                 await self.ex._ensure_crafting_table(self.ctx)
                 await self.ex._safe_craft(self.ctx, 'bucket', 1)
                 await self.ex._refresh_obs(self.ctx)
                 await self.ex._reclaim_nearby_crafting_table(self.ctx)
-        if int(self.ctx.inventory().get('bucket', 0)) <= 0:
+        inv = self.ctx.inventory()
+        if int(inv.get('bucket', 0)) <= 0 and int(inv.get('lava_bucket', 0)) <= 0:
             return False
-        await self.ex._try_scoop_water_bucket(self.ctx, radius=48)
-        await self.ex._refresh_obs(self.ctx)
-        if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+        if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
             return True
-        # If deep underground without water within 48 blocks, ascend staircase bursts toward aquifer/surface water (Y~60).
+
+        # Ascend staircase bursts toward aquifer (Y=44 at night) or surface rivers/oceans (Y=60 by day).
         heading_idx = 0
-        for _ in range(6):
+        for _ in range(10):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             is_day_wb = (self.ctx.obs.get('time') or {}).get('is_day')
             if is_day_wb is None:
@@ -455,10 +497,39 @@ class NetherPortalBuilder:
             climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
             if climbed < 3:
                 heading_idx += 1
-            await self.ex._try_scoop_water_bucket(self.ctx, radius=48)
-            await self.ex._refresh_obs(self.ctx)
-            if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+            if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
                 return True
+
+        # Night aquifer horizontal probe at Y<=44: scan 4 headings horizontally for underground lakes without exposing to surface night!
+        cur_y_after = float((self.ctx.obs.get('position') or {}).get('y', 64))
+        is_day_after = (self.ctx.obs.get('time') or {}).get('is_day')
+        if is_day_after is None:
+            is_day_after = self.ctx.obs.get('is_day', True)
+        if not bool(is_day_after) and cur_y_after < 56.0:
+            cur_p = self.ctx.obs.get('position') or {'x': 0, 'y': cur_y_after, 'z': 0}
+            for dx, dz in ((16, 0), (0, 16), (-16, 0), (0, -16)):
+                await self.ex._stepwise_move(self.ctx, {'x': int(round(float(cur_p['x']) + dx)), 'z': int(round(float(cur_p['z']) + dz))}, max_hop=10.0)
+                await self.ex._refresh_obs(self.ctx)
+                if await self._try_acquire_local_water(radius_water=64, radius_ice=36):
+                    return True
+            return int(self.ctx.inventory().get('water_bucket', 0)) > 0
+
+        # Surface arid-biome long-range water search (deserts/badlands/plains): use persistent SurfaceExplorer + low-elevation gradient toward Y=62 rivers/oceans!
+        if cur_y_after >= 56.0 and hasattr(self.ex, '_surface_explorer'):
+            explorer = self.ex._surface_explorer
+            for _ in range(6):
+                cur_p = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                sx, sy, sz = float(cur_p.get('x', 0)), float(cur_p.get('y', 64)), float(cur_p.get('z', 0))
+                wp = explorer.propose_waypoint(sx, sz, step=22)
+                await self.ex._stepwise_move(self.ctx, {'x': wp['x'], 'z': wp['z']}, max_hop=14.0)
+                await self.ex._refresh_obs(self.ctx)
+                end_p = self.ctx.obs.get('position') or cur_p
+                explorer.record_move(
+                    sx, sz, float(end_p.get('x', sx)), float(end_p.get('z', sz)), wp,
+                    in_water=bool(self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')),
+                )
+                if await self._try_acquire_local_water(radius_water=64, radius_ice=36):
+                    return True
         return int(self.ctx.inventory().get('water_bucket', 0)) > 0
 
     async def _find_lava_pool(self, max_segments: int = 8) -> list[dict]:
@@ -631,10 +702,23 @@ class NetherPortalBuilder:
         if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
             return True, meta
 
-        # 1) First check if safe obsidian already exists nearby (e.g. from prior cast or ruined portal)
+        # 1) First check if safe obsidian already exists nearby (prior cast, natural lava/water overlap, or ruined portal 鈥?0 water bucket needed!)
         meta['obsidian_mined'] += await self._mine_safe_obsidian_nearby(target_obsidian)
         if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
             return True, meta
+        # Extended 64-block scan for ruined portal / natural underground obsidian before spending time hunting water!
+        if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
+            ok_ob, found_ob, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'obsidian', 'radius': 64, 'limit': 24}, record_step=False)
+            if ok_ob and isinstance(found_ob, list) and found_ob:
+                cur_op = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                ob_pts = [e['position'] for e in found_ob if isinstance(e, dict) and isinstance(e.get('position'), dict)]
+                ob_pts.sort(key=lambda pos: _dist3(cur_op, pos))
+                if ob_pts:
+                    await self.ex._stepwise_move(self.ctx, {'x': int(ob_pts[0]['x']), 'z': int(ob_pts[0]['z'])}, max_hop=14.0, arrival_dist=3.0)
+                    await self.ex._refresh_obs(self.ctx)
+                    meta['obsidian_mined'] += await self._mine_safe_obsidian_nearby(target_obsidian)
+                    if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
+                        return True, meta
 
         # 2) Need water_bucket to cast lava into obsidian
         if not await self._ensure_water_bucket():
@@ -663,18 +747,43 @@ class NetherPortalBuilder:
                 if await self._is_safe_to_dig(cpos):
                     await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*cpos), 'collect': False})
 
-            # Optional Hot Stuff bonus: scoop 1 lava_bucket ONLY if we also hold a spare empty bucket
-            if (
-                get_hot_stuff
-                and not meta['hot_stuff_scooped']
-                and int(self.ctx.inventory().get('lava_bucket', 0)) <= 0
-                and int(self.ctx.inventory().get('bucket', 0)) >= 1
-                and int(self.ctx.inventory().get('water_bucket', 0)) >= 1
-            ):
-                s_ok, _, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*lava_pos), 'item': 'bucket'})
-                await self.ex._refresh_obs(self.ctx)
-                if s_ok or int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
-                    meta['hot_stuff_scooped'] = True
+            # Hot Stuff (+15 pts) bonus before casting water over the lava pool:
+            # Case A: spare empty bucket + water_bucket -> scoop lava_bucket directly (keep both!).
+            # Case B: only 1 water_bucket (0 empty bucket) and Hot Stuff not yet done ->
+            #   dig 1x1 water cache pit >=3 blocks from lava -> store water -> scoop lava -> pour lava RIGHT BACK into pool -> reclaim water!
+            hot_done = hasattr(self.ex, '_hot_stuff_done') and self.ex._hot_stuff_done(self.ctx)
+            if get_hot_stuff and not meta['hot_stuff_scooped'] and not hot_done:
+                if (
+                    int(self.ctx.inventory().get('lava_bucket', 0)) <= 0
+                    and int(self.ctx.inventory().get('bucket', 0)) >= 1
+                    and int(self.ctx.inventory().get('water_bucket', 0)) >= 1
+                ):
+                    s_ok, _, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*lava_pos), 'item': 'bucket'})
+                    await self.ex._refresh_obs(self.ctx)
+                    if s_ok or int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
+                        meta['hot_stuff_scooped'] = True
+                        if hasattr(self.ex, '_hot_stuff_achieved'):
+                            self.ex._hot_stuff_achieved = True
+                elif (
+                    int(self.ctx.inventory().get('lava_bucket', 0)) <= 0
+                    and int(self.ctx.inventory().get('bucket', 0)) <= 0
+                    and int(self.ctx.inventory().get('water_bucket', 0)) >= 1
+                    and hasattr(self.ex, '_dig_1x1_safe_pit')
+                ):
+                    pit = await self.ex._dig_1x1_safe_pit(self.ctx, avoid_pos=_pt(*lava_pos), min_avoid_dist=3.0)
+                    if pit is not None:
+                        w_put, _, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': pit, 'item': 'water_bucket'})
+                        await self.ex._refresh_obs(self.ctx)
+                        if w_put and int(self.ctx.inventory().get('bucket', 0)) > 0:
+                            self.ex._cached_water_pit = pit
+                            l_ok, _, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*lava_pos), 'item': 'bucket'})
+                            await self.ex._refresh_obs(self.ctx)
+                            if l_ok or int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
+                                meta['hot_stuff_scooped'] = True
+                                self.ex._hot_stuff_achieved = True
+                                # Pour lava right back into the pool so zero lava source blocks are lost for obsidian casting!
+                                await self.ex._safely_dump_lava(self.ctx, pool_pos=_pt(*lava_pos))
+                            await self.ex._recover_cached_water_pit(self.ctx)
 
             if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
                 return False, {**meta, 'reason': 'lost_water_bucket'}
@@ -780,11 +889,20 @@ class NetherPortalBuilder:
                 if bad:
                     continue
 
+                # Validate both bottom corners are not liquid/undiggable (they support left[0] and right[0])
+                for bc in layout['bottom_corners']:
+                    bn = await blk(bc)
+                    if bn in LIQUID_BLOCKS or bn in UNDIGGABLE_BLOCKS or bn == 'unknown':
+                        bad = True
+                        break
+                if bad:
+                    continue
+
                 cells_to_clear = [
                     *layout['bottom'],
                     *layout['left'],
                     *layout['right'],
-                    layout['top_scaffold'],
+                    *layout.get('top_corners', [layout['top_scaffold']]),
                     *layout['top'],
                     *layout['interior'],
                     *layout['stand_cells'],
@@ -845,12 +963,15 @@ class NetherPortalBuilder:
         await self.ex._refresh_obs(self.ctx)
 
         obs_set = set(layout['obsidian_cells'])
+        top_corners = list(layout.get('top_corners') or [layout['top_scaffold']])
+        top_left = top_corners[0]
+        top_right = top_corners[1] if len(top_corners) > 1 else None
         to_clear = [
             *layout['bottom'],
             *layout['interior'],
             *layout['left'],
             *layout['right'],
-            layout['top_scaffold'],
+            *top_corners,
             *layout['top'],
         ]
         for cell in to_clear:
@@ -863,32 +984,52 @@ class NetherPortalBuilder:
                 return False, f'unsafe_frame_carve_at_{cell}'
             await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*cell), 'collect': False})
 
+        # Ensure BOTH bottom corners (u=0,y=0 and u=3,y=0) are solid 鈥?clear grass/snow/non-solid blocks too before placing scaffold!
         for bc in layout['bottom_corners']:
-            if await self._inspect(bc) in AIR_BLOCKS:
-                await self._place_at(scaffold_item, bc, ref=(bc[0], bc[1] - 1, bc[2]))
+            bc_name = await self._inspect(bc)
+            if bc_name in NON_SOLID_BLOCKS:
+                if bc_name not in AIR_BLOCKS:
+                    await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*bc), 'collect': False})
+                placed_bc = await self._place_at(scaffold_item, bc, ref=(bc[0], bc[1] - 1, bc[2]))
+                if not placed_bc and await self._inspect(bc) in NON_SOLID_BLOCKS:
+                    return False, f'bottom_corner_place_failed_at_{bc}'
 
-        build_plan: list[tuple[str, tuple[int, int, int], tuple[int, int, int]]] = [
-            ('obsidian', layout['bottom'][0], (layout['bottom'][0][0], layout['bottom'][0][1] - 1, layout['bottom'][0][2])),
-            ('obsidian', layout['bottom'][1], (layout['bottom'][1][0], layout['bottom'][1][1] - 1, layout['bottom'][1][2])),
-            ('obsidian', layout['left'][0], layout['bottom_corners'][0]),
-            ('obsidian', layout['left'][1], layout['left'][0]),
-            ('obsidian', layout['left'][2], layout['left'][1]),
-            ('obsidian', layout['right'][0], layout['bottom_corners'][1]),
-            ('obsidian', layout['right'][1], layout['right'][0]),
-            ('obsidian', layout['right'][2], layout['right'][1]),
-            (scaffold_item, layout['top_scaffold'], layout['left'][2]),
-            ('obsidian', layout['top'][0], layout['top_scaffold']),
-            ('obsidian', layout['top'][1], layout['top'][0]),
+        # Build all 10 obsidian + BOTH top-corner scaffold blocks (4 corners total: bottom_corners + top_left + top_right)
+        # so top[1] has dual solid attachment faces (top[0] AND top_right) for maximum Mineflayer placement reliability!
+        build_plan: list[tuple[str, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int] | None]] = [
+            ('obsidian', layout['bottom'][0], (layout['bottom'][0][0], layout['bottom'][0][1] - 1, layout['bottom'][0][2]), None),
+            ('obsidian', layout['bottom'][1], (layout['bottom'][1][0], layout['bottom'][1][1] - 1, layout['bottom'][1][2]), None),
+            ('obsidian', layout['left'][0], layout['bottom_corners'][0], None),
+            ('obsidian', layout['left'][1], layout['left'][0], None),
+            ('obsidian', layout['left'][2], layout['left'][1], None),
+            ('obsidian', layout['right'][0], layout['bottom_corners'][1], None),
+            ('obsidian', layout['right'][1], layout['right'][0], None),
+            ('obsidian', layout['right'][2], layout['right'][1], None),
+            (scaffold_item, top_left, layout['left'][2], None),
         ]
+        if top_right is not None:
+            build_plan.append((scaffold_item, top_right, layout['right'][2], None))
+        build_plan.extend([
+            ('obsidian', layout['top'][0], top_left, None),
+            ('obsidian', layout['top'][1], layout['top'][0], top_right),
+        ])
 
-        frame_block_set = set(layout['obsidian_cells']) | {layout['top_scaffold']}
-        for item, target, ref in build_plan:
+        frame_block_set = set(layout['obsidian_cells']) | set(top_corners) | set(layout['bottom_corners'])
+        stand_alt = layout['stand_cells'][1] if len(layout.get('stand_cells') or ()) > 1 else stand_target
+        for item, target, ref, alt_ref in build_plan:
             await self._step_away_from({target}, preferred=stand_target)
             ok = await self._place_at(item, target, ref=ref)
+            if not ok and alt_ref is not None:
+                await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_alt), 'range': 0.7, 'timeout': 8000}, record_step=False)
+                await self.ex._refresh_obs(self.ctx)
+                ok = await self._place_at(item, target, ref=alt_ref)
             if not ok:
                 await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_target), 'range': 0.7, 'timeout': 8000}, record_step=False)
                 await self.ex._refresh_obs(self.ctx)
                 ok = await self._place_at(item, target, ref=ref)
+            if not ok and target == top_right:
+                # Top-right corner is an optional reinforcement scaffold; only fail if obsidian placement itself fails!
+                continue
             if not ok:
                 return False, f'place_failed_{item}_at_{target}'
 
