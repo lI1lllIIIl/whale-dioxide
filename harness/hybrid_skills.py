@@ -852,7 +852,7 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
         return dropped
 
-    async def _reclaim_nearby_crafting_table(self, ctx, *, max_dist=4.5):
+    async def _reclaim_nearby_crafting_table(self, ctx, *, max_dist=4.5, max_dy=1.2):
         # Never risk reclaiming a crafting table under hostile pressure or low HP.
         if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
             return False
@@ -860,20 +860,23 @@ class HybridSkillExecutor:
             return True
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
-        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': int(math.ceil(max_dist)), 'limit': 4}, record_step=False)
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': min(64, int(math.ceil(max_dist))), 'limit': 4}, record_step=False)
         if not (ok and isinstance(found, list)):
             return False
         for entry in found:
             pos = entry.get('position') if isinstance(entry, dict) else None
             if not isinstance(pos, dict):
                 continue
-            if abs(float(pos.get('y', cur_y)) - cur_y) > 1.2 or _dist3d(cur, pos) > max_dist:
+            if abs(float(pos.get('y', cur_y)) - cur_y) > max_dy or _dist3d(cur, pos) > max_dist:
                 continue
             if self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
                 return False
             pos_i = {k: int(pos[k]) for k in ('x', 'y', 'z')}
             if _dist3d(cur, pos) > 2.2:
-                await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
+                if max_dist > 6.0:
+                    await self._stepwise_move(ctx, {'x': pos_i['x'], 'z': pos_i['z']}, max_hop=10.0, arrival_dist=2.5)
+                else:
+                    await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
                 await self._refresh_obs(ctx)
             axe = _has_any(ctx.inventory(), ctx.obs.get('held_item'), AXES)
             if axe and ctx.obs.get('held_item') != axe:
@@ -2362,11 +2365,13 @@ class HybridSkillExecutor:
                 cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 cur_y = int(math.floor(float(cur.get('y', 64))))
                 need_raw = max(iron_goal, target_ingots - ingots - raw_iron)
+                alt_y_plan = (16, 16, 28, 8, 36)
+                plan_y = alt_y_plan[_mine_attempt % len(alt_y_plan)]
                 m_ok, m_res, _ = await self._substep(ctx, 'mine_iron', {
-                    'target_y': 16 if cur_y < -16 else min(16, cur_y),
+                    'target_y': plan_y if cur_y < -16 else min(plan_y, cur_y),
                     'count': min(24, need_raw),
                     'max_steps': 128,
-                    '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-400:],
+                    '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-250:],
                 })
                 if isinstance(m_res, dict):
                     mining_info = m_res.get('mining') if 'mining' in m_res else m_res
@@ -2426,6 +2431,11 @@ class HybridSkillExecutor:
                         continue
                 # On blocked/unsafe/place_failed landing, relocate away from ALL previously blocked landings until we have >=6 iron (2 pickaxes)!
                 reloc_min_iron = min(iron_goal, 6)
+                if code == 'step_budget' and cur_y >= -20 and raw_iron + ingots < 3:
+                    if len(self._visited_iron_cells) > 250:
+                        self._visited_iron_cells = set(sorted(self._visited_iron_cells)[-120:])
+                    if await self._step_into_solid_rock_fallback(ctx, max_steps=7):
+                        continue
                 if code in ('route_blocked', 'unsafe_route', 'place_failed') and raw_iron + ingots < reloc_min_iron:
                     await self._escape_water_to_dry_ground(ctx)
                     blocked_landings.append((float(cur.get('x', 0)), float(cur.get('z', 0))))
@@ -2533,7 +2543,8 @@ class HybridSkillExecutor:
                 for wt in ('wooden_hoe', 'wooden_shovel', 'wooden_axe', 'wooden_sword', 'wooden_pickaxe'):
                     if int(inv_cur.get(wt, 0)) > 0 and (wt != 'wooden_pickaxe' or has_stone_pick):
                         return wt, 1, 1
-                surplus_sticks = max(0, int(inv_cur.get('stick', 0)) - 6)
+                stick_keep = 2 if not _has_any(inv_cur, ctx.obs.get('held_item'), DIAMOND_PICKAXES) else 6
+                surplus_sticks = max(0, int(inv_cur.get('stick', 0)) - stick_keep)
                 if surplus_sticks >= 2:
                     b = min(4, need_raw, surplus_sticks // 2)
                     return 'stick', b, b * 2
@@ -2548,6 +2559,8 @@ class HybridSkillExecutor:
             if not fuel:
                 await self._substep(ctx, 'collect_blocks', {'block': 'coal_ore', 'count': 4, 'radius': 40})
                 await self._refresh_obs(ctx)
+                if float((ctx.obs.get('position') or {}).get('y', 64)) >= 44.0:
+                    await self._harvest_nearby_log(ctx)
                 await self._ensure_planks(ctx, 4)
                 fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, smelt_goal - ingots))
             async def _ensure_local_furnace(allow_existing=True):
@@ -2673,6 +2686,9 @@ class HybridSkillExecutor:
             if c_ok:
                 crafted.append('bucket')
                 await self._refresh_obs(ctx)
+        # Reclaim placed crafting_table BEFORE wandering 14-24 blocks away for lava/water/gravel (fixes eval-v13.3 world-01/04!)
+        if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+            await self._reclaim_nearby_crafting_table(ctx, max_dist=12.0, max_dy=4.0)
         if int(ctx.inventory().get('bucket', 0)) > 0 and int(ctx.inventory().get('lava_bucket', 0)) <= 0:
             lava_scooped = await self._try_scoop_lava_bucket(ctx, radius=16)
         if int(ctx.inventory().get('bucket', 0)) > 0 and int(ctx.inventory().get('water_bucket', 0)) <= 0:
@@ -2773,7 +2789,7 @@ class HybridSkillExecutor:
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                 await self._safe_craft(ctx, 'stick', 4)
                 await self._refresh_obs(ctx)
-        await self._reclaim_nearby_crafting_table(ctx)
+        await self._reclaim_nearby_crafting_table(ctx, max_dist=20.0, max_dy=5.0)
         if int(ctx.inventory().get('crafting_table', 0)) <= 0:
             await self._ensure_planks(ctx, 4)
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
@@ -2970,7 +2986,7 @@ class HybridSkillExecutor:
             return False, {'reason': 'need_iron_pickaxe', 'hint': 'Live inventory has NO iron_pickaxe (check inventory, not advancements). Rebuild wood -> stone -> iron_pickaxe first.'}
         # Guarantee a pocket crafting_table before descending deep so Y=-54 pickaxe refills never fail with need_crafting_table!
         if int(ctx.inventory().get('crafting_table', 0)) <= 0:
-            await self._reclaim_nearby_crafting_table(ctx)
+            await self._reclaim_nearby_crafting_table(ctx, max_dist=20.0, max_dy=5.0)
             if int(ctx.inventory().get('crafting_table', 0)) <= 0:
                 if _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 < 4 and float((ctx.obs.get('position') or {}).get('y', 64)) >= 52.0:
                     await self._harvest_nearby_log(ctx)

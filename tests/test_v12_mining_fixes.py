@@ -741,3 +741,48 @@ if __name__ == '__main__':
         self.assertEqual(res['status'], 'succeeded')
         self.assertEqual(inv.get('diamond_boots', 0), 1)
 
+    async def test_v134_smelt_iron_reclaims_table_before_bucket_scoop_and_uses_sticks_when_no_iron_pick(self):
+        """Reproduces eval-v13.3 world-01/04/06: sticks=6 with 0 iron_pickaxe smelts 2 raw_iron, and table is reclaimed before distant bucket scoop."""
+        inv = {'raw_iron': 4, 'iron_ingot': 1, 'stone_pickaxe': 1, 'furnace': 1, 'crafting_table': 0, 'stick': 6}
+        events = []
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'call_id': call['id'], 'tool': 'observe', 'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 0, 'y': 16, 'z': 0}, 'health': 20, 'food': 20,
+                    'inventory': dict(inv), 'held_item': 'stone_pickaxe', 'nearby_entities': [], 'time': {'is_day': True},
+                }}}
+            if name == 'find_blocks':
+                blk = args.get('block')
+                if blk == 'furnace':
+                    return {'call_id': call['id'], 'tool': 'find_blocks', 'status': 'succeeded', 'data': {'result': [{'position': {'x': 1, 'y': 16, 'z': 0}}]}}
+                if blk == 'crafting_table':
+                    return {'call_id': call['id'], 'tool': 'find_blocks', 'status': 'succeeded', 'data': {'result': [{'position': {'x': 2, 'y': 16, 'z': 0}}]}}
+                return {'call_id': call['id'], 'tool': 'find_blocks', 'status': 'succeeded', 'data': {'result': []}}
+            if name == 'smelt':
+                cnt = int(args.get('count', 0))
+                fcnt = int(args.get('fuel_count', 1))
+                events.append(('smelt', args.get('fuel'), cnt, fcnt))
+                inv['raw_iron'] = max(0, inv['raw_iron'] - cnt)
+                inv['iron_ingot'] = inv.get('iron_ingot', 0) + cnt
+                if args.get('fuel') == 'stick':
+                    inv['stick'] = max(0, inv['stick'] - fcnt)
+                return {'call_id': call['id'], 'tool': 'smelt', 'status': 'succeeded', 'data': {'result': {'produced': cnt}}}
+            if name == 'craft' and args.get('item') == 'iron_pickaxe' and inv.get('iron_ingot', 0) >= 3 and inv.get('stick', 0) >= 2:
+                inv['iron_ingot'] -= 3; inv['stick'] -= 2; inv['iron_pickaxe'] = 1
+                events.append(('craft', 'iron_pickaxe'))
+                return {'call_id': call['id'], 'tool': 'craft', 'status': 'succeeded', 'data': {'result': {}}}
+            if name == 'dig_block' and args.get('position') == {'x': 2, 'y': 16, 'z': 0}:
+                inv['crafting_table'] = 1
+                events.append(('reclaim_table',))
+                return {'call_id': call['id'], 'tool': 'dig_block', 'status': 'succeeded', 'data': {'result': {'dug': 'crafting_table'}}}
+            return {'call_id': call['id'], 'tool': name, 'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        res = await ex({'id': 'v134_st', 'function': {'name': 'skill_smelt_iron_gear'}}, {'target_ingots': 3})
+        self.assertEqual(res['status'], 'succeeded', res)
+        self.assertEqual(inv.get('iron_pickaxe', 0), 1)
+        self.assertEqual(inv.get('crafting_table', 0), 1)
+        self.assertIn(('reclaim_table',), events)
+
