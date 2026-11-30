@@ -1492,6 +1492,12 @@ class HybridSkillExecutor:
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         if _dist3d(cur, target_pos) <= max_reach:
             return True
+        if _dist3d(cur, target_pos) > 7.0 or abs(float(cur.get('y', 64)) - float(target_pos.get('y', 64))) > 3.0:
+            await self._stepwise_move(ctx, {'x': int(target_pos['x']), 'z': int(target_pos['z'])}, max_hop=10.0, arrival_dist=3.0)
+            await self._refresh_obs(ctx)
+            cur = ctx.obs.get('position') or cur
+            if _dist3d(cur, target_pos) <= 4.2:
+                return True
         await self._substep(ctx, 'navigate_1321', {
             'position': {'x': int(target_pos['x']), 'y': int(target_pos['y']), 'z': int(target_pos['z'])},
             'range': approach_range, 'allow_partial': True, 'timeout': 3500,
@@ -1599,7 +1605,8 @@ class HybridSkillExecutor:
             if level is not None and str(level) != '0':
                 continue
             pos = entry['position']
-            if abs(float(pos.get('y', cur_y)) - cur_y) > 4.0:
+            max_water_dy = 28.0 if cur_y >= 48.0 else 6.0
+            if abs(float(pos.get('y', cur_y)) - cur_y) > max_water_dy:
                 continue
             key = ('water', int(pos['x']), int(pos['y']), int(pos['z']))
             if key in self._unreachable_liquid_coords:
@@ -1658,7 +1665,8 @@ class HybridSkillExecutor:
             if level is not None and str(level) != '0':
                 continue
             pos = entry['position']
-            if abs(float(pos.get('y', cur_y)) - cur_y) > max_dy:
+            eff_dy = max(max_dy, 28.0) if (block_name == 'water' and cur_y >= 48.0) else max_dy
+            if abs(float(pos.get('y', cur_y)) - cur_y) > eff_dy:
                 continue
             key = (block_name, int(pos['x']), int(pos['y']), int(pos['z']))
             if key in self._unreachable_liquid_coords:

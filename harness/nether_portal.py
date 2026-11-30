@@ -800,7 +800,8 @@ class NetherPortalBuilder:
         # 3) Find lava pool and cast water -> mine obsidian -> always scoop water back
         rejected_lava: set[tuple[int, int, int]] = set()
         last_lava_fail = 'no_lava_pool_found'
-        for cycle in range(6):
+        max_cycles = 10
+        for cycle in range(max_cycles):
             if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
                 break
             lava = await self._find_lava_pool(max_segments=max_segments if cycle == 0 else 4, exclude=rejected_lava)
@@ -814,29 +815,57 @@ class NetherPortalBuilder:
                     lp = entry.get('position') if isinstance(entry, dict) else None
                     if isinstance(lp, dict):
                         rejected_lava.add((int(lp['x']), int(lp['y']), int(lp['z'])))
-                if cycle >= 5:
+                if cycle >= max_cycles - 1:
                     return False, {**meta, 'reason': 'no_safe_lava_bank'}
-                # Enclosed mid-level lava (e.g. w02 at Y=-27) has no safe bank: descend toward Y=-54 lava sea or tunnel to a new pool!
-                cur_yl = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                # Enclosed mid-level lava has no safe bank: descend rapidly toward Y=-54 lava sea (up to 3 bursts = -24 blocks/cycle)!
                 heading_l = CARDINAL_HEADINGS[cycle % 4]
+                cur_yl = float((self.ctx.obs.get('position') or {}).get('y', 64))
                 if cur_yl > -48:
-                    await self.ex._substep(self.ctx, 'dig_staircase', {'direction': heading_l, 'steps': 8})
+                    for _ in range(3):
+                        if float((self.ctx.obs.get('position') or {}).get('y', 64)) <= -50:
+                            break
+                        d_ok, d_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', {'direction': heading_l, 'steps': 8})
+                        await self.ex._refresh_obs(self.ctx)
+                        if not d_ok:
+                            if isinstance(d_err, dict) and d_err.get('code') == 'liquid_at_cut' and (d_err.get('details') or {}).get('block') == 'lava':
+                                break
+                            heading_l = CARDINAL_HEADINGS[(CARDINAL_HEADINGS.index(heading_l) + 1) % 4]
                 else:
                     await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': heading_l, 'steps': 4})
-                await self.ex._refresh_obs(self.ctx)
+                    await self.ex._refresh_obs(self.ctx)
                 continue
 
             stand = bank['stand']
             pour = bank['pour']
             lava_pos = bank['lava']
 
-            await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.5)
+            await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.8)
             await self.ex._refresh_obs(self.ctx)
             cur_at_stand = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
-            if _dist3(cur_at_stand, stand) > 2.8 or abs(float(cur_at_stand.get('y', 0)) - float(stand[1])) > 1.8:
+            # If blocked by a thin cave wall near same Y, tunnel 1-2 short bursts toward stand (never step into lava!)
+            if (_dist3(cur_at_stand, stand) > 2.8 or abs(float(cur_at_stand.get('y', 0)) - float(stand[1])) > 1.8):
+                cy_s = float(cur_at_stand.get('y', 0))
+                if abs(cy_s - float(stand[1])) <= 2.5 and _dist3(cur_at_stand, stand) <= 14.0:
+                    dx_s = float(stand[0]) - float(cur_at_stand.get('x', 0))
+                    dz_s = float(stand[2]) - float(cur_at_stand.get('z', 0))
+                    t_dir = ('east' if dx_s > 0 else 'west') if abs(dx_s) >= abs(dz_s) else ('south' if dz_s > 0 else 'north')
+                    await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
+                    await self.ex._refresh_obs(self.ctx)
+                    await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.8)
+                    await self.ex._refresh_obs(self.ctx)
+                    cur_at_stand = self.ctx.obs.get('position') or cur_at_stand
+            cy_s2 = float(cur_at_stand.get('y', 0))
+            in_safe_pour_reach = (
+                (_dist3(cur_at_stand, stand) <= 2.8 and abs(cy_s2 - float(stand[1])) <= 1.8)
+                or (_dist3(cur_at_stand, pour) <= 3.8 and abs(cy_s2 - float(pour[1])) <= 1.8)
+            )
+            if not in_safe_pour_reach:
                 # Never pour water from a high ledge or unreachable spot (world-01 Y=-51 -> Y=-54 lost_water_bucket!)
                 rejected_lava.add(lava_pos)
-                if float(cur_at_stand.get('y', 0)) > float(stand[1]) + 1.8:
+                if cy_s2 < float(stand[1]) - 1.5:
+                    await self._ascend_staircase_steps(CARDINAL_HEADINGS[cycle % 4], steps=4)
+                    await self.ex._refresh_obs(self.ctx)
+                elif cy_s2 > float(stand[1]) + 2.0 and float(stand[1]) < 45.0:
                     await self.ex._substep(self.ctx, 'dig_staircase', {'direction': CARDINAL_HEADINGS[cycle % 4], 'steps': 4})
                     await self.ex._refresh_obs(self.ctx)
                 continue
