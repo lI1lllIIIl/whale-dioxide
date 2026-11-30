@@ -582,7 +582,7 @@ class NetherPortalBuilder:
         """Find nearby lava blocks, descending to Y=-54 and tunneling safely if needed."""
         excluded = exclude or set()
         async def _scan() -> list[dict]:
-            ok, found, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'lava', 'radius': 64, 'limit': 32}, record_step=False)
+            ok, found, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'lava', 'radius': 64, 'limit': 64}, record_step=False)
             if ok and isinstance(found, list):
                 out = []
                 for e in found:
@@ -632,14 +632,23 @@ class NetherPortalBuilder:
         return []
 
     async def _select_lava_casting_bank(self, lava_entries: list[dict], *, exclude: set[tuple[int, int, int]] | None = None) -> dict | None:
-        """Pick a safe solid bank beside a lava source with open air above lava and dry standing spot."""
+        """Pick a safe solid bank beside a lava source with open air above lava; supports carving into solid deepslate lava-sea walls."""
         excluded = exclude or set()
         cur = self.ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
+        cur_y = float(cur.get('y', -54))
         sources = [e for e in lava_entries if _is_liquid_source(e)] or list(lava_entries)
-        sources.sort(key=lambda e: _dist3(cur, e['position']))
+        # Prefer lava at same level or Y<=-48 lava sea over high mid-level waterfalls!
+        def _lava_rank(e):
+            p = e['position']
+            ly = float(p.get('y', 0))
+            dy_pen = abs(ly - cur_y) * 1.5
+            sea_bonus = -12.0 if ly <= -48.0 else 0.0
+            return _dist3(cur, p) + dy_pen + sea_bonus
+        sources.sort(key=_lava_rank)
 
-        carveable_fallback = None
-        for entry in sources[:16]:
+        carveable_open_stand = None
+        carveable_wall_bank = None
+        for entry in sources[:32]:
             lp = entry['position']
             lx, ly, lz = int(lp['x']), int(lp['y']), int(lp['z'])
             if (lx, ly, lz) in excluded:
@@ -659,19 +668,27 @@ class NetherPortalBuilder:
                     continue
                 if _is_non_solid_bank(await self._inspect(stand_floor)):
                     continue
-                if await self._inspect(stand_feet) not in AIR_BLOCKS:
-                    continue
-                if await self._inspect(stand_head) not in AIR_BLOCKS:
-                    continue
+                sf_name = await self._inspect(stand_feet)
+                sh_name = await self._inspect(stand_head)
                 p_name = await self._inspect(pour)
                 ph_name = await self._inspect(pour_head)
-                if p_name in AIR_BLOCKS and ph_name in AIR_BLOCKS:
-                    return {'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet, 'carve': []}
-                if carveable_fallback is None and p_name not in LIQUID_BLOCKS and ph_name not in LIQUID_BLOCKS:
-                    to_carve = [c for c, n in ((pour, p_name), (pour_head, ph_name)) if n not in AIR_BLOCKS and n not in UNDIGGABLE_BLOCKS]
-                    if to_carve:
-                        carveable_fallback = {'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet, 'carve': to_carve}
-        return carveable_fallback
+                if sf_name in AIR_BLOCKS and sh_name in AIR_BLOCKS:
+                    if p_name in AIR_BLOCKS and ph_name in AIR_BLOCKS:
+                        return {'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet, 'carve': []}
+                    if carveable_open_stand is None and p_name not in LIQUID_BLOCKS and ph_name not in LIQUID_BLOCKS:
+                        to_carve = [c for c, n in ((pour, p_name), (pour_head, ph_name)) if n not in AIR_BLOCKS and n not in UNDIGGABLE_BLOCKS]
+                        if to_carve:
+                            carveable_open_stand = {'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet, 'carve': to_carve}
+                elif carveable_wall_bank is None:
+                    # Solid deepslate wall bordering a real Y=-55 lava sea (w04!): tunnel to stand, then carve pour/pour_head!
+                    wall_cells = ((stand_feet, sf_name), (stand_head, sh_name), (pour, p_name), (pour_head, ph_name))
+                    if all(n not in LIQUID_BLOCKS and n not in UNDIGGABLE_BLOCKS and n != 'unknown' for _, n in wall_cells):
+                        to_carve = [c for c, n in ((pour, p_name), (pour_head, ph_name)) if n not in AIR_BLOCKS]
+                        carveable_wall_bank = {
+                            'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet,
+                            'carve': to_carve, 'tunnel_to_stand': True,
+                        }
+        return carveable_open_stand or carveable_wall_bank
 
     async def _mine_safe_obsidian_nearby(
         self,
@@ -839,21 +856,65 @@ class NetherPortalBuilder:
             pour = bank['pour']
             lava_pos = bank['lava']
 
+            # 3a) If far above an underground lava bank (e.g. w04 at Y=-30 with Y=-55 lava sea!), staircase down to stand[1] FIRST!
+            cur_pre = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+            if float(cur_pre.get('y', 0)) > float(stand[1]) + 2.5 and float(stand[1]) < 45.0:
+                for _ in range(6):
+                    cp = self.ctx.obs.get('position') or cur_pre
+                    dy_rem = float(cp.get('y', 0)) - float(stand[1])
+                    if dy_rem <= 1.5:
+                        break
+                    dx_d = float(stand[0]) - float(cp.get('x', 0))
+                    dz_d = float(stand[2]) - float(cp.get('z', 0))
+                    d_dir = ('east' if dx_d > 0 else 'west') if abs(dx_d) >= abs(dz_d) else ('south' if dz_d > 0 else 'north')
+                    s_ok, s_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', {'direction': d_dir, 'steps': max(2, min(8, int(dy_rem)))})
+                    await self.ex._refresh_obs(self.ctx)
+                    if not s_ok:
+                        if isinstance(s_err, dict) and s_err.get('code') == 'liquid_at_cut' and (s_err.get('details') or {}).get('block') == 'lava':
+                            break
+                        alt_dir = CARDINAL_HEADINGS[(CARDINAL_HEADINGS.index(d_dir) + 1) % 4]
+                        await self.ex._substep(self.ctx, 'dig_staircase', {'direction': alt_dir, 'steps': max(2, min(6, int(dy_rem)))})
+                        await self.ex._refresh_obs(self.ctx)
+
             await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.8)
             await self.ex._refresh_obs(self.ctx)
             cur_at_stand = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
-            # If blocked by a thin cave wall near same Y, tunnel 1-2 short bursts toward stand (never step into lava!)
-            if (_dist3(cur_at_stand, stand) > 2.8 or abs(float(cur_at_stand.get('y', 0)) - float(stand[1])) > 1.8):
-                cy_s = float(cur_at_stand.get('y', 0))
-                if abs(cy_s - float(stand[1])) <= 2.5 and _dist3(cur_at_stand, stand) <= 14.0:
-                    dx_s = float(stand[0]) - float(cur_at_stand.get('x', 0))
-                    dz_s = float(stand[2]) - float(cur_at_stand.get('z', 0))
+            # 3b) If separated from stand by solid deepslate wall at same Y (w04 Y=-54!), dig a clean tunnel straight to stand!
+            if (_dist3(cur_at_stand, stand) > 2.8 and abs(float(cur_at_stand.get('y', 0)) - float(stand[1])) <= 3.0 and _dist3(cur_at_stand, stand) <= 36.0):
+                hit_lava_early = False
+                for _ in range(8):
+                    cp = self.ctx.obs.get('position') or cur_at_stand
+                    if _dist3(cp, stand) <= 2.5:
+                        break
+                    dx_s = float(stand[0]) - float(cp.get('x', 0))
+                    dz_s = float(stand[2]) - float(cp.get('z', 0))
                     t_dir = ('east' if dx_s > 0 else 'west') if abs(dx_s) >= abs(dz_s) else ('south' if dz_s > 0 else 'north')
-                    await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
+                    t_steps = max(1, min(4, int(max(abs(dx_s), abs(dz_s)))))
+                    t_ok, t_err, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': t_steps}, record_step=False)
                     await self.ex._refresh_obs(self.ctx)
-                    await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.8)
-                    await self.ex._refresh_obs(self.ctx)
-                    cur_at_stand = self.ctx.obs.get('position') or cur_at_stand
+                    if not t_ok:
+                        if isinstance(t_err, dict) and t_err.get('code') == 'liquid_at_cut' and (t_err.get('details') or {}).get('block') == 'lava':
+                            hit_lava_early = True
+                            break
+                        # Try perpendicular axis if primary blocked
+                        alt_t = ('south' if dz_s >= 0 else 'north') if t_dir in ('east', 'west') else ('east' if dx_s >= 0 else 'west')
+                        t2_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': alt_t, 'steps': 3}, record_step=False)
+                        await self.ex._refresh_obs(self.ctx)
+                        if not t2_ok:
+                            break
+                if hit_lava_early:
+                    # We just broke directly into the lava sea edge! Re-select local open bank right at our feet!
+                    ok_lv, found_lv, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'lava', 'radius': 8, 'limit': 16}, record_step=False)
+                    if ok_lv and isinstance(found_lv, list) and found_lv:
+                        local_bank = await self._select_lava_casting_bank(found_lv, exclude=rejected_lava)
+                        if local_bank is not None:
+                            bank = local_bank
+                            stand = bank['stand']
+                            pour = bank['pour']
+                            lava_pos = bank['lava']
+                await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.8)
+                await self.ex._refresh_obs(self.ctx)
+                cur_at_stand = self.ctx.obs.get('position') or cur_at_stand
             cy_s2 = float(cur_at_stand.get('y', 0))
             in_safe_pour_reach = (
                 (_dist3(cur_at_stand, stand) <= 2.8 and abs(cy_s2 - float(stand[1])) <= 1.8)
