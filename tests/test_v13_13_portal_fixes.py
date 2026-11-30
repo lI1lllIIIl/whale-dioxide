@@ -120,5 +120,31 @@ class TestV1313PortalFixes(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(ctx.obs["position"]["y"], -48.0)
 
 
+    async def test_select_lava_casting_bank_ray_marches_submerged_lava_sea_to_shoreline(self):
+        # Player at (10, -54, 0), submerged interior lava cell at (-10, -58, 0) in a sea covering x in [-20..-6], y in [-58..-55], solid deepslate at x >= -5!
+        ctx = FakeCtx(obs={"position": {"x": 10.0, "y": -54.0, "z": 0.0}})
+
+        async def handler(c, tool, args):
+            if tool == "inspect_block":
+                p = args["position"]
+                x, y, z = int(p["x"]), int(p["y"]), int(p["z"])
+                if -20 <= x <= -6 and -58 <= y <= -55:
+                    return True, {"name": "lava"}, None
+                if -20 <= x <= -6 and y >= -54:
+                    return True, {"name": "air"}, None
+                return True, {"name": "deepslate"}, None
+            return True, {}, None
+
+        ex = FakeEx(handler)
+        builder = NetherPortalBuilder(ex, ctx)
+        lava = [{"position": {"x": -10, "y": -58, "z": 0}, "properties": {"level": 0}}]
+        bank = await builder._select_lava_casting_bank(lava)
+        self.assertIsNotNone(bank, "Must climb to Y=-55 surface and ray-march east to solid deepslate shoreline at x=-5")
+        self.assertEqual(bank["lava"], (-6, -55, 0))
+        self.assertEqual(bank["bank"], (-5, -55, 0))
+        self.assertEqual(bank["stand"], (-4, -54, 0))
+        self.assertTrue(bank.get("tunnel_to_stand"))
+
+
 if __name__ == "__main__":
     unittest.main()
