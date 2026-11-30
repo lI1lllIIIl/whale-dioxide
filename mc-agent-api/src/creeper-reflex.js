@@ -175,11 +175,14 @@ function installCreeperReflex (bot, opts = {}) {
           holdingCreeper = creeper
           holdStartedAt = nowFn()
         } catch {}
+        if (!opts.quiet) console.log(`[creeper-reflex] trigger dist=${dist.toFixed(2)} placed=${placed} shield=true`)
         return
       }
+      if (placed && !opts.quiet) console.log(`[creeper-reflex] trigger dist=${dist.toFixed(2)} placed=true shield=false`)
 
       // Tier 3: 0-block & 0-shield point-blank emergency knockback punch + sprint away
       if (!placed && creeper.isValid !== false && creeper.position && bot.entity?.position) {
+        if (!opts.quiet) console.log(`[creeper-reflex] trigger dist=${dist.toFixed(2)} placed=false shield=false tier3=knockback_sprint`)
         if (dist <= 3.6 && typeof bot.attack === 'function') {
           try {
             await bot.lookAt?.(creeper.position.offset(0, 1.0, 0), true)

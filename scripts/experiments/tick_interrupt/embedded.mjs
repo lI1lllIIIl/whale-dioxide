@@ -18,7 +18,7 @@ export function tickController(bot) {
  let latencySum=0, missed=0, request=new KillRequest(), handoffAt=null, lastTargetKillTick=null, huntMeats=new Set()
  let strictHandoff=false
  let failedHunt=null, survivalFood=null, lootSnapshot=null, targetLootAtHandoff=null, tracksLoot=false
- let wallStuckCount=0, lastMovePos=null
+ let wallStuckCount=0, lastMovePos=null, wallSealAttempts=0, wallSealKey=null, wallSealCooldownUntil=0
  bot.on('playerCollect', (collector, item)=>{ if(running) survivalFood?.collect(collector, item) })
 function handoffContext(sfObs = survivalFood?.observe(lootSnapshot?.())) {
   if (!survivalFood) return null
@@ -43,7 +43,7 @@ function observe(tick=false){
   const mobs=interruptMobs(bot,actions.includes(HANDOFF) ? request.pending : null).map(e=>({...e,position:point(e.pos),can_melee:passesHuntSightCheck(e) && canMelee(bot,bot.entities[e.id])}))
   if(shield){
     for(const mob of mobs){
-      if(mob.name==='skeleton' || mob.name==='stray'){
+      if(mob.name==='skeleton' || mob.name==='stray' || mob.name==='bogged'){
         mob.archery=bowObservation(bot,bot.entities[mob.id])
       }
     }
@@ -81,7 +81,7 @@ function wallStuckDefense(requestedDir){
   if(!hostiles.length) return null
   const nearest=hostiles.reduce((a,b)=>distOf(b)<distOf(a)?b:a, hostiles[0])
   const rangedOrCreeper=hostiles.find(m=>m.name==='creeper' && distOf(m)<=5.5)
-    ?? hostiles.find(m=>(m.name==='skeleton'||m.name==='stray'||m.name==='pillager'||m.name==='drowned') && distOf(m)<=16)
+    ?? hostiles.find(m=>(m.name==='skeleton'||m.name==='stray'||m.name==='bogged'||m.name==='pillager'||m.name==='drowned') && distOf(m)<=16)
 
   // Priority 1: Raise shield facing creeper or ranged shooter instead of pushing into a wall!
   if(rangedOrCreeper && shield && shield.state().can_raise && !shield.state().raised){
@@ -102,18 +102,28 @@ function wallStuckDefense(requestedDir){
     return 'wall_stuck_melee'
   }
 
-  // Priority 3: Underground (y<52) tunnel block-seal between bot and mob (blocks arrows & approaching zombies!)
-  if(mePos.y<52 && blocks && current?.origin && nearest.position){
+  // Priority 3: Underground (y<52) tunnel block-seal between bot and mob, strictly capped to 2 tries + 20-tick cooldown so failed placements fall through to Priority 4 redirect!
+  if(mePos.y<52 && blocks && current?.origin && nearest.position && physicsTicks >= wallSealCooldownUntil){
     const d=distOf(nearest)
     if(d>=2.0 && d<=12.0 && Math.abs(nearest.position.y - mePos.y)<=2.5){
       const dx=nearest.position.x - mePos.x, dz=nearest.position.z - mePos.z
       const sealDir=Math.abs(dx)>=Math.abs(dz) ? (dx>0?'东':'西') : (dz>0?'南':'北')
-      for(const h of ['+0','+1']){
-        const act=`<放${sealDir}${h}>`
-        if(actions.includes(act)){
-          const res=blocks.dispatch(act,current.origin)
-          if(res==='place_sent' || res==='staging_block') return 'wall_stuck_seal'
+      const sealKey=`${current.origin.x},${current.origin.y},${current.origin.z},${sealDir}`
+      if(sealKey !== wallSealKey){ wallSealKey=sealKey; wallSealAttempts=0 }
+      if(wallSealAttempts < 2){
+        for(const h of ['+0','+1']){
+          const act=`<放${sealDir}${h}>`
+          if(actions.includes(act)){
+            const res=blocks.dispatch(act,current.origin)
+            if(res==='place_sent' || res==='staging_block'){
+              wallSealAttempts++
+              if(wallSealAttempts >= 2) wallSealCooldownUntil = physicsTicks + 20
+              return 'wall_stuck_seal'
+            }
+          }
         }
+      } else {
+        wallSealCooldownUntil = physicsTicks + 20
       }
     }
   }
@@ -215,7 +225,7 @@ function dispatch(a){
          .map(e => ({...e, position:{x:e.pos[0],y:e.pos[1],z:e.pos[2]}}))
        if (shield) {
          for (const mob of mobs) {
-           if (mob.name==='skeleton' || mob.name==='stray') mob.archery=bowObservation(bot,bot.entities[mob.id])
+           if (mob.name==='skeleton' || mob.name==='stray' || mob.name==='bogged') mob.archery=bowObservation(bot,bot.entities[mob.id])
          }
          shield.tick(mobs)
          if (shield.state().raised && current.action?.startsWith('<向')) moveFacing(bot, ...dirs[current.action[2]])
@@ -282,6 +292,9 @@ function dispatch(a){
   stepSubTick = 0
   wallStuckCount = 0
   lastMovePos = null
+  wallSealAttempts = 0
+  wallSealKey = null
+  wallSealCooldownUntil = 0
   targetLootAtHandoff = null
   lootSnapshot = null
   if (tracksLoot && process.env.AIMC_LOOT_LEDGER && lootTargetIds.length) {

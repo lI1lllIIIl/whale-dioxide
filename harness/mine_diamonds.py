@@ -140,7 +140,7 @@ async def mine_diamonds_step(game, args):
             try:
                 active_dir, receipt = await cut_section(
                     game, active_dir, descending, n,
-                    ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=(not descending),
+                    ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False,
                 )
             except HarnessError as error:
                 if error.code == 'route_blocked' and descending:
@@ -195,6 +195,8 @@ async def mine_diamonds_step(game, args):
         error.details = {**(getattr(error, 'details', {}) or {}), 'mining': progress(error.code, active_dir)}
         raise
 
+    if pos[1] <= target_y + 2 and steps >= 4 and pos == start_pos and not pickups:
+        raise HarnessError('stagnant_descent', f'Horizontal diamond cut made zero net displacement at {pos}.')
     out = progress('target_reached' if await _diamond_count(game) >= target_diamonds else 'segment_done', active_dir)
     out['diamonds_in_inv'] = await _diamond_count(game)
     return out

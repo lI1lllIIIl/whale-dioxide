@@ -406,6 +406,7 @@ class HybridSkillExecutor:
         self._hot_stuff_achieved = False
         self._cached_water_pit = None
         self._last_creeper_reflex_ts = 0.0
+        self._unreachable_liquid_coords = set()
 
     async def __call__(self, call, args):
         fn_name = (call.get('function') or {}).get('name')
@@ -1487,6 +1488,51 @@ class HybridSkillExecutor:
             await self._refresh_obs(ctx)
         return ok
 
+    async def _approach_liquid_safely(self, ctx, target_pos, *, max_reach=3.8, approach_range=2.5):
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        if _dist3d(cur, target_pos) <= max_reach:
+            return True
+        await self._substep(ctx, 'navigate_1321', {
+            'position': {'x': int(target_pos['x']), 'y': int(target_pos['y']), 'z': int(target_pos['z'])},
+            'range': approach_range, 'allow_partial': True, 'timeout': 3500,
+        }, record_step=False)
+        await self._refresh_obs(ctx)
+        cur2 = ctx.obs.get('position') or cur
+        return _dist3d(cur2, target_pos) <= 4.5
+
+    async def _try_breach_1block_wall_to_water(self, ctx, target_pos):
+        """If interact_with_item on water returned changed=False (walled off), safely dig 1 blocking stone block."""
+        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+            return False
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        px, py, pz = int(math.floor(float(cur.get('x', 0)))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur.get('z', 0))))
+        wx, wy, wz = int(target_pos['x']), int(target_pos['y']), int(target_pos['z'])
+        # Trace 1-2 grid steps along line from player eye (px, py+1, pz) to water (wx, wy, wz)
+        non_dig = {'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'bedrock', 'barrier', 'obsidian'}
+        checked = set()
+        for frac in (0.4, 0.65):
+            mx = int(round(px + (wx - px) * frac))
+            my = int(round((py + 1) + (wy - (py + 1)) * frac))
+            mz = int(round(pz + (wz - pz) * frac))
+            key = (mx, my, mz)
+            if key in checked or key in ((px, py, pz), (px, py + 1, pz), (wx, wy, wz)) or my < py:
+                continue
+            checked.add(key)
+            ok_b, b_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': mx, 'y': my, 'z': mz}}, record_step=False)
+            bname = str((b_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_b and isinstance(b_res, dict)) else ''
+            if not bname or bname in non_dig:
+                continue
+            # Never dig a block with lava directly above it
+            ok_ab, ab_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': mx, 'y': my + 1, 'z': mz}}, record_step=False)
+            ab_name = str((ab_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_ab and isinstance(ab_res, dict)) else ''
+            if ab_name in ('lava', 'flowing_lava'):
+                continue
+            d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': mx, 'y': my, 'z': mz}, 'collect': False})
+            if d_ok:
+                await self._refresh_obs(ctx)
+                return True
+        return False
+
     async def _try_scoop_lava_bucket(self, ctx, *, radius=16):
         """If carrying an empty bucket and no lava_bucket yet, safely scoop a nearby lava source and keep lava_bucket."""
         inv = ctx.inventory()
@@ -1510,17 +1556,26 @@ class HybridSkillExecutor:
             pos = entry['position']
             if abs(float(pos.get('y', cur_y)) - cur_y) > 4.0:
                 continue
+            key = ('lava', int(pos['x']), int(pos['y']), int(pos['z']))
+            if key in self._unreachable_liquid_coords:
+                continue
             candidates.append((_dist3d(cur, pos), pos))
-        for _, pos in sorted(candidates, key=lambda x: x[0])[:3]:
+        for _, pos in sorted(candidates, key=lambda x: x[0])[:4]:
             if self._nearest_hostile_dist(ctx) <= 6.5:
                 break
-            i_ok, _, _ = await self._substep(ctx, 'interact_with_item', {
-                'position': {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])},
+            tpos = {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])}
+            if not await self._approach_liquid_safely(ctx, tpos):
+                self._unreachable_liquid_coords.add(('lava', tpos['x'], tpos['y'], tpos['z']))
+                continue
+            i_ok, i_res, _ = await self._substep(ctx, 'interact_with_item', {
+                'position': tpos,
                 'item': 'bucket',
             })
             await self._refresh_obs(ctx)
-            if i_ok and int(ctx.inventory().get('lava_bucket', 0)) > 0:
+            if int(ctx.inventory().get('lava_bucket', 0)) > 0:
                 return True
+            if not i_ok or (isinstance(i_res, dict) and i_res.get('changed') is False):
+                self._unreachable_liquid_coords.add(('lava', tpos['x'], tpos['y'], tpos['z']))
         return int(ctx.inventory().get('lava_bucket', 0)) > 0
 
     async def _try_scoop_water_bucket(self, ctx, *, radius=16):
@@ -1532,7 +1587,7 @@ class HybridSkillExecutor:
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
-        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 12}, record_step=False)
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 16}, record_step=False)
         if not (ok and isinstance(found, list)):
             return False
         candidates = []
@@ -1546,17 +1601,32 @@ class HybridSkillExecutor:
             pos = entry['position']
             if abs(float(pos.get('y', cur_y)) - cur_y) > 4.0:
                 continue
+            key = ('water', int(pos['x']), int(pos['y']), int(pos['z']))
+            if key in self._unreachable_liquid_coords:
+                continue
             candidates.append((_dist3d(cur, pos), pos))
-        for _, pos in sorted(candidates, key=lambda x: x[0])[:3]:
+        for _, pos in sorted(candidates, key=lambda x: x[0])[:5]:
             if self._nearest_hostile_dist(ctx) <= 6.5:
                 break
-            i_ok, _, _ = await self._substep(ctx, 'interact_with_item', {
-                'position': {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])},
+            tpos = {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])}
+            if not await self._approach_liquid_safely(ctx, tpos):
+                self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
+                continue
+            i_ok, i_res, _ = await self._substep(ctx, 'interact_with_item', {
+                'position': tpos,
                 'item': 'bucket',
             })
             await self._refresh_obs(ctx)
-            if i_ok and int(ctx.inventory().get('water_bucket', 0)) > 0:
+            if int(ctx.inventory().get('water_bucket', 0)) > 0:
                 return True
+            # Walled-off water (w04/w07/w08): changed=False means a solid block blocked line-of-sight; breach 1 block safely and retry once!
+            if isinstance(i_res, dict) and i_res.get('changed') is False:
+                if await self._try_breach_1block_wall_to_water(ctx, tpos):
+                    await self._substep(ctx, 'interact_with_item', {'position': tpos, 'item': 'bucket'})
+                    await self._refresh_obs(ctx)
+                    if int(ctx.inventory().get('water_bucket', 0)) > 0:
+                        return True
+            self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
         return int(ctx.inventory().get('water_bucket', 0)) > 0
 
     def _hot_stuff_done(self, ctx):
@@ -1589,6 +1659,9 @@ class HybridSkillExecutor:
                 continue
             pos = entry['position']
             if abs(float(pos.get('y', cur_y)) - cur_y) > max_dy:
+                continue
+            key = (block_name, int(pos['x']), int(pos['y']), int(pos['z']))
+            if key in self._unreachable_liquid_coords:
                 continue
             candidates.append((_dist3d(cur, pos), {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])}))
         candidates.sort(key=lambda item: item[0])
@@ -1734,10 +1807,19 @@ class HybridSkillExecutor:
 
         # Case 1: Empty bucket + nearby lava (Hot Stuff not yet achieved)
         if empty_b > 0 and not hot_done and lava_sources:
-            lava_pos = lava_sources[0]
-            s_ok, _, _ = await self._substep(ctx, 'interact_with_item', {'position': lava_pos, 'item': 'bucket'})
-            await self._refresh_obs(ctx)
-            if s_ok or int(ctx.inventory().get('lava_bucket', 0)) > 0:
+            scooped_lava_pos = None
+            for cand_lava in lava_sources[:3]:
+                if not await self._approach_liquid_safely(ctx, cand_lava):
+                    self._unreachable_liquid_coords.add(('lava', cand_lava['x'], cand_lava['y'], cand_lava['z']))
+                    continue
+                s_ok, s_res, _ = await self._substep(ctx, 'interact_with_item', {'position': cand_lava, 'item': 'bucket'})
+                await self._refresh_obs(ctx)
+                if int(ctx.inventory().get('lava_bucket', 0)) > 0 or (s_ok and not (isinstance(s_res, dict) and s_res.get('changed') is False)):
+                    scooped_lava_pos = cand_lava
+                    break
+                self._unreachable_liquid_coords.add(('lava', cand_lava['x'], cand_lava['y'], cand_lava['z']))
+            if scooped_lava_pos is not None:
+                lava_pos = scooped_lava_pos
                 self._hot_stuff_achieved = True
                 res['hot_stuff'] = True
                 if int(ctx.inventory().get('water_bucket', 0)) <= 0 and int(ctx.inventory().get('lava_bucket', 0)) > 0:
@@ -1767,22 +1849,30 @@ class HybridSkillExecutor:
             return res
 
         # Case 3: Carrying water_bucket (no spare empty bucket) + nearby lava (Hot Stuff not done):
-        # Dig 1x1 water cache pit >=3 blocks from lava -> store water -> scoop lava -> dump back in pool -> reclaim water!
+        # Approach within safe reach FIRST -> dig 1x1 water cache pit >=3 blocks from lava -> store water -> scoop lava -> dump back -> reclaim water!
         if water_b > 0 and empty_b <= 0 and not hot_done and lava_sources:
-            lava_pos = lava_sources[0]
-            pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=lava_pos, min_avoid_dist=3.0)
-            if pit is not None:
-                w_put, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pit, 'item': 'water_bucket'})
-                await self._refresh_obs(ctx)
-                if w_put and int(ctx.inventory().get('bucket', 0)) > 0:
-                    self._cached_water_pit = pit
-                    l_ok, _, _ = await self._substep(ctx, 'interact_with_item', {'position': lava_pos, 'item': 'bucket'})
+            lava_pos = None
+            for cand_lava in lava_sources[:3]:
+                if await self._approach_liquid_safely(ctx, cand_lava):
+                    lava_pos = cand_lava
+                    break
+                self._unreachable_liquid_coords.add(('lava', cand_lava['x'], cand_lava['y'], cand_lava['z']))
+            if lava_pos is not None:
+                pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=lava_pos, min_avoid_dist=3.0)
+                if pit is not None:
+                    w_put, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pit, 'item': 'water_bucket'})
                     await self._refresh_obs(ctx)
-                    if l_ok or int(ctx.inventory().get('lava_bucket', 0)) > 0:
-                        self._hot_stuff_achieved = True
-                        res['hot_stuff'] = True
-                        await self._safely_dump_lava(ctx, pool_pos=lava_pos)
-                    await self._recover_cached_water_pit(ctx)
+                    if w_put and int(ctx.inventory().get('bucket', 0)) > 0:
+                        self._cached_water_pit = pit
+                        l_ok, l_res, _ = await self._substep(ctx, 'interact_with_item', {'position': lava_pos, 'item': 'bucket'})
+                        await self._refresh_obs(ctx)
+                        if int(ctx.inventory().get('lava_bucket', 0)) > 0 or (l_ok and not (isinstance(l_res, dict) and l_res.get('changed') is False)):
+                            self._hot_stuff_achieved = True
+                            res['hot_stuff'] = True
+                            await self._safely_dump_lava(ctx, pool_pos=lava_pos)
+                        else:
+                            self._unreachable_liquid_coords.add(('lava', lava_pos['x'], lava_pos['y'], lava_pos['z']))
+                        await self._recover_cached_water_pit(ctx)
             res['water_ready'] = int(ctx.inventory().get('water_bucket', 0)) > 0
             return res
 
@@ -3130,24 +3220,34 @@ class HybridSkillExecutor:
                             )
                             await self._refresh_obs(ctx)
                             fuel, batch, fuel_cnt = _pick_fuel(need_now)
-                        # Step C (world-04 fix): If deep at Y<0 (almost no coal spawns below Y=0!), climb to Y>=0 for coal_ore!
-                        if (not fuel or batch <= 0) and float((ctx.obs.get('position') or {}).get('y', 64)) < 0.0 and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+                        # Step C (world-04 & world-08 fix): Climb toward coal-rich altitudes (Y>=2 -> Y>=28 -> Y>=52/surface logs) until fuel is found!
+                        if (not fuel or batch <= 0) and float((ctx.obs.get('position') or {}).get('y', 64)) < 52.0 and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
                             from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
                             climber_f = NetherPortalBuilder(self, ctx)
                             hf_idx = 0
-                            for _ in range(14):
-                                if float((ctx.obs.get('position') or {}).get('y', 64)) >= 2.0:
-                                    break
-                                climbed_f = await climber_f._ascend_staircase_steps(CARDINAL_HEADINGS[hf_idx % 4], steps=8)
-                                if climbed_f < 3:
-                                    hf_idx += 1
+                            start_yf = float((ctx.obs.get('position') or {}).get('y', 64))
+                            stage_targets = [2.0, 28.0, 52.0] if start_yf < 0.0 else [min(56.0, max(28.0, start_yf + 24.0)), 56.0]
+                            for stage_y in stage_targets:
+                                for _ in range(10):
+                                    if float((ctx.obs.get('position') or {}).get('y', 64)) >= stage_y:
+                                        break
+                                    climbed_f = await climber_f._ascend_staircase_steps(CARDINAL_HEADINGS[hf_idx % 4], steps=8)
+                                    if climbed_f < 3:
+                                        hf_idx += 1
+                                    await self._refresh_obs(ctx)
+                                await self._collect_dry_ore(
+                                    ctx, ('coal_ore', 'deepslate_coal_ore'), 20,
+                                    lambda: max(0, 4 - int(ctx.inventory().get('coal', 0)) - int(ctx.inventory().get('charcoal', 0))),
+                                )
                                 await self._refresh_obs(ctx)
-                            await self._collect_dry_ore(
-                                ctx, ('coal_ore', 'deepslate_coal_ore'), 20,
-                                lambda: max(0, 4 - int(ctx.inventory().get('coal', 0)) - int(ctx.inventory().get('charcoal', 0))),
-                            )
-                            await self._refresh_obs(ctx)
-                            fuel, batch, fuel_cnt = _pick_fuel(need_now)
+                                fuel, batch, fuel_cnt = _pick_fuel(need_now)
+                                if (not fuel or batch <= 0) and float((ctx.obs.get('position') or {}).get('y', 64)) >= 48.0:
+                                    await self._harvest_nearby_log(ctx)
+                                    await self._ensure_planks(ctx, 8)
+                                    await self._refresh_obs(ctx)
+                                    fuel, batch, fuel_cnt = _pick_fuel(need_now)
+                                if fuel and batch > 0:
+                                    break
                             if fuel and batch > 0:
                                 fresh_f = await _ensure_local_furnace(allow_existing=False)
                                 if fresh_f:
@@ -3419,10 +3519,14 @@ class HybridSkillExecutor:
                 'lava_scooped': lava_scooped,
             }
         if not has_iron_pick and not has_iron_pick_now and not crafted:
+            raw_now = int(ctx.inventory().get('raw_iron', 0))
+            ing_now = int(ctx.inventory().get('iron_ingot', 0))
+            fail_reason = 'need_fuel_to_smelt_iron' if (raw_now + ing_now) >= 3 else 'need_more_iron_for_pickaxe'
             return False, {
-                'reason': 'need_more_iron_for_pickaxe',
+                'reason': fail_reason,
                 'smelted': smelted,
-                'iron_ingot': int(ctx.inventory().get('iron_ingot', 0)),
+                'raw_iron': raw_now,
+                'iron_ingot': ing_now,
                 'meat_cooked': meat_cooked,
                 'crafted': crafted,
                 'equipped': equipped,
@@ -3649,6 +3753,10 @@ class HybridSkillExecutor:
         lava_scooped = False
         stop_reason = 'max_segments'
         initial_diamonds = int(ctx.inventory().get('diamond', 0))
+        start_pos_skill = dict(ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0})
+        start_y_skill = float(start_pos_skill.get('y', 64))
+        recent_seg_positions = []
+        stagnant_windows = 0
 
         for seg in range(max_segments):
             hp_now = float(ctx.obs.get('health', 20))
@@ -3663,10 +3771,11 @@ class HybridSkillExecutor:
             if any(int(ctx.inventory().get(b, 0)) > 0 for b in ('bucket', 'water_bucket', 'lava_bucket')):
                 cur_y_seg = float((ctx.obs.get('position') or {}).get('y', 64))
                 nb_names = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])
+                periodic_deep_lava = (cur_y_seg <= -40.0 and seg % 3 == 0 and not self._hot_stuff_done(ctx))
                 want_sync = (
-                    (int(ctx.inventory().get('bucket', 0)) > 0 and (cur_y_seg > 0.0 or 'lava' in nb_names or 'water' in nb_names))
+                    (int(ctx.inventory().get('bucket', 0)) > 0 and (cur_y_seg > 0.0 or 'lava' in nb_names or 'water' in nb_names or periodic_deep_lava))
                     or (int(ctx.inventory().get('lava_bucket', 0)) > 0 and int(ctx.inventory().get('water_bucket', 0)) <= 0 and ('water' in nb_names or cur_y_seg > 0.0))
-                    or (int(ctx.inventory().get('water_bucket', 0)) > 0 and not self._hot_stuff_done(ctx) and 'lava' in nb_names)
+                    or (int(ctx.inventory().get('water_bucket', 0)) > 0 and not self._hot_stuff_done(ctx) and ('lava' in nb_names or periodic_deep_lava))
                 )
                 if want_sync:
                     b_sync = await self._sync_bucket_state(ctx, radius_lava=12, radius_water=20, allow_ice_melt=(cur_y_seg >= 40.0))
@@ -3762,6 +3871,24 @@ class HybridSkillExecutor:
                 consecutive_blocked = 0
                 if res.get('direction') in headings:
                     cur_dir = res['direction']
+                p_after = ctx.obs.get('position') or {}
+                if isinstance(p_after, dict) and 'x' in p_after and 'z' in p_after:
+                    py_after = float(p_after.get('y', 64))
+                    recent_seg_positions.append((float(p_after['x']), py_after, float(p_after['z'])))
+                    if py_after <= target_y + 2 and len(recent_seg_positions) >= 3:
+                        win = recent_seg_positions[-3:]
+                        span_x = max(p[0] for p in win) - min(p[0] for p in win)
+                        span_z = max(p[2] for p in win) - min(p[2] for p in win)
+                        if span_x <= 6.0 and span_z <= 6.0 and int(ctx.inventory().get('diamond', 0)) <= initial_diamonds:
+                            stagnant_windows += 1
+                            cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
+                            await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 4}, record_step=False)
+                            await self._refresh_obs(ctx)
+                            if stagnant_windows >= 2:
+                                stop_reason = 'stagnant_mining'
+                                break
+                        else:
+                            stagnant_windows = 0
             else:
                 code = res.get('code') if isinstance(res, dict) else None
                 if code == 'nothing_to_dig':
@@ -3790,6 +3917,15 @@ class HybridSkillExecutor:
                             }, record_step=False)
                             await self._refresh_obs(ctx)
                         elif code in ('stagnant_descent', 'liquid_at_cut', 'blocked_cut', 'unsupported_floor', 'open_passage'):
+                            # Opportunistic Hot Stuff (+15 pts): lava is literally 1-2 blocks in front of the cut face!
+                            if (
+                                code == 'liquid_at_cut'
+                                and not self._hot_stuff_done(ctx)
+                                and any(int(ctx.inventory().get(b, 0)) > 0 for b in ('bucket', 'water_bucket'))
+                            ):
+                                b_cut = await self._sync_bucket_state(ctx, radius_lava=6, radius_water=16, allow_ice_melt=False)
+                                if b_cut.get('hot_stuff'):
+                                    lava_scooped = True
                             # Underground hazard/aquifer/cave-ledge: break out horizontally across up to 3 candidate headings (dig_tunnel max steps=4).
                             any_tunnel_moved = False
                             for h_off in range(3):
@@ -3872,9 +4008,9 @@ class HybridSkillExecutor:
         diamonds_now = int(ctx.inventory().get('diamond', 0))
         has_dpick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
         if stop_reason == 'pickaxe_exhausted' and not _goal_met():
-            # If we JUST crafted diamond_boots in this call, report success; otherwise report honest need_iron_pickaxe
-            # so Task/Thinking immediately call skill_smelt_iron_gear instead of looping skill_mine_diamond_boots!
-            if has_boots_now and not already_has_boots:
+            # Only report success if the requested goal (boots-only) was achieved; when diamond_pickaxe was requested
+            # and NOT crafted (w06 bug), report honest ok=False so Thinking immediately refills iron_pickaxe!
+            if has_boots_now and not already_has_boots and not want_pick:
                 return True, {
                     'diamond_boots': True,
                     'diamond_pickaxe': has_dpick_now,
@@ -3891,21 +4027,28 @@ class HybridSkillExecutor:
                 'segments': segments_done,
                 'lava_scooped': lava_scooped,
                 'reason': 'pickaxe_exhausted',
-                'hint': 'All iron pickaxes broke underground; call skill_smelt_iron_gear to craft fresh iron_pickaxe(s) before continuing diamond mining.',
+                'hint': 'All iron pickaxes broke underground before goal completion; call skill_smelt_iron_gear to craft fresh iron_pickaxe(s) before continuing diamond mining.',
                 'position': ctx.obs.get('position'),
             }
+        cur_pos_end = ctx.obs.get('position') or start_pos_skill
+        descended_far = (start_y_skill - cur_y) >= 8.0
+        net_horiz = math.hypot(
+            float(cur_pos_end.get('x', 0)) - float(start_pos_skill.get('x', 0)),
+            float(cur_pos_end.get('z', 0)) - float(start_pos_skill.get('z', 0)),
+        )
         hard_stop = stop_reason in (
             'pickaxe_exhausted', 'hostile_or_low_health', 'unsafe_route',
-            'place_failed', 'route_blocked', 'stagnant_descent', 'mining_stopped',
+            'place_failed', 'route_blocked', 'stagnant_descent', 'stagnant_mining', 'mining_stopped',
         )
         made_progress = (
             diamonds_now > initial_diamonds
             or lava_scooped
-            or (cur_y <= target_y + 2 and not hard_stop)
+            or (has_boots_now and not already_has_boots and not want_pick)
+            or (not hard_stop and (descended_far or (cur_y <= target_y + 2 and net_horiz >= 12.0)))
         )
-        if has_boots_now:
+        if _goal_met():
             return True, {
-                'diamond_boots': True,
+                'diamond_boots': has_boots_now,
                 'diamond_pickaxe': has_dpick_now,
                 'diamonds': diamonds_now,
                 'segments': segments_done,
@@ -3914,11 +4057,12 @@ class HybridSkillExecutor:
                 'position': ctx.obs.get('position'),
             }
         return made_progress, {
-            'diamond_boots': False,
+            'diamond_boots': has_boots_now,
+            'diamond_pickaxe': has_dpick_now,
             'diamonds': diamonds_now,
             'segments': segments_done,
             'lava_scooped': lava_scooped,
-            'reason': stop_reason,
+            'reason': stop_reason if made_progress else (stop_reason if hard_stop else 'no_diamond_progress'),
             'position': ctx.obs.get('position'),
         }
 

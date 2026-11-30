@@ -25,7 +25,7 @@ async def run_native_interrupt(game, manager, world, log):
             if tick['error']:
                 raise RuntimeError(tick['error'])
             if tick['dead']:
-                manager.grant_replan_grace(45.)
+                manager.grant_replan_grace(8.)
                 return Mode.THINKING, json.dumps(dict(kind='interrupt_return', source=source.value,
                                                       reason='interrupt_death', report=tick))
             if tick.get('handoff_at_ms') is not None:

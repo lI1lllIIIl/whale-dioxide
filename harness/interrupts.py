@@ -49,6 +49,7 @@ class InterruptManager:
         self.paused = False
         self.last_event_seq = 0
         self.replan_grace_until = 0.0
+        self.replan_grace_started = 0.0
 
     def register(self, name, matches, *, priority=0):
         if not isinstance(name, str) or not name or not callable(matches) or type(priority) is not int:
@@ -77,6 +78,15 @@ class InterruptManager:
                 break
         else:
             target.append(item)
+        if not self.frame and self.clock() < self.replan_grace_until:
+            ev_hp = normalized.get('health')
+            if (
+                normalized.get('type') == 'hurt'
+                and isinstance(ev_hp, (int, float))
+                and 0 < float(ev_hp) <= 14.0
+                and (self.clock() - self.replan_grace_started) >= 2.5
+            ):
+                self.replan_grace_until = 0.0
         if not self.frame and self.clock() >= self.replan_grace_until: self.wake.set()
         self.log('interrupt_event', copy.deepcopy(item))
         return True
@@ -120,7 +130,9 @@ class InterruptManager:
             self.monitor = None
 
     def grant_replan_grace(self, seconds):
-        self.replan_grace_until = self.clock() + seconds
+        now = self.clock()
+        self.replan_grace_started = now
+        self.replan_grace_until = now + seconds
         self.wake.clear()
 
     def finish_replan(self):
@@ -128,6 +140,7 @@ class InterruptManager:
             self.pending.clear()
             self.wake.clear()
         self.replan_grace_until = 0.0
+        self.replan_grace_started = 0.0
 
     def check(self, mode):
         if self.failure: raise self.failure

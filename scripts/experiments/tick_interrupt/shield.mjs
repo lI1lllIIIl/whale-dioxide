@@ -4,13 +4,15 @@ export { clearSight }
 
 // 1.20.4 synchronizes hand use via the living entity flags and equipment slots.
 function useFlags(bot, entity, type) {
-  const key = bot.registry.entitiesByName[type].metadataKeys.indexOf('living_entity_flags')
-  return entity.metadata[key] ?? 0
+  const keys = bot.registry?.entitiesByName?.[type]?.metadataKeys
+  const key = Array.isArray(keys) ? keys.indexOf('living_entity_flags') : -1
+  return key >= 0 ? (entity.metadata?.[key] ?? 0) : 0
 }
 
 export function mobHealth(bot, entity) {
-  const key = bot.registry.entitiesByName[entity.name].metadataKeys.indexOf('health')
-  return entity.metadata[key] ?? entity.health
+  const keys = bot.registry?.entitiesByName?.[entity?.name]?.metadataKeys
+  const key = Array.isArray(keys) ? keys.indexOf('health') : -1
+  return key >= 0 ? (entity.metadata?.[key] ?? entity.health) : entity.health
 }
 
 export function bowObservation(bot, entity) {

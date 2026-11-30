@@ -15,7 +15,23 @@ NON_SOLID_BLOCKS = AIR_BLOCKS | LIQUID_BLOCKS | frozenset((
     'short_grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush', 'snow',
     'torch', 'wall_torch', 'soul_torch', 'redstone_torch', 'fire', 'soul_fire',
     'nether_portal', 'vine', 'glow_lichen', 'seagrass', 'tall_seagrass', 'kelp',
+    'pointed_dripstone', 'small_amethyst_bud', 'medium_amethyst_bud', 'large_amethyst_bud',
+    'amethyst_cluster', 'sculk_vein', 'moss_carpet', 'hanging_roots', 'spore_blossom',
+    'cave_vines', 'cave_vines_plant', 'rail', 'powered_rail', 'detector_rail', 'activator_rail',
+    'cobweb', 'lever', 'redstone_wire', 'big_dripleaf', 'small_dripleaf', 'lily_pad',
+    'sugar_cane', 'bamboo', 'cactus', 'chain', 'iron_bars', 'ladder', 'scaffolding',
+    'chest', 'trapped_chest', 'ender_chest', 'lantern', 'soul_lantern',
 ))
+WATERLOGGABLE_BANK_SUFFIXES = (
+    '_slab', '_stairs', '_fence', '_fence_gate', '_wall', '_trapdoor', '_door',
+    '_sign', '_button', '_pressure_plate', '_pane', '_carpet', '_sapling',
+    '_mushroom', '_coral', '_coral_fan',
+)
+
+
+def _is_non_solid_bank(name: str) -> bool:
+    clean = str(name or '').removeprefix('minecraft:')
+    return clean in NON_SOLID_BLOCKS or clean.endswith(WATERLOGGABLE_BANK_SUFFIXES)
 UNDIGGABLE_BLOCKS = frozenset(('bedrock', 'barrier', 'end_portal_frame', 'command_block', 'reinforced_deepslate'))
 FALLING_BLOCKS = frozenset(('gravel', 'sand', 'red_sand'))
 SCAFFOLD_ITEMS = (
@@ -562,12 +578,21 @@ class NetherPortalBuilder:
                     return True
         return int(self.ctx.inventory().get('water_bucket', 0)) > 0
 
-    async def _find_lava_pool(self, max_segments: int = 8) -> list[dict]:
+    async def _find_lava_pool(self, max_segments: int = 8, *, exclude: set[tuple[int, int, int]] | None = None) -> list[dict]:
         """Find nearby lava blocks, descending to Y=-54 and tunneling safely if needed."""
+        excluded = exclude or set()
         async def _scan() -> list[dict]:
             ok, found, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'lava', 'radius': 64, 'limit': 32}, record_step=False)
             if ok and isinstance(found, list):
-                return [e for e in found if isinstance(e, dict) and isinstance(e.get('position'), dict)]
+                out = []
+                for e in found:
+                    if not (isinstance(e, dict) and isinstance(e.get('position'), dict)):
+                        continue
+                    lp = e['position']
+                    if (int(lp['x']), int(lp['y']), int(lp['z'])) in excluded:
+                        continue
+                    out.append(e)
+                return out
             return []
 
         lava = await _scan()
@@ -606,16 +631,19 @@ class NetherPortalBuilder:
                 heading_idx += 1
         return []
 
-    async def _select_lava_casting_bank(self, lava_entries: list[dict]) -> dict | None:
+    async def _select_lava_casting_bank(self, lava_entries: list[dict], *, exclude: set[tuple[int, int, int]] | None = None) -> dict | None:
         """Pick a safe solid bank beside a lava source with open air above lava and dry standing spot."""
+        excluded = exclude or set()
         cur = self.ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
         sources = [e for e in lava_entries if _is_liquid_source(e)] or list(lava_entries)
         sources.sort(key=lambda e: _dist3(cur, e['position']))
 
         carveable_fallback = None
-        for entry in sources[:12]:
+        for entry in sources[:16]:
             lp = entry['position']
             lx, ly, lz = int(lp['x']), int(lp['y']), int(lp['z'])
+            if (lx, ly, lz) in excluded:
+                continue
             above_lava = await self._inspect((lx, ly + 1, lz))
             if above_lava not in AIR_BLOCKS:
                 continue
@@ -627,9 +655,9 @@ class NetherPortalBuilder:
                 stand_feet = (lx + 2 * dx, ly + 1, lz + 2 * dz)
                 stand_head = (lx + 2 * dx, ly + 2, lz + 2 * dz)
 
-                if await self._inspect(bank) in NON_SOLID_BLOCKS:
+                if _is_non_solid_bank(await self._inspect(bank)):
                     continue
-                if await self._inspect(stand_floor) in NON_SOLID_BLOCKS:
+                if _is_non_solid_bank(await self._inspect(stand_floor)):
                     continue
                 if await self._inspect(stand_feet) not in AIR_BLOCKS:
                     continue
@@ -737,34 +765,66 @@ class NetherPortalBuilder:
         if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
             return True, meta
         # Extended 64-block scan for ruined portal / natural underground obsidian before spending time hunting water!
-        if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
-            ok_ob, found_ob, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'obsidian', 'radius': 64, 'limit': 24}, record_step=False)
-            if ok_ob and isinstance(found_ob, list) and found_ob:
-                cur_op = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
-                ob_pts = [e['position'] for e in found_ob if isinstance(e, dict) and isinstance(e.get('position'), dict)]
-                ob_pts.sort(key=lambda pos: _dist3(cur_op, pos))
-                if ob_pts:
-                    await self.ex._stepwise_move(self.ctx, {'x': int(ob_pts[0]['x']), 'z': int(ob_pts[0]['z'])}, max_hop=14.0, arrival_dist=3.0)
-                    await self.ex._refresh_obs(self.ctx)
-                    meta['obsidian_mined'] += await self._mine_safe_obsidian_nearby(target_obsidian)
-                    if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
-                        return True, meta
+        # 1b) Natural obsidian / ruined portal shortcut (also try horizontal tunnel approach when blocked by stone wall, e.g. w02!)
+        ob_scan_radius = 64 if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 else 32
+        ok_ob, found_ob, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'obsidian', 'radius': ob_scan_radius, 'limit': 24}, record_step=False)
+        if ok_ob and isinstance(found_ob, list) and found_ob:
+            cur_op = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+            ob_pts = [e['position'] for e in found_ob if isinstance(e, dict) and isinstance(e.get('position'), dict)]
+            ob_pts.sort(key=lambda pos: _dist3(cur_op, pos))
+            if ob_pts:
+                ob_t = ob_pts[0]
+                await self.ex._stepwise_move(self.ctx, {'x': int(ob_t['x']), 'z': int(ob_t['z'])}, max_hop=14.0, arrival_dist=3.0)
+                await self.ex._refresh_obs(self.ctx)
+                cur_op2 = self.ctx.obs.get('position') or cur_op
+                if _dist3(cur_op2, ob_t) > 4.5 and abs(float(ob_t.get('y', 0)) - float(cur_op2.get('y', 0))) <= 4.0 and _dist3(cur_op2, ob_t) <= 32.0:
+                    for _ in range(4):
+                        p_now = self.ctx.obs.get('position') or cur_op2
+                        if _dist3(p_now, ob_t) <= 4.0:
+                            break
+                        dx_o = float(ob_t['x']) - float(p_now.get('x', 0))
+                        dz_o = float(ob_t['z']) - float(p_now.get('z', 0))
+                        tun_dir = ('east' if dx_o > 0 else 'west') if abs(dx_o) >= abs(dz_o) else ('south' if dz_o > 0 else 'north')
+                        t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': tun_dir, 'steps': 4}, record_step=False)
+                        await self.ex._refresh_obs(self.ctx)
+                        if not t_ok:
+                            break
+                meta['obsidian_mined'] += await self._mine_safe_obsidian_nearby(target_obsidian)
+                if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
+                    return True, meta
 
         # 2) Need water_bucket to cast lava into obsidian
         if not await self._ensure_water_bucket():
             return False, {**meta, 'reason': 'need_water_bucket'}
 
         # 3) Find lava pool and cast water -> mine obsidian -> always scoop water back
+        rejected_lava: set[tuple[int, int, int]] = set()
+        last_lava_fail = 'no_lava_pool_found'
         for cycle in range(6):
             if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
                 break
-            lava = await self._find_lava_pool(max_segments=max_segments if cycle == 0 else 4)
+            lava = await self._find_lava_pool(max_segments=max_segments if cycle == 0 else 4, exclude=rejected_lava)
             if not lava:
-                return False, {**meta, 'reason': 'no_lava_pool_found'}
+                return False, {**meta, 'reason': last_lava_fail if rejected_lava else 'no_lava_pool_found'}
 
-            bank = await self._select_lava_casting_bank(lava)
+            bank = await self._select_lava_casting_bank(lava, exclude=rejected_lava)
             if bank is None:
-                return False, {**meta, 'reason': 'no_safe_lava_bank'}
+                last_lava_fail = 'no_safe_lava_bank'
+                for entry in lava:
+                    lp = entry.get('position') if isinstance(entry, dict) else None
+                    if isinstance(lp, dict):
+                        rejected_lava.add((int(lp['x']), int(lp['y']), int(lp['z'])))
+                if cycle >= 5:
+                    return False, {**meta, 'reason': 'no_safe_lava_bank'}
+                # Enclosed mid-level lava (e.g. w02 at Y=-27) has no safe bank: descend toward Y=-54 lava sea or tunnel to a new pool!
+                cur_yl = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                heading_l = CARDINAL_HEADINGS[cycle % 4]
+                if cur_yl > -48:
+                    await self.ex._substep(self.ctx, 'dig_staircase', {'direction': heading_l, 'steps': 8})
+                else:
+                    await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': heading_l, 'steps': 4})
+                await self.ex._refresh_obs(self.ctx)
+                continue
 
             stand = bank['stand']
             pour = bank['pour']
@@ -818,12 +878,18 @@ class NetherPortalBuilder:
             if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
                 return False, {**meta, 'reason': 'lost_water_bucket'}
 
+            # Re-verify bank is truly solid and pour cell is clean air right before pouring (never lose water to pointed_dripstone!)
+            if _is_non_solid_bank(await self._inspect(bank['bank'])) or (await self._inspect(pour)) not in AIR_BLOCKS:
+                rejected_lava.add(lava_pos)
+                continue
+
             # Pour water at bank edge so water flows across lava and converts surface to obsidian
             await self._step_away_from({pour}, preferred=stand)
             p_ok, _, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*pour), 'item': 'water_bucket'})
             await self.ex._refresh_obs(self.ctx)
             water_placed = p_ok or int(self.ctx.inventory().get('water_bucket', 0)) == 0
             if not water_placed:
+                rejected_lava.add(lava_pos)
                 continue
 
             try:
@@ -831,9 +897,17 @@ class NetherPortalBuilder:
                 gained = await self._mine_safe_obsidian_nearby(target_obsidian, active_water_pos=pour, stand_pos=stand)
                 meta['obsidian_mined'] += gained
             finally:
-                # ALWAYS scoop water source back so we never lose water_bucket
+                # ALWAYS scoop water source back so we never lose water_bucket (check pour + 1-block neighbors if shifted!)
                 recovered = False
-                for _ in range(3):
+                reclaim_targets = [
+                    pour,
+                    (pour[0], pour[1] - 1, pour[2]),
+                    (pour[0] + 1, pour[1], pour[2]),
+                    (pour[0] - 1, pour[1], pour[2]),
+                    (pour[0], pour[1], pour[2] + 1),
+                    (pour[0], pour[1], pour[2] - 1),
+                ]
+                for attempt in range(3):
                     if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                         recovered = True
                         break
@@ -842,6 +916,16 @@ class NetherPortalBuilder:
                     if r_ok or int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                         recovered = True
                         break
+                    if attempt == 1:
+                        for alt in reclaim_targets[1:]:
+                            if (await self._inspect(alt)) == 'water':
+                                await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*alt), 'item': 'bucket'})
+                                await self.ex._refresh_obs(self.ctx)
+                                if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                                    recovered = True
+                                    break
+                        if recovered:
+                            break
                 meta['water_recovered'] = recovered
 
             # Wait briefly for flowing water to recede, then do ONE dry sweep to pick up all dropped obsidian!

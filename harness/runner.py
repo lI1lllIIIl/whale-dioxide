@@ -413,6 +413,45 @@ async def _run(options, payload, runtime, handoffs):
     switches, global_progress = runtime.switches, runtime.global_progress
     consecutive_failures = []
     _META_TOOLS = {'switch_mode', 'read_skill', 'observe', 'activate_think'}
+    task_actions_this_visit = False
+    task_bounce_retried_this_visit = False
+    task_zero_action_streak = 0
+
+    def _build_live_ground_truth(obs_state):
+        if not isinstance(obs_state, dict):
+            return {}
+        inv = obs_state.get('inventory') if isinstance(obs_state.get('inventory'), dict) else {}
+        eq = obs_state.get('equipment') if isinstance(obs_state.get('equipment'), dict) else {}
+        held = obs_state.get('held') or obs_state.get('held_item')
+        held_name = held.get('name') if isinstance(held, dict) else (held if isinstance(held, str) else None)
+        def _own(item_name):
+            cnt = int(inv.get(item_name, 0) or 0)
+            for slot_val in eq.values():
+                if isinstance(slot_val, dict) and slot_val.get('name') == item_name:
+                    cnt += max(1, int(slot_val.get('count', 1) or 1))
+                elif slot_val == item_name:
+                    cnt += 1
+            if cnt == 0 and held_name == item_name:
+                cnt = 1
+            return cnt
+        pos = obs_state.get('position') if isinstance(obs_state.get('position'), dict) else {}
+        y_val = pos.get('y')
+        is_under = isinstance(y_val, (int, float)) and float(y_val) < 44.0
+        return {
+            'y': round(float(y_val), 1) if isinstance(y_val, (int, float)) else None,
+            'is_underground': is_under,
+            'iron_pickaxe': _own('iron_pickaxe'),
+            'diamond_pickaxe': _own('diamond_pickaxe'),
+            'diamond_boots': _own('diamond_boots'),
+            'diamond': int(inv.get('diamond', 0) or 0),
+            'raw_iron': int(inv.get('raw_iron', 0) or 0),
+            'iron_ingot': int(inv.get('iron_ingot', 0) or 0),
+            'bucket': int(inv.get('bucket', 0) or 0),
+            'water_bucket': int(inv.get('water_bucket', 0) or 0),
+            'obsidian': int(inv.get('obsidian', 0) or 0),
+            'flint_and_steel': int(inv.get('flint_and_steel', 0) or 0),
+            'crafting_table': int(inv.get('crafting_table', 0) or 0),
+        }
 
     def _build_stuck_hint():
         if len(consecutive_failures) < 3:
@@ -450,22 +489,72 @@ async def _run(options, payload, runtime, handoffs):
         await checkpoint()
         history_turns = config.history_turns if config.history_turns is not None else options.history_turns
         retained = [compact_turn(batch, fresh_observation=bool(config.observe)) for batch in session.history[-history_turns:]]
-        if mode == Mode.TASK and len(retained) > 1:
-            def _is_switch_only_batch(batch):
-                calls = [
-                    (tc.get('function') or {}).get('name')
-                    for m in batch if m.get('role') == 'assistant'
+        if mode == Mode.TASK and retained:
+            def _switch_only_kind(batch):
+                tcs = [
+                    tc for m in batch if m.get('role') == 'assistant'
                     for tc in (m.get('tool_calls') or [])
                 ]
-                return bool(calls) and all(name == 'switch_mode' for name in calls)
+                names = [(tc.get('function') or {}).get('name') for tc in tcs]
+                if not (bool(names) and all(name == 'switch_mode' for name in names)):
+                    return None
+                if task_bounce_retried_this_visit and any(
+                    'empty_task_bounce_blocked' in str(m.get('content', ''))
+                    for m in batch if m.get('role') == 'tool'
+                ):
+                    return None
+                # Empty payload=null bounce to thinking is pure 1-shot copycat poison (w02/w04/w05/w06/w07)!
+                all_empty_thinking = True
+                for tc in tcs:
+                    raw_arg = (tc.get('function') or {}).get('arguments')
+                    try:
+                        parsed = json.loads(raw_arg) if isinstance(raw_arg, str) else (raw_arg or {})
+                    except Exception:
+                        parsed = {}
+                    if not (isinstance(parsed, dict) and parsed.get('mode') == 'thinking' and parsed.get('payload') in (None, '')):
+                        all_empty_thinking = False
+                        break
+                return 'empty_bounce' if all_empty_thinking else 'explicit_switch'
+
+            def _strip_switch_poison(batch):
+                # Preserve historical_mode_entry user notes while stripping assistant/tool switch_mode 1-shot copycat poison!
+                kept = []
+                for m in batch:
+                    if m.get('role') in ('assistant', 'tool'):
+                        continue
+                    if m.get('role') == 'user':
+                        try:
+                            if json.loads(m.get('content') or '').get('superseded_by_current_state'):
+                                continue
+                        except Exception:
+                            pass
+                    kept.append(m)
+                return kept
 
             collapsed = []
+            last_was_sw = False
             for batch in retained:
-                if _is_switch_only_batch(batch) and collapsed and _is_switch_only_batch(collapsed[-1]):
-                    collapsed[-1] = batch
+                sw_kind = _switch_only_kind(batch)
+                if sw_kind == 'empty_bounce':
+                    cleaned = _strip_switch_poison(batch)
+                    if cleaned:
+                        if last_was_sw and collapsed:
+                            collapsed[-1] = cleaned
+                        else:
+                            collapsed.append(cleaned)
+                        last_was_sw = True
+                elif sw_kind == 'explicit_switch':
+                    if last_was_sw and collapsed:
+                        collapsed[-1] = batch
+                    else:
+                        collapsed.append(batch)
+                    last_was_sw = True
                 else:
                     collapsed.append(batch)
+                    last_was_sw = False
             retained = collapsed
+            if task_zero_action_streak >= 1 and len(retained) > 2:
+                retained = retained[-2:]
         context_reserve = options.context_reserve_chars if mode != Mode.INTERRUPT else 0
         skill_messages = []
         if session.loaded_skills:
@@ -480,6 +569,24 @@ async def _run(options, payload, runtime, handoffs):
             stuck_hint = _build_stuck_hint()
             if stuck_hint and mode != Mode.INTERRUPT:
                 observation['stuck_hint'] = stuck_hint
+            if task_zero_action_streak >= 1 and config.observe and mode == Mode.THINKING:
+                observation['task_bounce_alert'] = {
+                    'consecutive_empty_bounces': task_zero_action_streak,
+                    'live_facts': _build_live_ground_truth(state),
+                    'hint': (
+                        'Task returned to thinking without executing any game tool. Verify live_facts strictly; '
+                        'do NOT assume items absent from live_facts. When is_underground is True (y < 44), '
+                        'do NOT issue nighttime surface shelter/wait subgoals. Only instruct skill_build_nether_portal '
+                        'when diamond_pickaxe >= 1.'
+                    ),
+                }
+            elif task_zero_action_streak >= 1 and config.observe and mode == Mode.TASK:
+                observation['action_required_hint'] = (
+                    'Previous task visit switched back to thinking with 0 tools executed. '
+                    'Execute the requested skill or primitive tool directly now; do NOT emit '
+                    'switch_mode(thinking, payload=null) on Turn 1 unless a prerequisite is missing '
+                    '(in which case explain the missing item in payload).'
+                )
             fresh = [] if not observation else [{'role': 'user', 'content': json.dumps(observation, ensure_ascii=False, separators=(',', ':'))}]
             while True:
                 messages = [{'role': 'system', 'content': config.prompt},
@@ -778,6 +885,22 @@ async def _run(options, payload, runtime, handoffs):
                         if reflex and any(d <= 14 for d, _ in nearby_threats(fresh)):
                             raise HarnessError('interrupt_not_quiet', 'A hostile appeared before the controller return')
                         target, payload = handoffs.exit(target, payload, fresh)
+                    has_hybrid_skills = any((t.get('name') or '').startswith('skill_') for t in config.tools if isinstance(t, dict))
+                    if (
+                        mode == Mode.TASK
+                        and target == Mode.THINKING
+                        and not task_actions_this_visit
+                        and payload is None
+                        and task_zero_action_streak >= 1
+                        and not task_bounce_retried_this_visit
+                        and has_hybrid_skills
+                    ):
+                        task_bounce_retried_this_visit = True
+                        raise HarnessError(
+                            'empty_task_bounce_blocked',
+                            'Do not switch back to thinking on Turn 1 with payload=null before executing any tool. '
+                            'Call the requested skill/tool now, or pass a brief non-null reason string in payload if a prerequisite is genuinely missing.',
+                        )
                     if mode == Mode.TASK and target == Mode.THINKING and options.before_task_return:
                         await options.before_task_return()
                         if manager and manager.check(mode):
@@ -828,6 +951,9 @@ async def _run(options, payload, runtime, handoffs):
             session.memory.record(result, args if 'args' in locals() else None)
             tname = result.get('tool')
             if tname and tname not in _META_TOOLS:
+                if mode == Mode.TASK:
+                    task_actions_this_visit = True
+                    task_zero_action_streak = 0
                 inner_res = (result.get('data') or {}).get('result') if isinstance(result.get('data'), dict) else None
                 failed = result.get('status') == 'failed' or (isinstance(inner_res, dict) and inner_res.get('ok') is False)
                 if failed:
@@ -867,6 +993,14 @@ async def _run(options, payload, runtime, handoffs):
                 await options.settled_action(runtime)
             continue
         if entry:
+            if mode == Mode.TASK and entry.target == Mode.THINKING:
+                if not task_actions_this_visit:
+                    task_zero_action_streak += 1
+                else:
+                    task_zero_action_streak = 0
+            if entry.target == Mode.TASK:
+                task_actions_this_visit = False
+                task_bounce_retried_this_visit = False
             enter_session(sessions, entry, target_messages, skills)
             machine.switch(entry.target)
             switches += 1
