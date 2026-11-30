@@ -146,5 +146,27 @@ class TestV1313PortalFixes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bank.get("tunnel_to_stand"))
 
 
+    async def test_select_lava_casting_bank_accepts_deepslate_capped_deep_lava(self):
+        # Reproduces w04 Y=-55 lava pocket covered by solid deepslate roof at Y=-54
+        ctx = FakeCtx(obs={"position": {"x": -163.0, "y": -53.0, "z": -143.0}})
+
+        async def handler(c, tool, args):
+            if tool == "inspect_block":
+                p = args["position"]
+                x, y, z = int(p["x"]), int(p["y"]), int(p["z"])
+                if x == -184 and y in (-56, -55) and z == -143:
+                    return True, {"name": "lava"}, None
+                return True, {"name": "deepslate"}, None
+            return True, {}, None
+
+        ex = FakeEx(handler)
+        builder = NetherPortalBuilder(ex, ctx)
+        lava = [{"position": {"x": -184, "y": -55, "z": -143}, "properties": {"level": 0}}]
+        bank = await builder._select_lava_casting_bank(lava)
+        self.assertIsNotNone(bank, "Must accept deepslate-capped Y=-55 lava pocket via Tier-4 carve")
+        self.assertTrue(bank.get("capped_lava"))
+        self.assertIn((-184, -54, -143), bank.get("carve", []))
+
+
 if __name__ == "__main__":
     unittest.main()

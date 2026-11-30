@@ -793,6 +793,7 @@ class NetherPortalBuilder:
 
         carveable_open_stand = None
         carveable_wall_bank = None
+        carveable_capped_bank = None
         checked_surface: set[tuple[int, int, int]] = set()
 
         async def _eval_bank_at(slx: int, sly: int, slz: int, dx: int, dz: int):
@@ -842,7 +843,41 @@ class NetherPortalBuilder:
                 ly += 1
                 steps_up += 1
                 above_lava = await self._inspect((lx, ly + 1, lz))
-            if above_lava not in AIR_BLOCKS or (lx, ly, lz) in excluded or (lx, ly, lz) in checked_surface:
+            if (lx, ly, lz) in excluded or (lx, ly, lz) in checked_surface:
+                continue
+            if above_lava not in AIR_BLOCKS:
+                # Tier-4: deepslate-capped Y<=-48 lava pocket/sea (w04 at Y=-55 with deepslate roof at Y=-54!).
+                # Tunnel horizontally at Y=ly+1 (safely above lava), carve pour/pour_head + above_lava roof block!
+                if (
+                    carveable_capped_bank is None
+                    and ly <= -48
+                    and above_lava not in LIQUID_BLOCKS
+                    and above_lava not in UNDIGGABLE_BLOCKS
+                    and above_lava != 'unknown'
+                ):
+                    above2 = await self._inspect((lx, ly + 2, lz))
+                    if above2 not in LIQUID_BLOCKS and above2 not in UNDIGGABLE_BLOCKS and above2 != 'unknown':
+                        for dx, dz in CARDINAL_2D:
+                            bank = (lx + dx, ly, lz + dz)
+                            pour = (lx + dx, ly + 1, lz + dz)
+                            pour_head = (lx + dx, ly + 2, lz + dz)
+                            stand_floor = (lx + 2 * dx, ly, lz + 2 * dz)
+                            stand_feet = (lx + 2 * dx, ly + 1, lz + 2 * dz)
+                            stand_head = (lx + 2 * dx, ly + 2, lz + 2 * dz)
+                            if _is_non_solid_bank(await self._inspect(bank)) or _is_non_solid_bank(await self._inspect(stand_floor)):
+                                continue
+                            sf_n = await self._inspect(stand_feet)
+                            sh_n = await self._inspect(stand_head)
+                            p_n = await self._inspect(pour)
+                            ph_n = await self._inspect(pour_head)
+                            cells = ((stand_feet, sf_n), (stand_head, sh_n), (pour, p_n), (pour_head, ph_n))
+                            if all(n not in LIQUID_BLOCKS and n not in UNDIGGABLE_BLOCKS and n != 'unknown' for _, n in cells):
+                                to_carve = [c for c, n in ((pour, p_n), (pour_head, ph_n), ((lx, ly + 1, lz), above_lava), ((lx, ly + 2, lz), above2)) if n not in AIR_BLOCKS]
+                                carveable_capped_bank = {
+                                    'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet,
+                                    'carve': to_carve, 'tunnel_to_stand': True, 'capped_lava': True,
+                                }
+                                break
                 continue
             checked_surface.add((lx, ly, lz))
             surface_seeds.append((lx, ly, lz))
@@ -884,7 +919,7 @@ class NetherPortalBuilder:
                 return carveable_open_stand
             if carveable_wall_bank is not None:
                 return carveable_wall_bank
-        return carveable_open_stand or carveable_wall_bank
+        return carveable_open_stand or carveable_wall_bank or carveable_capped_bank
 
     async def _mine_safe_obsidian_nearby(
         self,
