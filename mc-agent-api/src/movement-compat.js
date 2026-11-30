@@ -6,6 +6,51 @@ const TO_RADIANS = Math.PI / 180
 // treat an adjacent vertical wall as a floor (mid-air wall-clinging float) and lets computeOffsetX/Z
 // clip straight through walls.
 const COLLISION_EPSILON = 1e-7
+const EFFECT_GRACE_MIN_TICKS = 40 // 2 s minimum buffer for server TPS lag / packet jitter
+const EFFECT_GRACE_MAX_TICKS = 200 // 10 s cap so stuck effects still clear promptly if remove_entity_effect is lost
+
+function installEffectLifecycle(bot) {
+  const tracked = new WeakMap()
+
+  const clearOwnEffects = () => {
+    const effects = bot.entity?.effects
+    if (!effects) return
+    for (const id of Object.keys(effects)) delete effects[id]
+  }
+
+  // Vanilla ClientPacketListener.handleRespawn always creates a fresh LocalPlayer with empty
+  // activeEffects; for dimension changes the server immediately re-sends entity_effect packets.
+  // Mineflayer only resets bot.entity on login, never on respawn, so a missed remove_entity_effect
+  // across death/respawn (e.g. Levitation) would otherwise stick forever.
+  bot.on('respawn', clearOwnEffects)
+  bot._client?.on('state', state => { if (state !== 'play') clearOwnEffects() })
+
+  // Mineflayer stores effect.duration once from entity_effect and never ticks it down.
+  // Decrement finite effects (duration >= 0; -1 means infinite in 1.19.4+) on physicsTick so
+  // /status reports remaining duration accurately and stuck effects expire after a TPS-safe grace
+  // window if remove_entity_effect is ever missed.
+  bot.on('physicsTick', () => {
+    const entity = bot.entity
+    const effects = entity?.effects
+    if (!effects) return
+    for (const key of Object.keys(effects)) {
+      const eff = effects[key]
+      if (!eff || !Number.isFinite(eff.duration) || eff.duration < 0) continue
+      let meta = tracked.get(eff)
+      if (!meta) {
+        const graceTicks = Math.min(EFFECT_GRACE_MAX_TICKS, Math.max(EFFECT_GRACE_MIN_TICKS, Math.ceil(eff.duration * 0.25)))
+        meta = { graceTicks, overdueTicks: 0 }
+        tracked.set(eff, meta)
+      }
+      if (eff.duration > 0) {
+        eff.duration--
+      } else if (++meta.overdueTicks >= meta.graceTicks) {
+        delete effects[key]
+        bot.emit('entityEffectEnd', entity, eff)
+      }
+    }
+  })
+}
 
 function installCollisionEpsilon() {
   const AABB = require('prismarine-physics/lib/aabb')
@@ -117,13 +162,51 @@ function installTeleportVelocity(bot) {
   })
 }
 
+function installOxygenFix(bot, airKey = 1) {
+  const client = bot._client
+  let ownOxygen = Number.isFinite(bot.oxygenLevel) ? bot.oxygenLevel : 20
+  let ignoreWrite = false
+
+  // Mineflayer 4.39 entities.js updates bot.oxygenLevel whenever ANY entity sends air_supply
+  // metadata (missing `entity === bot.entity`), so nearby aquatic mobs like axolotls (6000 -> 400)
+  // or dolphins (4800 -> 320) overwrite the bot's oxygenLevel.
+  Object.defineProperty(bot, 'oxygenLevel', {
+    configurable: true,
+    enumerable: true,
+    get () { return ownOxygen },
+    set (value) {
+      if (!ignoreWrite && Number.isFinite(value)) ownOxygen = value
+    }
+  })
+
+  const reset = () => { ownOxygen = 20 }
+  bot.on('login', reset)
+  bot.on('respawn', reset)
+
+  client.prependListener('entity_metadata', packet => {
+    const isSelf = !!bot.entity && packet.entityId === bot.entity.id
+    ignoreWrite = !isSelf
+    if (isSelf && Array.isArray(packet.metadata)) {
+      const entry = packet.metadata.find(m => m.key === airKey)
+      if (entry && Number.isFinite(entry.value)) ownOxygen = Math.round(entry.value / 15)
+    }
+  })
+  client.on('entity_metadata', () => { ignoreWrite = false })
+}
+
 function installMovementCompatibility(bot) {
   installCollisionEpsilon()
+  installEffectLifecycle(bot)
   const data = require('minecraft-data')(bot.version)
-  if (!data) return
+  if (!data) {
+    installOxygenFix(bot, 1)
+    return
+  }
+  const airKey = data.entitiesByName.player?.metadataKeys?.indexOf('air_supply')
+  installOxygenFix(bot, airKey >= 0 ? airKey : 1)
   installFishingPull(bot, data.entitiesByName.fishing_bobber)
   const positionFields = data.protocol.play.toClient.types.packet_position?.[1]
   if (positionFields?.some(field => field.name === 'dx')) installTeleportVelocity(bot)
 }
 
-module.exports = { installMovementCompatibility, installCollisionEpsilon }
+module.exports = { installMovementCompatibility, installCollisionEpsilon, installEffectLifecycle, installOxygenFix }
