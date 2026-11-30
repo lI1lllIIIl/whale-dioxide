@@ -1533,14 +1533,24 @@ class HybridSkillExecutor:
         cur2 = ctx.obs.get('position') or cur
         if _dist3d(cur2, target_pos) <= 4.5:
             return True
-        # Cliff/hill descent fallback (w01 at Y=76 overlooking Y=62 river): staircase down toward water bank when navigate hits path_not_found!
+        # Cliff/hill descent fallback (w01 at Y=76 overlooking Y=62 river): try all 4 directions so cliff-edge air doesn't block digging down into hillside!
         dy_drop = float(cur2.get('y', 64)) - float(target_pos.get('y', 64))
-        if dy_drop >= 5.0 and _dist3d(cur2, target_pos) <= 32.0:
+        if dy_drop >= 5.0 and _dist3d(cur2, target_pos) <= 36.0:
             dx_w = float(nav_goal['x']) - float(cur2.get('x', 0))
             dz_w = float(nav_goal['z']) - float(cur2.get('z', 0))
             h_dir = ('east' if dx_w > 0 else 'west') if abs(dx_w) >= abs(dz_w) else ('south' if dz_w > 0 else 'north')
-            s_ok, _, _ = await self._substep(ctx, 'dig_staircase', {'direction': h_dir, 'steps': max(3, min(8, int(dy_drop)))}, record_step=False)
-            await self._refresh_obs(ctx)
+            cardinals = ('north', 'east', 'south', 'west')
+            h_idx = cardinals.index(h_dir)
+            s_ok = False
+            start_y = float(cur2.get('y', 64))
+            for rot in range(4):
+                try_d = cardinals[(h_idx + rot) % 4]
+                ok_s, _, _ = await self._substep(ctx, 'dig_staircase', {'direction': try_d, 'steps': max(3, min(8, int(round(dy_drop))))}, record_step=False)
+                await self._refresh_obs(ctx)
+                now_y = float((ctx.obs.get('position') or cur2).get('y', start_y))
+                if ok_s or (start_y - now_y) >= 3.0:
+                    s_ok = True
+                    break
             if s_ok:
                 await self._stepwise_move(ctx, {'x': int(nav_goal['x']), 'z': int(nav_goal['z'])}, max_hop=10.0, arrival_dist=2.5)
                 await self._refresh_obs(ctx)

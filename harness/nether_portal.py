@@ -639,13 +639,21 @@ class NetherPortalBuilder:
                             new_p = self.ctx.obs.get('position') or cur
                             if math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 5.0:
                                 return True
-            # Directional inland step fallback
-            dirs = ((14, 0), (0, 14), (-14, 0), (0, -14))
-            dx, dz = dirs[attempt % 4]
-            await self.ex._stepwise_move(self.ctx, {'x': int(round(cx + dx)), 'z': int(round(cz + dz))}, max_hop=10.0, arrival_dist=3.0)
-            await self.ex._refresh_obs(self.ctx)
-            new_p = self.ctx.obs.get('position') or cur
-            return math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 3.0
+            # 8-direction peninsula-safe inland step fallback
+            dirs = ((14, 0), (0, 14), (-14, 0), (0, -14), (12, 12), (-12, 12), (12, -12), (-12, -12))
+            for k in range(len(dirs)):
+                dx, dz = dirs[(attempt * 2 + k) % len(dirs)]
+                await self.ex._substep(
+                    self.ctx,
+                    'navigate_1321',
+                    {'position': {'x': int(round(cx + dx)), 'y': int(round(cy)), 'z': int(round(cz + dz))}, 'range': 3.0, 'allow_partial': True, 'timeout': 3500},
+                    record_step=False,
+                )
+                await self.ex._refresh_obs(self.ctx)
+                new_p = self.ctx.obs.get('position') or cur
+                if math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 4.0:
+                    return True
+            return False
 
         # Case C: Underground water aquifer (Y<58) -> tunnel horizontally 8-10 blocks (or climb 4 + tunnel) to bypass!
         for k in range(4):
@@ -923,7 +931,10 @@ class NetherPortalBuilder:
             return False, {**meta, 'reason': 'need_water_bucket'}
 
         # 3) Find lava pool and cast water -> mine obsidian -> always scoop water back
-        rejected_lava: set[tuple[int, int, int]] = set()
+        if not hasattr(self.ex, '_rejected_portal_lava') or not isinstance(getattr(self.ex, '_rejected_portal_lava', None), set):
+            self.ex._rejected_portal_lava = set()
+        rejected_lava: set[tuple[int, int, int]] = self.ex._rejected_portal_lava
+        cluster_fail_counts: dict[tuple[int, int, int], int] = {}
         last_lava_fail = 'no_lava_pool_found'
         max_cycles = 10
         for cycle in range(max_cycles):
@@ -964,10 +975,10 @@ class NetherPortalBuilder:
             pour = bank['pour']
             lava_pos = bank['lava']
 
-            # 3a) If far above an underground lava bank (e.g. w04 at Y=-30 with Y=-55 lava sea!), staircase down to stand[1] FIRST!
+            # 3a) If above ANY lava bank (surface lava lake Y=63 from hill Y=73, mid-cave Y=40, or Y=-55 lava sea!), staircase down to stand[1] FIRST!
             cur_pre = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
-            if float(cur_pre.get('y', 0)) > float(stand[1]) + 2.5 and float(stand[1]) < 45.0:
-                for _ in range(6):
+            if float(cur_pre.get('y', 0)) > float(stand[1]) + 1.8:
+                for _ in range(8):
                     cp = self.ctx.obs.get('position') or cur_pre
                     dy_rem = float(cp.get('y', 0)) - float(stand[1])
                     if dy_rem <= 1.5:
@@ -975,14 +986,21 @@ class NetherPortalBuilder:
                     dx_d = float(stand[0]) - float(cp.get('x', 0))
                     dz_d = float(stand[2]) - float(cp.get('z', 0))
                     d_dir = ('east' if dx_d > 0 else 'west') if abs(dx_d) >= abs(dz_d) else ('south' if dz_d > 0 else 'north')
-                    s_ok, s_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', {'direction': d_dir, 'steps': max(2, min(8, int(dy_rem)))})
-                    await self.ex._refresh_obs(self.ctx)
-                    if not s_ok:
-                        if isinstance(s_err, dict) and s_err.get('code') == 'liquid_at_cut' and (s_err.get('details') or {}).get('block') == 'lava':
-                            break
-                        alt_dir = CARDINAL_HEADINGS[(CARDINAL_HEADINGS.index(d_dir) + 1) % 4]
-                        await self.ex._substep(self.ctx, 'dig_staircase', {'direction': alt_dir, 'steps': max(2, min(6, int(dy_rem)))})
+                    d_idx = CARDINAL_HEADINGS.index(d_dir)
+                    stepped = False
+                    hit_lava_d = False
+                    for rot in range(4):
+                        try_dir = CARDINAL_HEADINGS[(d_idx + rot) % 4]
+                        s_ok, s_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', {'direction': try_dir, 'steps': max(2, min(8, int(round(dy_rem))))})
                         await self.ex._refresh_obs(self.ctx)
+                        if s_ok:
+                            stepped = True
+                            break
+                        if isinstance(s_err, dict) and s_err.get('code') == 'liquid_at_cut' and (s_err.get('details') or {}).get('block') == 'lava':
+                            hit_lava_d = True
+                            break
+                    if hit_lava_d or not stepped:
+                        break
 
             await self.ex._stepwise_move(self.ctx, _pt(*stand), arrival_dist=1.8)
             await self.ex._refresh_obs(self.ctx)
@@ -1031,10 +1049,38 @@ class NetherPortalBuilder:
             if not in_safe_pour_reach:
                 # Never pour water from a high ledge or unreachable spot (world-01 Y=-51 -> Y=-54 lost_water_bucket!)
                 rejected_lava.add(lava_pos)
-                if cy_s2 < float(stand[1]) - 1.5:
+                ckey = (lava_pos[0] // 14, lava_pos[1] // 6, lava_pos[2] // 14)
+                cluster_fail_counts[ckey] = cluster_fail_counts.get(ckey, 0) + 1
+                if cluster_fail_counts[ckey] >= 2:
+                    # Reject the entire unreachable lava cluster so we never burn 10 cycles on 10 cells of the same chasm pool!
+                    for entry in lava:
+                        lp = entry.get('position') if isinstance(entry, dict) else None
+                        if isinstance(lp, dict):
+                            ex_x, ex_y, ex_z = int(lp['x']), int(lp['y']), int(lp['z'])
+                            if math.hypot(ex_x - lava_pos[0], ex_z - lava_pos[2]) <= 16.0 and abs(ex_y - lava_pos[1]) <= 6:
+                                rejected_lava.add((ex_x, ex_y, ex_z))
+                    if cy_s2 > -48.0:
+                        # Escape unreachable mid-level/surface lava pool by descending rapidly toward Y=-54 lava sea!
+                        h_esc = cycle % 4
+                        blocked_esc = 0
+                        last_esc_msg = ''
+                        for _ in range(3):
+                            if float((self.ctx.obs.get('position') or {}).get('y', cy_s2)) <= -50.0:
+                                break
+                            e_ok, e_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', {'direction': CARDINAL_HEADINGS[h_esc % 4], 'steps': 8})
+                            await self.ex._refresh_obs(self.ctx)
+                            if not e_ok:
+                                if isinstance(e_err, dict) and e_err.get('code') == 'liquid_at_cut' and (e_err.get('details') or {}).get('block') == 'lava':
+                                    break
+                                last_esc_msg = str((e_err or {}).get('message') or (e_err or {}).get('code') or '') if isinstance(e_err, dict) else ''
+                                h_esc += 1
+                                blocked_esc += 1
+                        if blocked_esc >= 3:
+                            await self._relocate_for_descent(last_err_msg=last_esc_msg, attempt=cycle)
+                elif cy_s2 < float(stand[1]) - 1.5:
                     await self._ascend_staircase_steps(CARDINAL_HEADINGS[cycle % 4], steps=4)
                     await self.ex._refresh_obs(self.ctx)
-                elif cy_s2 > float(stand[1]) + 2.0 and float(stand[1]) < 45.0:
+                elif cy_s2 > float(stand[1]) + 1.8:
                     await self.ex._substep(self.ctx, 'dig_staircase', {'direction': CARDINAL_HEADINGS[cycle % 4], 'steps': 4})
                     await self.ex._refresh_obs(self.ctx)
                 continue
