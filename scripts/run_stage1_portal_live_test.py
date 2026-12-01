@@ -24,9 +24,9 @@ sys.path.insert(0, str(ROOT))
 from curriculum import BLIND_SEEDS
 from curriculum.engine.api_helper import official_backend
 from harness.config import read_config
-from harness.game_tools import GameClient
+from harness.game import GameClient
 from harness.hybrid_skills import HybridSkillExecutor
-from harness.runner import feedback
+from harness.cli import feedback
 from scripts.minecraft_assets import server_command
 
 EULA = HOST / '.runtime/harness-audit-20261116-src/servers/aimc-1.21.11-84/eula.txt'
