@@ -1936,27 +1936,53 @@ class NetherPortalBuilder:
         mold_item: str,
         protected: set[tuple[int, int, int]],
     ) -> None:
-        """Build simple stepped scaffold stairs on the stand side (+v) so the bot climbs cleanly up to high casts."""
+        """Build ONE shared stepped stair ramp at u=1 (+v side) plus a 1-wide catwalk at target_y-1
+        to stand_pos, cutting scaffold usage by >50% across all 10 casts."""
         floor_y = layout['origin'][1]
+        u = layout['u']
         v = layout['v']
         target_y = stand_pos[1]
         if target_y <= floor_y + 1:
             return
+        # Anchor shared ramp at u=1, +v*1 (right in front of bottom[0]/top[0])
+        ramp_top = _add(_add(layout['origin'], u, 1), v, 1)
+        # 1) Shared stair ramp stepping outward along +v: h = floor_y+1 .. target_y-1
         for h in range(floor_y + 1, target_y):
             step_offset = target_y - h
-            step_block = (stand_pos[0] + v[0] * step_offset, h, stand_pos[2] + v[2] * step_offset)
-            for cy in range(floor_y, h + 1):
+            step_block = (ramp_top[0] + v[0] * step_offset, h, ramp_top[2] + v[2] * step_offset)
+            for cy in range(floor_y + 1, h + 1):
                 cpos = (step_block[0], cy, step_block[2])
                 if cpos in protected:
                     continue
                 if await self._inspect(cpos) in NON_SOLID_BLOCKS:
                     await self._step_away_from({cpos})
-                    await self._place_at(mold_item, cpos, ref=(cpos[0], cpos[1] - 1, cpos[2]))
+                    await self._place_at(mold_item, cpos)
             for hy in (h + 1, h + 2):
                 hpos = (step_block[0], hy, step_block[2])
                 if hpos not in protected and await self._inspect(hpos) not in AIR_BLOCKS:
                     if await self._is_safe_to_dig(hpos):
-                        await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*hpos), 'collect': False}, record_step=False)
+                        await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*hpos), 'collect': True}, record_step=False)
+        # 2) Ensure top landing (ramp_top at height target_y-1) + 1-wide catwalk along u to stand_pos's floor
+        walk_y = target_y - 1
+        landing = (ramp_top[0], walk_y, ramp_top[2])
+        stand_floor = (stand_pos[0], walk_y, stand_pos[2])
+        du = (stand_floor[0] - landing[0]) * u[0] + (stand_floor[2] - landing[2]) * u[2]
+        step_dir = 1 if du >= 0 else -1
+        for k in range(0, abs(du) + 1):
+            wpos = (landing[0] + u[0] * step_dir * k, walk_y, landing[2] + u[2] * step_dir * k)
+            if wpos not in protected and await self._inspect(wpos) in NON_SOLID_BLOCKS:
+                await self._step_away_from({wpos})
+                if not await self._place_at(mold_item, wpos):
+                    for cy in range(floor_y + 1, walk_y + 1):
+                        sc = (wpos[0], cy, wpos[2])
+                        if sc not in protected and await self._inspect(sc) in NON_SOLID_BLOCKS:
+                            await self._step_away_from({sc})
+                            await self._place_at(mold_item, sc)
+            for hy in (walk_y + 1, walk_y + 2):
+                hpos = (wpos[0], hy, wpos[2])
+                if hpos not in protected and await self._inspect(hpos) not in AIR_BLOCKS:
+                    if await self._is_safe_to_dig(hpos):
+                        await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*hpos), 'collect': True}, record_step=False)
 
     async def _place_obsidian_with_buckets(
         self,
@@ -2113,9 +2139,17 @@ class NetherPortalBuilder:
         # Step safely back down the stair ramp from high perches (>=3 blocks above floor) to prevent 1-HP fall damage!
         floor_y = layout['origin'][1]
         if stand_pos[1] >= floor_y + 3:
+            ramp_top = _add(_add(layout['origin'], u, 1), v, 1)
+            landing_stand = (ramp_top[0], stand_pos[1], ramp_top[2])
+            await self.ex._substep(
+                self.ctx,
+                'navigate_1321',
+                {'position': _pt(*landing_stand), 'range': 0.8, 'timeout': 6000},
+                record_step=False,
+            )
             for h in range(stand_pos[1] - 1, floor_y, -1):
                 step_offset = stand_pos[1] - h
-                step_pos = (stand_pos[0] + v[0] * step_offset, h + 1, stand_pos[2] + v[2] * step_offset)
+                step_pos = (ramp_top[0] + v[0] * step_offset, h + 1, ramp_top[2] + v[2] * step_offset)
                 await self.ex._substep(
                     self.ctx,
                     'navigate_1321',
