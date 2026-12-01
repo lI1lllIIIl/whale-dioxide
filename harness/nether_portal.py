@@ -671,22 +671,27 @@ class NetherPortalBuilder:
                     return True
             return False
 
-        # Case C: Underground water aquifer (Y<58) -> tunnel horizontally 8-10 blocks (or climb 4 + tunnel) to bypass!
+        # Case C: Underground water aquifer (Y<58) -> tunnel horizontally 2x4 blocks (schema max steps=4!) to bypass!
         for k in range(4):
             t_dir = CARDINAL_HEADINGS[(attempt + k) % 4]
-            t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 8}, record_step=False)
+            t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
             await self.ex._refresh_obs(self.ctx)
+            if t_ok:
+                await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
+                await self.ex._refresh_obs(self.ctx)
             new_p = self.ctx.obs.get('position') or cur
             if t_ok or math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 3.0:
                 return True
-        # Climb 4 steps out of flooded pocket then tunnel
+        # Climb 4 steps out of flooded pocket then tunnel (steps<=4)
         climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[attempt % 4], steps=4)
         if climbed >= 2:
             for k in range(4):
                 t_dir = CARDINAL_HEADINGS[(attempt + k + 1) % 4]
-                t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 8}, record_step=False)
+                t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
                 await self.ex._refresh_obs(self.ctx)
                 if t_ok:
+                    await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
+                    await self.ex._refresh_obs(self.ctx)
                     return True
         return False
 
@@ -1048,6 +1053,14 @@ class NetherPortalBuilder:
         # 3) Find lava pool and cast water -> mine obsidian -> always scoop water back
         if not hasattr(self.ex, '_rejected_portal_lava') or not isinstance(getattr(self.ex, '_rejected_portal_lava', None), set):
             self.ex._rejected_portal_lava = set()
+        cur_y_entry = float((self.ctx.obs.get('position') or {}).get('y', 64))
+        last_rej_y = getattr(self.ex, '_rejected_portal_lava_y', None)
+        if last_rej_y is not None and (last_rej_y - cur_y_entry) >= 12.0:
+            # Player descended >=12 blocks since prior rejection (e.g. Y=-15 -> Y=-53): un-blacklist deep lava sea!
+            self.ex._rejected_portal_lava = {
+                pos for pos in self.ex._rejected_portal_lava if abs(pos[1] - last_rej_y) <= 10
+            }
+        self.ex._rejected_portal_lava_y = cur_y_entry
         rejected_lava: set[tuple[int, int, int]] = self.ex._rejected_portal_lava
         cluster_fail_counts: dict[tuple[int, int, int], int] = {}
         last_lava_fail = 'no_lava_pool_found'
@@ -1055,6 +1068,10 @@ class NetherPortalBuilder:
         for cycle in range(max_cycles):
             if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
                 break
+            cur_y_cyc = float((self.ctx.obs.get('position') or {}).get('y', 64))
+            if cur_y_cyc <= -46.0 and getattr(self.ex, '_rejected_portal_lava_y', cur_y_cyc) > -42.0:
+                rejected_lava.difference_update({pos for pos in list(rejected_lava) if pos[1] <= -48})
+                self.ex._rejected_portal_lava_y = cur_y_cyc
             lava = await self._find_lava_pool(max_segments=max_segments if cycle == 0 else 4, exclude=rejected_lava)
             if not lava:
                 return False, {**meta, 'reason': last_lava_fail if rejected_lava else 'no_lava_pool_found'}

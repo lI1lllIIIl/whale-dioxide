@@ -168,5 +168,25 @@ class TestV1313PortalFixes(unittest.IsolatedAsyncioTestCase):
         self.assertIn((-184, -54, -143), bank.get("carve", []))
 
 
+    def test_no_dig_tunnel_or_staircase_exceeds_schema_steps(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for path in glob.glob(os.path.join(repo_root, "harness", "*.py")):
+            with open(path, "r", encoding="utf-8") as _f:
+                src = _f.read()
+            tree = ast.parse(src, filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and len(node.args) >= 3:
+                    tname = node.args[1]
+                    targs = node.args[2]
+                    if isinstance(tname, ast.Constant) and tname.value in ("dig_tunnel", "dig_staircase") and isinstance(targs, ast.Dict):
+                        max_s = 4 if tname.value == "dig_tunnel" else 8
+                        for k, v in zip(targs.keys, targs.values):
+                            if isinstance(k, ast.Constant) and k.value == "steps" and isinstance(v, ast.Constant) and isinstance(v.value, int):
+                                self.assertLessEqual(
+                                    v.value, max_s,
+                                    f"{os.path.basename(path)}:{node.lineno} passes {tname.value} steps={v.value} > {max_s}",
+                                )
+
+
 if __name__ == "__main__":
     unittest.main()
