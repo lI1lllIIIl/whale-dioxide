@@ -1659,13 +1659,28 @@ class NetherPortalBuilder:
         # Fallback: zero-flint lava + flammable wood ignition if carrying lava_bucket and wood
         return await self._light_portal_with_lava_and_wood(layout)
 
-    async def _enter_portal(self, portal_cell: tuple[int, int, int], wait_seconds: int = 12) -> bool:
-        """Walk squarely into the lit nether_portal block and wait for dimension transfer to the_nether."""
+    async def _enter_portal(
+        self,
+        portal_cell: tuple[int, int, int],
+        wait_seconds: int = 14,
+        exit_cell: tuple[int, int, int] | None = None,
+    ) -> bool:
+        """AltoClef EnterNetherPortalTask: walk onto the solid-floored portal block and wait for transfer,
+        stepping out briefly on cooldown stall before re-entering."""
+        target = portal_cell
+        for _ in range(3):
+            below = (target[0], target[1] - 1, target[2])
+            if await self._inspect(below) == 'nether_portal':
+                target = below
+            else:
+                break
+
         await self.ex._substep(
             self.ctx,
             'navigate_1321',
-            {'position': _pt(*portal_cell), 'range': 0.35, 'timeout': 12000},
+            {'position': _pt(*target), 'range': 0.30, 'timeout': 12000},
         )
+        stepped_out = False
         for tick in range(wait_seconds):
             await self.ex.game.wait_action(1.0)
             try:
@@ -1674,20 +1689,531 @@ class NetherPortalBuilder:
                 continue
             if _in_nether(self.ctx.obs):
                 return True
-            if tick == 4:
+            if tick == 3:
                 await self.ex._substep(
                     self.ctx,
                     'navigate_1321',
-                    {'position': _pt(*portal_cell), 'range': 0.25, 'timeout': 6000},
+                    {'position': _pt(*target), 'range': 0.20, 'timeout': 6000},
+                    record_step=False,
+                )
+            elif tick == 8 and not stepped_out:
+                stepped_out = True
+                out_pos = exit_cell
+                if out_pos is None:
+                    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        cand = (target[0] + dx, target[1], target[2] + dz)
+                        if await self._inspect(cand) in AIR_BLOCKS and await self._inspect((cand[0], cand[1] - 1, cand[2])) not in NON_SOLID_BLOCKS:
+                            out_pos = cand
+                            break
+                if out_pos is not None:
+                    await self.ex._substep(
+                        self.ctx,
+                        'navigate_1321',
+                        {'position': _pt(*out_pos), 'range': 0.5, 'timeout': 6000},
+                        record_step=False,
+                    )
+                    await self.ex.game.wait_action(1.5)
+                await self.ex._substep(
+                    self.ctx,
+                    'navigate_1321',
+                    {'position': _pt(*target), 'range': 0.20, 'timeout': 8000},
                     record_step=False,
                 )
         return _in_nether(self.ctx.obs)
+
+    # ------------------------------------------------------------------
+    # AltoClef Method 1: Per-Block Mini-Mold Bucket Cast (Zero Diamond Pickaxe!)
+    # Ported from ConstructNetherPortalBucketTask + PlaceObsidianBucketTask,
+    # adapted to mc-agent-api useBucket physics (solid floor beneath target).
+    # ------------------------------------------------------------------
+
+    def _total_buckets(self) -> int:
+        inv = self.ctx.inventory()
+        return int(inv.get('bucket', 0)) + int(inv.get('water_bucket', 0)) + int(inv.get('lava_bucket', 0))
+
+    async def _ensure_two_buckets(self) -> bool:
+        """Ensure >=2 total buckets (1 water_bucket + 1 lava/empty bucket), crafting the 2nd if iron >= 3."""
+        if self._total_buckets() < 2:
+            inv = self.ctx.inventory()
+            if int(inv.get('iron_ingot', 0)) < 3 and int(inv.get('raw_iron', 0)) + int(inv.get('iron_ingot', 0)) >= 3:
+                need_smelt = 3 - int(inv.get('iron_ingot', 0))
+                if hasattr(self.ex, '_run_smelt_iron_gear'):
+                    await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': max(3, need_smelt)})
+                    await self.ex._refresh_obs(self.ctx)
+            inv = self.ctx.inventory()
+            while self._total_buckets() < 2 and int(inv.get('iron_ingot', 0)) >= 3:
+                c_ok, _ = await self.ex._safe_craft(self.ctx, 'bucket', 1)
+                await self.ex._refresh_obs(self.ctx)
+                inv = self.ctx.inventory()
+                if not c_ok:
+                    break
+        if self._total_buckets() < 2:
+            return False
+        if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
+            if not await self._ensure_water_bucket():
+                return False
+        return self._total_buckets() >= 2 and int(self.ctx.inventory().get('water_bucket', 0)) >= 1
+
+    async def _find_still_lava_pool(self, *, radius: int = 48, min_sources: int = 8) -> list[tuple[int, int, int]]:
+        """AltoClef findLavaLake: locate nearest cluster of still lava source blocks (level==0)."""
+        ok, found, _ = await self.ex._substep(
+            self.ctx,
+            'find_blocks',
+            {'block': 'lava', 'radius': radius, 'limit': 40},
+            record_step=False,
+        )
+        if not (ok and isinstance(found, list) and found):
+            return []
+        sources: list[tuple[int, int, int]] = []
+        seen: set[tuple[int, int, int]] = set()
+        for entry in found:
+            if not isinstance(entry, dict) or not _is_liquid_source(entry):
+                continue
+            pos = entry.get('position')
+            if not isinstance(pos, dict):
+                continue
+            pt = (int(pos['x']), int(pos['y']), int(pos['z']))
+            if pt not in seen:
+                seen.add(pt)
+                sources.append(pt)
+        if not sources:
+            return []
+        cur = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        remaining = set(sources)
+        clusters: list[list[tuple[int, int, int]]] = []
+        while remaining:
+            seed_pt = next(iter(remaining))
+            remaining.remove(seed_pt)
+            comp = [seed_pt]
+            queue = [seed_pt]
+            while queue:
+                cx, cy, cz = queue.pop()
+                to_add = [
+                    p for p in remaining
+                    if abs(p[0] - cx) <= 3 and abs(p[1] - cy) <= 1 and abs(p[2] - cz) <= 3
+                ]
+                for p in to_add:
+                    remaining.remove(p)
+                    comp.append(p)
+                    queue.append(p)
+            comp.sort(key=lambda pt: _dist3(cur, pt))
+            clusters.append(comp)
+        clusters.sort(key=lambda c: (0 if len(c) >= min_sources else 1, -len(c), _dist3(cur, c[0])))
+        best = clusters[0]
+        if len(best) < min_sources and len(sources) < min_sources:
+            return []
+        return best if len(best) >= min_sources else sorted(sources, key=lambda pt: _dist3(cur, pt))
+
+    async def _select_bucket_portal_site(self, lava_sources: list[tuple[int, int, int]]) -> dict | None:
+        """AltoClef getPortalableRegion: find a dry solid-ground 4x6x6 site NEXT to the lava pool (zero lava/water/bedrock)."""
+        if not lava_sources:
+            return None
+        cur = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        anchor = min(lava_sources, key=lambda pt: _dist3(cur, pt))
+        lx, ly, lz = anchor
+        candidates: list[tuple[float, dict]] = []
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            if dx != 0:
+                u = (0, 0, 1)
+                v = (dx, 0, 0)
+            else:
+                u = (1, 0, 0)
+                v = (0, 0, dz)
+            for offs in range(3, 14):
+                for dy in (0, 1, -1):
+                    origin = (lx + dx * offs, ly + dy, lz + dz * offs)
+                    layout = compute_portal_layout(origin, u, v)
+                    safe = True
+                    solid_floor = 0
+                    check_cells: set[tuple[int, int, int]] = set()
+                    for cell in (
+                        *layout['obsidian_cells'],
+                        *layout['bottom_corners'],
+                        *layout['interior'],
+                        *layout['stand_cells'],
+                        *layout['stand_head'],
+                    ):
+                        check_cells.add(cell)
+                        check_cells.add(_add(cell, v, 1))
+                        check_cells.add(_add(cell, v, -1))
+                    for bsup in (*layout['bottom_support'], *layout['stand_floor']):
+                        bname = await self._inspect(bsup)
+                        if bname in LIQUID_BLOCKS or bname in UNDIGGABLE_BLOCKS or bname == 'unknown':
+                            safe = False
+                            break
+                        if bname not in NON_SOLID_BLOCKS:
+                            solid_floor += 1
+                    if not safe or solid_floor < 4:
+                        continue
+                    for cell in check_cells:
+                        cname = await self._inspect(cell)
+                        if cname in LIQUID_BLOCKS or cname in UNDIGGABLE_BLOCKS or cname == 'unknown':
+                            safe = False
+                            break
+                    if not safe:
+                        continue
+                    score = _dist3(cur, layout['stand_cells'][0]) + _dist3(_pt(*anchor), layout['origin']) * 0.5
+                    candidates.append((score, layout))
+                    break
+                if any(c[1]['v'] == v for c in candidates):
+                    break
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
+    async def _scoop_lava_from_pool(self, lava_pool: list[tuple[int, int, int]], used_sources: set[tuple[int, int, int]]) -> bool:
+        """Walk to nearest fresh still lava source in lava_pool and scoop 1 lava_bucket while keeping water_bucket."""
+        if int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
+            return True
+        if int(self.ctx.inventory().get('bucket', 0)) <= 0:
+            return False
+        cur = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        fresh = [p for p in lava_pool if p not in used_sources]
+        if len(fresh) < 2:
+            refreshed = await self._find_still_lava_pool(radius=48, min_sources=1)
+            for p in refreshed:
+                if p not in lava_pool:
+                    lava_pool.append(p)
+            fresh = [p for p in lava_pool if p not in used_sources]
+        fresh.sort(key=lambda pt: _dist3(cur, pt))
+        for lpos in fresh[:10]:
+            if await self._inspect(lpos) != 'lava':
+                used_sources.add(lpos)
+                continue
+            bank = None
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+                for dy in (1, 0):
+                    cand = (lpos[0] + dx, lpos[1] + dy, lpos[2] + dz)
+                    below = (cand[0], cand[1] - 1, cand[2])
+                    head = (cand[0], cand[1] + 1, cand[2])
+                    bname = await self._inspect(below)
+                    aname = await self._inspect(cand)
+                    hname = await self._inspect(head)
+                    if bname not in NON_SOLID_BLOCKS and bname not in LIQUID_BLOCKS and aname in AIR_BLOCKS and hname in AIR_BLOCKS:
+                        bank = cand
+                        break
+                if bank is not None:
+                    break
+            if bank is not None:
+                await self.ex._substep(
+                    self.ctx,
+                    'navigate_1321',
+                    {'position': _pt(*bank), 'range': 1.2, 'timeout': 10000},
+                    record_step=False,
+                )
+            await self.ex._substep(
+                self.ctx,
+                'interact_with_item',
+                {'position': _pt(*lpos), 'item': 'bucket'},
+            )
+            await self.ex._refresh_obs(self.ctx)
+            used_sources.add(lpos)
+            if int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
+                return True
+        return int(self.ctx.inventory().get('lava_bucket', 0)) > 0
+
+    async def _ensure_bucket_cast_stairs(
+        self,
+        stand_pos: tuple[int, int, int],
+        layout: dict,
+        mold_item: str,
+        protected: set[tuple[int, int, int]],
+    ) -> None:
+        """Build simple stepped scaffold stairs on the stand side (+v) so the bot climbs cleanly up to high casts."""
+        floor_y = layout['origin'][1]
+        v = layout['v']
+        target_y = stand_pos[1]
+        if target_y <= floor_y + 1:
+            return
+        for h in range(floor_y + 1, target_y):
+            step_offset = target_y - h
+            step_block = (stand_pos[0] + v[0] * step_offset, h, stand_pos[2] + v[2] * step_offset)
+            for cy in range(floor_y, h + 1):
+                cpos = (step_block[0], cy, step_block[2])
+                if cpos in protected:
+                    continue
+                if await self._inspect(cpos) in NON_SOLID_BLOCKS:
+                    await self._step_away_from({cpos})
+                    await self._place_at(mold_item, cpos, ref=(cpos[0], cpos[1] - 1, cpos[2]))
+            for hy in (h + 1, h + 2):
+                hpos = (step_block[0], hy, step_block[2])
+                if hpos not in protected and await self._inspect(hpos) not in AIR_BLOCKS:
+                    if await self._is_safe_to_dig(hpos):
+                        await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*hpos), 'collect': False}, record_step=False)
+
+    async def _place_obsidian_with_buckets(
+        self,
+        target: tuple[int, int, int],
+        layout: dict,
+        lava_pool: list[tuple[int, int, int]],
+        used_sources: set[tuple[int, int, int]],
+        mold_item: str,
+        protected_obsidian: set[tuple[int, int, int]],
+    ) -> tuple[bool, str | None]:
+        """AltoClef PlaceObsidianBucketTask adapted to mc-agent-api useBucket:
+        1) Build 5-block sealed mini-mold around `target` (down, -u, +u, +v, -v).
+        2) Clear `target`, `target+up`, `target+2up`, and `water_pad = target - v + up`.
+        3) Stand safely on `stand_pos = target + v + up`.
+        4) Pour `lava_bucket` into `target` (solid floor -> exact placement).
+        5) Pour `water_bucket` onto `water_pad` (solid wall `target - v` below -> flows 1 block into `target+up` -> obsidian!).
+        6) Immediately scoop water source back from `water_pad` so water never floods the site."""
+        if await self._inspect(target) == 'obsidian':
+            return True, None
+
+        u = layout['u']
+        v = layout['v']
+        up = (0, 1, 0)
+        p_down = (target[0], target[1] - 1, target[2])
+        p_left = _add(target, u, -1)
+        p_right = _add(target, u, 1)
+        p_front = _add(target, v, 1)
+        p_back = _add(target, v, -1)
+        water_pad = _add(p_back, up, 1)
+        stand_pos = _add(p_front, up, 1)
+
+        if int(self.ctx.inventory().get('lava_bucket', 0)) <= 0:
+            if not await self._scoop_lava_from_pool(lava_pool, used_sources):
+                return False, 'lava_scoop_failed'
+        if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
+            return False, 'lost_water_bucket'
+
+        mold_now = await self._ensure_scaffold_blocks(min_count=16)
+        if mold_now:
+            mold_item = mold_now
+
+        mold_cells = [p_down, p_left, p_right, p_front, p_back]
+        for mcell in mold_cells:
+            if await self._inspect(mcell) in NON_SOLID_BLOCKS:
+                await self._step_away_from({mcell})
+                # Attach directly to any existing solid neighbor first (saves >50% scaffold blocks on upper rows!).
+                placed = await self._place_at(mold_item, mcell)
+                if not placed and await self._inspect(mcell) in NON_SOLID_BLOCKS:
+                    mbelow = (mcell[0], mcell[1] - 1, mcell[2])
+                    if await self._inspect(mbelow) in NON_SOLID_BLOCKS and mbelow not in protected_obsidian:
+                        for cy in range(layout['origin'][1], mcell[1]):
+                            sc = (mcell[0], cy, mcell[2])
+                            if sc not in protected_obsidian and await self._inspect(sc) in NON_SOLID_BLOCKS:
+                                await self._step_away_from({sc})
+                                await self._place_at(mold_item, sc, ref=(sc[0], sc[1] - 1, sc[2]))
+                    await self._step_away_from({mcell})
+                    placed = await self._place_at(mold_item, mcell, ref=mbelow)
+                if not placed and await self._inspect(mcell) in NON_SOLID_BLOCKS:
+                    return False, f'mold_place_failed_at_{mcell}'
+
+        for clear_cell in (
+            target,
+            _add(target, up, 1),
+            _add(target, up, 2),
+            water_pad,
+            _add(water_pad, up, 1),
+            stand_pos,
+            _add(stand_pos, up, 1),
+        ):
+            if clear_cell in protected_obsidian:
+                continue
+            cname = await self._inspect(clear_cell)
+            if cname not in AIR_BLOCKS and cname != 'water':
+                if cname == 'lava' and clear_cell == target:
+                    continue
+                if await self._is_safe_to_dig(clear_cell):
+                    await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*clear_cell), 'collect': True}, record_step=False)
+
+        mold_refill = await self._ensure_scaffold_blocks(min_count=12)
+        if mold_refill:
+            mold_item = mold_refill
+        await self._ensure_bucket_cast_stairs(stand_pos, layout, mold_item, protected_obsidian)
+        await self.ex._substep(
+            self.ctx,
+            'navigate_1321',
+            {'position': _pt(*stand_pos), 'range': 0.55, 'timeout': 12000},
+            record_step=False,
+        )
+        await self.ex._refresh_obs(self.ctx)
+
+        if await self._inspect(target) not in ('lava', 'obsidian'):
+            await self.ex._substep(
+                self.ctx,
+                'interact_with_item',
+                {'position': _pt(*target), 'item': 'lava_bucket'},
+            )
+            await self.ex.game.wait_action(0.35)
+            await self.ex._refresh_obs(self.ctx)
+            cur_t = await self._inspect(target)
+            if cur_t not in ('lava', 'obsidian'):
+                return False, f'lava_cast_failed_at_{target}_got_{cur_t}'
+
+        water_placed_at: tuple[int, int, int] | None = None
+        if await self._inspect(target) != 'obsidian':
+            await self.ex._substep(
+                self.ctx,
+                'interact_with_item',
+                {'position': _pt(*water_pad), 'item': 'water_bucket'},
+            )
+            await self.ex._refresh_obs(self.ctx)
+            if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
+                water_placed_at = water_pad
+            for _ in range(6):
+                await self.ex.game.wait_action(0.25)
+                if await self._inspect(target) == 'obsidian':
+                    break
+
+            if await self._inspect(target) != 'obsidian' and water_placed_at is not None:
+                if int(self.ctx.inventory().get('bucket', 0)) > 0:
+                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*water_placed_at), 'item': 'bucket'})
+                    await self.ex._refresh_obs(self.ctx)
+                curb = _add(water_pad, v, -1)
+                if await self._inspect(curb) in NON_SOLID_BLOCKS:
+                    await self._place_at(mold_item, curb, ref=(curb[0], curb[1] - 1, curb[2]))
+                if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*water_pad), 'item': 'water_bucket'})
+                    await self.ex._refresh_obs(self.ctx)
+                    water_placed_at = water_pad if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 else None
+                    for _ in range(6):
+                        await self.ex.game.wait_action(0.25)
+                        if await self._inspect(target) == 'obsidian':
+                            break
+
+        if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 and int(self.ctx.inventory().get('bucket', 0)) > 0:
+            for wcand in (water_placed_at, water_pad, _add(target, up, 1)):
+                if wcand is None:
+                    continue
+                if await self._inspect(wcand) == 'water':
+                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*wcand), 'item': 'bucket'})
+                    await self.ex._refresh_obs(self.ctx)
+                    if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                        break
+            await self.ex.game.wait_action(0.5)
+
+        if await self._inspect(target) != 'obsidian':
+            return False, f'obsidian_not_formed_at_{target}'
+        return True, None
+
+    async def _build_portal_bucket_cast(
+        self,
+        *,
+        want_enter: bool = True,
+        max_segments: int = 16,
+    ) -> tuple[bool, dict]:
+        """AltoClef Method 1 (ConstructNetherPortalBucketTask): build a full 4x5 portal using 2 buckets + lava lake,
+        requiring ZERO diamond pickaxe and ZERO obsidian mining!"""
+        if not await self._ensure_two_buckets():
+            return False, {'mode': 'bucket', 'reason': 'need_two_buckets_and_water'}
+
+        lava_pool = await self._find_still_lava_pool(radius=48, min_sources=8)
+        if not lava_pool:
+            lava_entries = await self._find_lava_pool(max_segments=max_segments)
+            lava_pool = await self._find_still_lava_pool(radius=48, min_sources=8)
+            if not lava_pool and lava_entries:
+                lava_pool = [
+                    (int(e['position']['x']), int(e['position']['y']), int(e['position']['z']))
+                    for e in lava_entries
+                    if isinstance(e, dict) and isinstance(e.get('position'), dict) and _is_liquid_source(e)
+                ]
+        if len(lava_pool) < 8:
+            return False, {'mode': 'bucket', 'reason': 'no_lava_lake_for_bucket_cast', 'lava_sources_found': len(lava_pool)}
+
+        fas_ok, fas_err = await self._ensure_flint_and_steel(max_ascend_segments=6)
+        ignition_mode = 'flint_and_steel'
+        if not fas_ok:
+            if _first_flammable_wood(self.ctx.inventory()) is not None:
+                ignition_mode = 'lava_wood_fallback'
+            else:
+                return False, {'mode': 'bucket', 'reason': fas_err or 'need_flint_and_steel'}
+
+        mold_item = await self._ensure_scaffold_blocks(min_count=20)
+        if not mold_item:
+            return False, {'mode': 'bucket', 'reason': 'need_scaffold_block'}
+
+        layout = await self._select_bucket_portal_site(lava_pool)
+        if layout is None:
+            return False, {'mode': 'bucket', 'reason': 'no_bucket_portal_site'}
+
+        cast_order = [*layout['bottom'], *layout['left'], *layout['right'], *layout['top']]
+        protected_obsidian: set[tuple[int, int, int]] = set()
+        used_sources: set[tuple[int, int, int]] = set()
+        cast_count = 0
+
+        for frame_cell in cast_order:
+            if await self._inspect(frame_cell) == 'obsidian':
+                protected_obsidian.add(frame_cell)
+                continue
+            if int(self.ctx.inventory().get('obsidian', 0)) > 0:
+                if await self._place_at('obsidian', frame_cell):
+                    protected_obsidian.add(frame_cell)
+                    continue
+            ok_cast, cast_err = await self._place_obsidian_with_buckets(
+                frame_cell,
+                layout,
+                lava_pool,
+                used_sources,
+                mold_item,
+                protected_obsidian,
+            )
+            if not ok_cast:
+                return False, {
+                    'mode': 'bucket',
+                    'portal_origin': _pt(*layout['origin']),
+                    'cast_count': cast_count,
+                    'reason': cast_err or f'bucket_cast_failed_at_{frame_cell}',
+                }
+            protected_obsidian.add(frame_cell)
+            cast_count += 1
+
+        for cell in (*layout['interior'], *layout['stand_cells'], *layout['stand_head']):
+            if cell in protected_obsidian:
+                continue
+            cname = await self._inspect(cell)
+            if cname not in AIR_BLOCKS:
+                if await self._is_safe_to_dig(cell):
+                    await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*cell), 'collect': False}, record_step=False)
+
+        if ignition_mode == 'lava_wood_fallback' and int(self.ctx.inventory().get('lava_bucket', 0)) <= 0:
+            await self._scoop_lava_from_pool(lava_pool, used_sources)
+
+        lit, portal_cell = await self._light_portal(layout)
+        if not lit or portal_cell is None:
+            return False, {
+                'mode': 'bucket',
+                'portal_origin': _pt(*layout['origin']),
+                'cast_count': cast_count,
+                'built_frame': True,
+                'ignition_mode': ignition_mode,
+                'reason': 'portal_light_failed',
+            }
+
+        if not want_enter:
+            return True, {
+                'mode': 'bucket',
+                'portal_origin': _pt(*layout['origin']),
+                'portal_cell': _pt(*portal_cell),
+                'cast_count': cast_count,
+                'built_frame': True,
+                'lit_portal': True,
+                'ignition_mode': ignition_mode,
+                'entered_nether': False,
+            }
+
+        entered = await self._enter_portal(portal_cell, exit_cell=layout['stand_cells'][0])
+        return entered, {
+            'mode': 'bucket',
+            'portal_origin': _pt(*layout['origin']),
+            'portal_cell': _pt(*portal_cell),
+            'cast_count': cast_count,
+            'built_frame': True,
+            'lit_portal': True,
+            'ignition_mode': ignition_mode,
+            'entered_nether': entered,
+            'dimension': self.ctx.obs.get('dimension'),
+            **({} if entered else {'reason': 'portal_transfer_timeout'}),
+        }
 
     async def run(self, args: dict) -> tuple[bool, dict]:
         target_obsidian = max(10, min(14, int((args or {}).get('target_obsidian', 10))))
         want_enter = bool((args or {}).get('enter_nether', True))
         max_segments = max(1, min(28, int((args or {}).get('max_search_segments', 20))))
         get_hot_stuff = bool((args or {}).get('get_hot_stuff', True))
+        mode = str((args or {}).get('mode', 'auto')).strip().lower()
 
         if _in_nether(self.ctx.obs):
             return True, {'already_in_nether': True, 'entered_nether': True, 'dimension': self.ctx.obs.get('dimension')}
@@ -1708,18 +2234,40 @@ class NetherPortalBuilder:
                     **({} if entered else {'reason': 'portal_transfer_timeout'}),
                 }
 
-        if int(self.ctx.inventory().get('obsidian', 0)) < target_obsidian:
-            if not await self._ensure_diamond_pickaxe():
+        if mode == 'bucket':
+            return await self._build_portal_bucket_cast(want_enter=want_enter, max_segments=max_segments)
+
+        has_obsidian_ready = int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian
+        if not has_obsidian_ready:
+            has_dpick = await self._ensure_diamond_pickaxe()
+            if not has_dpick:
+                inv_chk = self.ctx.inventory()
+                can_bucket_cast = (
+                    mode != 'obsidian'
+                    and (
+                        self._total_buckets() >= 2
+                        or (self._total_buckets() >= 1 and int(inv_chk.get('iron_ingot', 0)) >= 3)
+                    )
+                )
+                if can_bucket_cast:
+                    return await self._build_portal_bucket_cast(want_enter=want_enter, max_segments=max_segments)
                 return False, {'reason': 'need_diamond_pickaxe'}
 
-        # Phase 1: Collect >= 10 obsidian (+ optional Hot Stuff lava_bucket) FIRST while down near lava!
-        # Never block deep obsidian collection on missing flint (gravel doesn't spawn below Y=0 in deepslate).
+        # Phase 1 (Method 2): Collect >= 10 obsidian (+ optional Hot Stuff lava_bucket) while near lava!
         obs_ok, obs_meta = await self._collect_obsidian(
             target_obsidian,
             max_segments=max_segments,
             get_hot_stuff=get_hot_stuff,
         )
         if not obs_ok:
+            inv_fb = self.ctx.inventory()
+            if mode == 'auto' and (
+                self._total_buckets() >= 2
+                or (self._total_buckets() >= 1 and int(inv_fb.get('iron_ingot', 0)) >= 3)
+            ):
+                b_ok, b_meta = await self._build_portal_bucket_cast(want_enter=want_enter, max_segments=max(4, max_segments // 2))
+                if b_ok:
+                    return True, {**obs_meta, **b_meta, 'fallback_from': 'obsidian_collect'}
             return False, obs_meta
 
         # Phase 1.5: Opportunistic Hot Stuff (+15 pts) & backup lava ignition while still near the lava pool
@@ -1787,7 +2335,7 @@ class NetherPortalBuilder:
                 'entered_nether': False,
             }
 
-        entered = await self._enter_portal(portal_cell)
+        entered = await self._enter_portal(portal_cell, exit_cell=layout['stand_cells'][0])
         return entered, {
             **obs_meta,
             'portal_origin': _pt(*layout['origin']),

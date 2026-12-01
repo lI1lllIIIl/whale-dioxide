@@ -28,7 +28,9 @@ AXES = ('netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'wooden_axe')
 VALUABLE_DROP_ITEMS = frozenset((
     'raw_iron', 'iron_ingot', 'diamond', 'coal', 'charcoal', 'crafting_table', 'furnace',
     'beef', 'porkchop', 'mutton', 'chicken', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken',
-    'hay_block', 'wheat', 'bread', 'apple', 'sweet_berries', 'bucket', 'lava_bucket', 'shield',
+    'hay_block', 'wheat', 'bread', 'apple', 'sweet_berries',
+    'bucket', 'water_bucket', 'lava_bucket', 'shield',
+    'flint', 'flint_and_steel', 'obsidian',
 ))
 JUNK_DROP_PRIORITY = (
     'rotten_flesh', 'wheat_seeds', 'melon_seeds', 'pumpkin_seeds', 'beetroot_seeds',
@@ -164,6 +166,7 @@ HYBRID_TOOLS = [
                 'enter_nether': {'type': 'boolean', 'description': 'If true (default), walk into the lit portal until dimension becomes the_nether.'},
                 'max_search_segments': {'type': 'integer', 'minimum': 1, 'maximum': 16, 'description': 'Max bounded staircase/tunnel segments when searching for lava (default 8).'},
                 'get_hot_stuff': {'type': 'boolean', 'description': 'If true (default) and holding a spare empty bucket, scoop 1 lava_bucket before water-casting.'},
+                'mode': {'type': 'string', 'enum': ['auto', 'bucket', 'obsidian'], 'description': 'Portal construction mode: auto (default), bucket (AltoClef 2-bucket mini-mold cast), or obsidian (10-obsidian frame).'},
             },
             'required': [],
             'additionalProperties': False,
@@ -3591,7 +3594,45 @@ class HybridSkillExecutor:
             await self._reclaim_nearby_crafting_table(ctx, max_dist=12.0, max_dy=4.0)
         b_res = await self._sync_bucket_state(ctx, radius_lava=16, radius_water=48, allow_ice_melt=True)
         lava_scooped = bool(b_res.get('hot_stuff'))
-        await self._try_grab_one_gravel(ctx, radius=14)
+        await self._try_grab_one_gravel(ctx, radius=24)
+        # Early flint_and_steel prep while still at Y >= 0 (gravel is abundant here, unlike Y=-54 deepslate!)
+        if (
+            has_iron_pick_now
+            and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'flint_and_steel')
+            and int(ctx.inventory().get('iron_ingot', 0)) >= 1
+            and self._nearest_hostile_dist(ctx) > 7.0
+            and float(ctx.obs.get('health', 20)) >= 12.0
+        ):
+            inv_fl = ctx.inventory()
+            if int(inv_fl.get('flint', 0)) <= 0 and int(inv_fl.get('gravel', 0)) > 0:
+                cur_fl = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                fx_fl, fy_fl, fz_fl = int(math.floor(float(cur_fl.get('x', 0)))), int(math.floor(float(cur_fl.get('y', 64)))), int(math.floor(float(cur_fl.get('z', 0))))
+                spot = None
+                for dx_g, dz_g in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    c_fl = {'x': fx_fl + dx_g, 'y': fy_fl, 'z': fz_fl + dz_g}
+                    b_fl = {'x': fx_fl + dx_g, 'y': fy_fl - 1, 'z': fz_fl + dz_g}
+                    ok_c, res_c, _ = await self._substep(ctx, 'inspect_block', {'position': c_fl}, record_step=False)
+                    ok_b, res_b, _ = await self._substep(ctx, 'inspect_block', {'position': b_fl}, record_step=False)
+                    if ok_c and ok_b and str((res_c or {}).get('name', '')) in ('air', 'cave_air', 'void_air') and str((res_b or {}).get('name', '')) not in ('air', 'cave_air', 'void_air', 'water', 'lava'):
+                        spot = (c_fl, b_fl)
+                        break
+                if spot is not None:
+                    c_fl, b_fl = spot
+                    for _ in range(6):
+                        if int(ctx.inventory().get('flint', 0)) > 0 or int(ctx.inventory().get('gravel', 0)) <= 0:
+                            break
+                        if self._nearest_hostile_dist(ctx) <= 6.5:
+                            break
+                        p_ok_g, _, _ = await self._substep(ctx, 'place_block', {'item': 'gravel', 'reference_position': b_fl, 'face': 'up'}, record_step=False)
+                        if not p_ok_g:
+                            break
+                        await self._substep(ctx, 'dig_block', {'position': c_fl, 'collect': True}, record_step=False)
+                        await self._refresh_obs(ctx)
+            if int(ctx.inventory().get('flint', 0)) >= 1 and int(ctx.inventory().get('iron_ingot', 0)) >= 1:
+                c_ok_f, _ = await self._safe_craft(ctx, 'flint_and_steel', 1)
+                if c_ok_f:
+                    crafted.append('flint_and_steel')
+                    await self._refresh_obs(ctx)
         # Ensure spare coal reserve before descending below Y=0 so deep iron refills never run out of fuel (fixes world-04!)
         if (
             has_iron_pick_now
@@ -3655,6 +3696,17 @@ class HybridSkillExecutor:
                 if c_ok:
                     crafted.append('iron_pickaxe')
                     await self._refresh_obs(ctx)
+
+        # 4.7) Craft 2nd iron bucket (3 iron) to unlock AltoClef Per-Block Bucket-Cast Portal (zero diamond pickaxe!)
+        inv_b2 = ctx.inventory()
+        total_buckets_now = int(inv_b2.get('bucket', 0)) + int(inv_b2.get('water_bucket', 0)) + int(inv_b2.get('lava_bucket', 0))
+        if has_iron_pick_now and total_buckets_now < 2 and int(inv_b2.get('iron_ingot', 0)) >= 3:
+            c_ok_b2, _ = await self._safe_craft(ctx, 'bucket', 1)
+            if c_ok_b2:
+                crafted.append('bucket')
+                await self._refresh_obs(ctx)
+                if int(ctx.inventory().get('water_bucket', 0)) <= 0:
+                    await self._sync_bucket_state(ctx, radius_lava=16, radius_water=48, allow_ice_melt=True)
 
         # 5) Remaining progressive iron armor pieces + iron_sword (2 iron)
         for piece, need_iron, slot in IRON_ARMOR_PLAN:

@@ -938,10 +938,25 @@ async def _run(options, payload, runtime, handoffs):
                         break
                     if mode == Mode.TASK and call['function']['name'] == 'skill_build_nether_portal':
                         lf_chk = _build_live_ground_truth(state)
-                        if int(lf_chk.get('diamond_pickaxe') or 0) <= 0 and int(lf_chk.get('netherite_pickaxe') or 0) <= 0 and int(lf_chk.get('obsidian') or 0) < 10:
+                        inv_chk = (state.latest_observation.inventory if state.latest_observation else None) or {}
+                        total_b_chk = int(inv_chk.get('bucket', 0)) + int(inv_chk.get('water_bucket', 0)) + int(inv_chk.get('lava_bucket', 0))
+                        has_bucket_kit = (
+                            (total_b_chk >= 2 or (total_b_chk >= 1 and int(inv_chk.get('iron_ingot', 0)) >= 3))
+                            and (
+                                int(inv_chk.get('flint_and_steel', 0)) > 0
+                                or int(inv_chk.get('flint', 0)) > 0
+                                or int(inv_chk.get('lava_bucket', 0)) > 0
+                            )
+                        )
+                        if (
+                            int(lf_chk.get('diamond_pickaxe') or 0) <= 0
+                            and int(lf_chk.get('netherite_pickaxe') or 0) <= 0
+                            and int(lf_chk.get('obsidian') or 0) < 10
+                            and not has_bucket_kit
+                        ):
                             raise HarnessError(
                                 'need_diamond_pickaxe',
-                                'Blocked invalid skill_build_nether_portal: live inventory has 0 diamond_pickaxe and <10 obsidian. Follow the current thinking handoff skill (e.g. skill_gather_wood_and_tools / skill_stone_age / skill_smelt_iron_gear / skill_mine_diamond_boots) or return to thinking!',
+                                'Blocked invalid skill_build_nether_portal: live inventory has 0 diamond_pickaxe, <10 obsidian, and no 2-bucket+ignition kit. Follow the current thinking handoff skill (e.g. skill_gather_wood_and_tools / skill_stone_age / skill_smelt_iron_gear / skill_mine_diamond_boots) or return to thinking!',
                             )
                     execute = lambda: config.execute(copy.deepcopy(call), args)
                     accept = None if reflex else getattr(config.model, 'accept', None)
