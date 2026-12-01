@@ -556,6 +556,8 @@ class NetherPortalBuilder:
                 is_day_wb = self.ctx.obs.get('is_day', True)
             if cur_y >= (60.0 if bool(is_day_wb) else 44.0):
                 break
+            if not bool(is_day_wb) and cur_y >= 44.0:
+                break
             climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
             if climbed < 3:
                 heading_idx += 1
@@ -1727,8 +1729,25 @@ class NetherPortalBuilder:
                 if await self.ex._try_scoop_lava_bucket(self.ctx, radius=14):
                     obs_meta['hot_stuff_scooped'] = True
 
-        # Phase 2: Ensure ignition (flint_and_steel via gravel scan / iron smelt / ascent, or lava+wood fallback)
-        fas_ok, fas_err = await self._ensure_flint_and_steel()
+        # Phase 2: Ensure ignition (fast lava+wood fallback at Y<-20 if already holding lava_bucket + flammable wood and no gravel nearby!)
+        inv_p2 = self.ctx.inventory()
+        cur_y_p2 = float((self.ctx.obs.get('position') or {}).get('y', 64))
+        fast_lava_wood = False
+        if (
+            int(inv_p2.get('flint_and_steel', 0)) <= 0
+            and int(inv_p2.get('flint', 0)) <= 0
+            and int(inv_p2.get('gravel', 0)) <= 0
+            and int(inv_p2.get('lava_bucket', 0)) > 0
+            and _first_flammable_wood(inv_p2) is not None
+            and cur_y_p2 < -20.0
+        ):
+            ok_g0, found_g0, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'gravel', 'radius': 48, 'limit': 8}, record_step=False)
+            if not (ok_g0 and isinstance(found_g0, list) and found_g0):
+                fast_lava_wood = True
+        if fast_lava_wood:
+            fas_ok, fas_err = False, 'fast_lava_wood_shortcut'
+        else:
+            fas_ok, fas_err = await self._ensure_flint_and_steel()
         ignition_mode = 'flint_and_steel'
         if not fas_ok:
             inv_now = self.ctx.inventory()

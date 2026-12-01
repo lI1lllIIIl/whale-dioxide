@@ -3312,12 +3312,20 @@ class HybridSkillExecutor:
                             await self._refresh_obs(ctx)
                             fuel, batch, fuel_cnt = _pick_fuel(need_now)
                         # Step C (world-04 & world-08 fix): Climb toward coal-rich altitudes (Y>=2 -> Y>=28 -> Y>=52/surface logs) until fuel is found!
-                        if (not fuel or batch <= 0) and float((ctx.obs.get('position') or {}).get('y', 64)) < 52.0 and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+                        if (not fuel or batch <= 0) and not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+                            inv_fp = ctx.inventory()
+                            if _stone_material_count(inv_fp) >= 3 and (int(inv_fp.get('stick', 0)) >= 2 or _count_matching(inv_fp, PLANK_TYPES) + _count_matching(inv_fp, WOOD_LOGS) * 4 >= 2):
+                                if int(inv_fp.get('stick', 0)) < 2:
+                                    await self._ensure_planks(ctx, 2)
+                                    await self._safe_craft(ctx, 'stick', 4)
+                                await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                                await self._refresh_obs(ctx)
+                        if (not fuel or batch <= 0) and float((ctx.obs.get('position') or {}).get('y', 64)) < 62.0 and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
                             from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
                             climber_f = NetherPortalBuilder(self, ctx)
                             hf_idx = 0
                             start_yf = float((ctx.obs.get('position') or {}).get('y', 64))
-                            stage_targets = [2.0, 28.0, 52.0] if start_yf < 0.0 else [min(56.0, max(28.0, start_yf + 24.0)), 56.0]
+                            stage_targets = [2.0, 28.0, 62.0] if start_yf < 0.0 else [min(64.0, max(36.0, start_yf + 18.0)), 64.0]
                             for stage_y in stage_targets:
                                 for _ in range(10):
                                     if float((ctx.obs.get('position') or {}).get('y', 64)) >= stage_y:
@@ -3480,7 +3488,7 @@ class HybridSkillExecutor:
         # Reclaim placed crafting_table BEFORE wandering 14-40 blocks away for lava/water/gravel (fixes eval-v13.3 world-01/04!)
         if int(ctx.inventory().get('crafting_table', 0)) <= 0:
             await self._reclaim_nearby_crafting_table(ctx, max_dist=12.0, max_dy=4.0)
-        b_res = await self._sync_bucket_state(ctx, radius_lava=16, radius_water=40, allow_ice_melt=True)
+        b_res = await self._sync_bucket_state(ctx, radius_lava=16, radius_water=48, allow_ice_melt=True)
         lava_scooped = bool(b_res.get('hot_stuff'))
         await self._try_grab_one_gravel(ctx, radius=14)
         # Ensure spare coal reserve before descending below Y=0 so deep iron refills never run out of fuel (fixes world-04!)
@@ -3581,8 +3589,16 @@ class HybridSkillExecutor:
                 crafted.append('bucket')
                 await self._refresh_obs(ctx)
                 if int(ctx.inventory().get('water_bucket', 0)) <= 0:
-                    await self._try_scoop_water_bucket(ctx, radius=16)
+                    await self._try_scoop_water_bucket(ctx, radius=48)
 
+        if (
+            int(ctx.inventory().get('bucket', 0)) > 0
+            and int(ctx.inventory().get('water_bucket', 0)) <= 0
+            and float((ctx.obs.get('position') or {}).get('y', 64)) >= 48.0
+            and not self._is_dangerous_surface_night(ctx)
+        ):
+            await self._try_scoop_water_bucket(ctx, radius=48)
+            await self._refresh_obs(ctx)
         await self._maintain_and_place_torch(ctx, min_spacing=9)
         # Keep >= 2 sticks reserved before descending to Y=-54 so diamond_pickaxe never starves for sticks (world-05!).
         if int(ctx.inventory().get('stick', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 >= 2:
@@ -3799,8 +3815,8 @@ class HybridSkillExecutor:
                 cur_y_ip < 0.0
                 and int(inv_ip.get('crafting_table', 0)) > 0
                 and (
-                    _has_any(inv_ip, ctx.obs.get('held_item'), PICKAXES[:4])
-                    or (_stone_material_count(inv_ip) >= 3 and (int(inv_ip.get('stick', 0)) >= 2 or _count_matching(inv_ip, PLANK_TYPES) + _count_matching(inv_ip, WOOD_LOGS) * 4 >= 2))
+                    int(inv_ip.get('raw_iron', 0)) >= 3
+                    or _has_any(inv_ip, ctx.obs.get('held_item'), PICKAXES[:4])
                 )
             )
             if has_deep_refill_kit:
@@ -4111,6 +4127,23 @@ class HybridSkillExecutor:
                     'reason': stop_reason,
                     'position': ctx.obs.get('position'),
                 }
+            # Last-chance craft check before reporting pickaxe_exhausted (fixes w08 breaking last iron_pickaxe on 3rd diamond!)
+            if (want_pick and not has_dpick_now and diamonds_now >= 3) or (not has_boots_now and diamonds_now >= 4):
+                await self._craft_and_equip_diamond_boots(ctx)
+                await self._refresh_obs(ctx)
+                has_boots_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+                has_dpick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+                diamonds_now = int(ctx.inventory().get('diamond', 0))
+                if _goal_met():
+                    return True, {
+                        'diamond_boots': has_boots_now,
+                        'diamond_pickaxe': has_dpick_now,
+                        'diamonds': diamonds_now,
+                        'segments': segments_done,
+                        'lava_scooped': lava_scooped,
+                        'reason': 'crafted_on_final_pickaxe',
+                        'position': ctx.obs.get('position'),
+                    }
             return False, {
                 'diamond_boots': has_boots_now,
                 'diamond_pickaxe': has_dpick_now,

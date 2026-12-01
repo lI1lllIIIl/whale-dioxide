@@ -416,6 +416,7 @@ async def _run(options, payload, runtime, handoffs):
     task_actions_this_visit = False
     task_bounce_retried_this_visit = False
     task_zero_action_streak = 0
+    last_known_deaths = 0
 
     def _build_live_ground_truth(obs_state):
         if not isinstance(obs_state, dict):
@@ -564,11 +565,26 @@ async def _run(options, payload, runtime, handoffs):
         for facts in session.memory.views():
             observation = {'kind': 'observation', 'state': clean(state)} if config.observe else {}
             if handoffs and handoffs.frame: observation['interrupt'] = clean(handoffs.active_context())
-            if global_progress is not None: observation['global_progress'] = clean(global_progress)
+            if global_progress is not None:
+                observation['global_progress'] = clean(global_progress)
+                cur_deaths_gp = int(global_progress.get('deaths') or 0) if isinstance(global_progress, dict) else 0
+                if cur_deaths_gp > last_known_deaths:
+                    last_known_deaths = cur_deaths_gp
+                    # Wipe stale pre-death Mode.TASK history so Task NEVER copycats pre-death portal/diamond calls after respawning naked!
+                    if Mode.TASK in sessions and hasattr(sessions[Mode.TASK], 'history'):
+                        sessions[Mode.TASK].history.clear()
             if facts: observation['memory'] = facts
             stuck_hint = _build_stuck_hint()
             if stuck_hint and mode != Mode.INTERRUPT:
                 observation['stuck_hint'] = stuck_hint
+            if mode == Mode.THINKING and consecutive_failures and consecutive_failures[-1].get('code') in ('pickaxe_exhausted', 'need_iron_pickaxe'):
+                lf_pre = _build_live_ground_truth(state)
+                if int(lf_pre.get('iron_pickaxe') or 0) <= 0 and int(lf_pre.get('diamond_pickaxe') or 0) <= 0:
+                    observation['prerequisite_alert'] = {
+                        'reason': consecutive_failures[-1].get('code'),
+                        'live_facts': lf_pre,
+                        'hint': 'CRITICAL: live inventory has 0 iron_pickaxe and 0 diamond_pickaxe. MUST call skill_smelt_iron_gear(target_ingots=12) next 鈥?do NOT call skill_mine_diamond_boots!',
+                    }
             if task_zero_action_streak >= 1 and config.observe and mode == Mode.THINKING:
                 observation['task_bounce_alert'] = {
                     'consecutive_empty_bounces': task_zero_action_streak,
@@ -920,6 +936,13 @@ async def _run(options, payload, runtime, handoffs):
                     if mode == Mode.TASK and options.task_time_expired and options.task_time_expired():
                         expired_before_dispatch = True
                         break
+                    if mode == Mode.TASK and call['function']['name'] == 'skill_build_nether_portal':
+                        lf_chk = _build_live_ground_truth(state)
+                        if int(lf_chk.get('diamond_pickaxe') or 0) <= 0 and int(lf_chk.get('netherite_pickaxe') or 0) <= 0 and int(lf_chk.get('obsidian') or 0) < 10:
+                            raise HarnessError(
+                                'need_diamond_pickaxe',
+                                'Blocked invalid skill_build_nether_portal: live inventory has 0 diamond_pickaxe and <10 obsidian. Follow the current thinking handoff skill (e.g. skill_gather_wood_and_tools / skill_stone_age / skill_smelt_iron_gear / skill_mine_diamond_boots) or return to thinking!',
+                            )
                     execute = lambda: config.execute(copy.deepcopy(call), args)
                     accept = None if reflex else getattr(config.model, 'accept', None)
                     if manager:
