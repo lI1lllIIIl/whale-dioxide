@@ -26,10 +26,8 @@ async def run_native_interrupt(game, manager, world, log):
                 raise RuntimeError(tick['error'])
             if tick['dead']:
                 manager.consecutive_interrupt_deaths = getattr(manager, 'consecutive_interrupt_deaths', 0) + 1
-                if manager.consecutive_interrupt_deaths >= 2:
-                    manager.grant_replan_grace(45., breakable=False)
-                else:
-                    manager.grant_replan_grace(18., breakable=True)
+                # Restore v12.2 (0 deaths) / v13.8 (3 deaths) unbreakable 45s replan grace so naked night respawns never spiral!
+                manager.grant_replan_grace(45., breakable=False)
                 return Mode.THINKING, json.dumps(dict(kind='interrupt_return', source=source.value,
                                                       reason='interrupt_death', report=tick))
             if tick.get('handoff_at_ms') is not None:

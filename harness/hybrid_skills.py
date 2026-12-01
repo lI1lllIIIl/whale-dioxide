@@ -891,6 +891,27 @@ class HybridSkillExecutor:
                 chosen = (dx, dz)
                 break
         if chosen is None:
+            # Narrow mountain peak / ridge fallback (w07 Y=135): all 4 horizontal faces are air -> safely dig a 2x1 step-down 2-3 blocks into mountain core!
+            if by >= 68:
+                ok_f1, inf_f1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by - 1, 'z': bz}}, record_step=False)
+                ok_f2, inf_f2, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by - 2, 'z': bz}}, record_step=False)
+                n_f1 = str(inf_f1.get('name', '')) if (ok_f1 and isinstance(inf_f1, dict)) else ''
+                n_f2 = str(inf_f2.get('name', '')) if (ok_f2 and isinstance(inf_f2, dict)) else ''
+                if n_f1 and n_f2 and n_f1 not in (air | unbreakable) and n_f2 not in (air | unbreakable):
+                    dug_v = 0
+                    for drop_i in range(1, 4):
+                        ty = by - drop_i
+                        ok_below, inf_below, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': ty - 1, 'z': bz}}, record_step=False)
+                        nb = str(inf_below.get('name', '')) if (ok_below and isinstance(inf_below, dict)) else ''
+                        if not nb or nb in (air | hazard):
+                            break
+                        d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': bx, 'y': ty, 'z': bz}, 'collect': True})
+                        await self._refresh_obs(ctx)
+                        if not d_ok:
+                            break
+                        dug_v += 1
+                    if dug_v >= 1:
+                        return True
             return False
 
         dx, dz = chosen
@@ -2765,7 +2786,18 @@ class HybridSkillExecutor:
             if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 base_y = float(base_p.get('y', 64))
-                # On flat sea-level swamps/shores (Y<=64), first seek nearby elevated dry ground (Y>=65) so stone is above water level!
+                # If standing on tree canopy leaves/logs after wood gathering (w04 cliff/spruce ledge!), break leaf beneath feet or step onto solid ground!
+                bx0, by0, bz0 = int(math.floor(float(base_p.get('x', 0)))), int(math.floor(base_y)), int(math.floor(float(base_p.get('z', 0))))
+                ok_u, inf_u, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx0, 'y': by0 - 1, 'z': bz0}}, record_step=False)
+                u_name = str(inf_u.get('name', '')) if (ok_u and isinstance(inf_u, dict)) else ''
+                if 'leaves' in u_name:
+                    await self._substep(ctx, 'dig_block', {'position': {'x': bx0, 'y': by0 - 1, 'z': bz0}, 'collect': False}, record_step=False)
+                    await self._refresh_obs(ctx)
+                    await self._quarry_for_stone(ctx, target_cobble)
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
+                base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                base_y = float(base_p.get('y', 64))
+                # On flat sea-level swamps/shores (Y<=64), seek elevated dry ground (Y>=65); on cliffs/ridges (Y>64.5, w04!), seek nearby solid ground off the cliff edge!
                 if base_y <= 64.5:
                     ok_g, gblocks, _ = await self._substep(ctx, 'find_blocks', {'block': 'grass_block', 'radius': 36, 'limit': 40}, record_step=False)
                     if ok_g and isinstance(gblocks, list):
@@ -2818,6 +2850,68 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
                     if ok_st or int(ctx.inventory().get('cobblestone', 0)) >= 8:
                         break
+            # Cliff/ridge solid-ground relocation + safe vertical stone pit fallback (fixes w04 steps=1 unsupported_floor:air!)
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+                bp2 = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                by2 = float(bp2.get('y', 64))
+                for g_blk in ('grass_block', 'dirt', 'stone', 'podzol'):
+                    ok_gb, gb_list, _ = await self._substep(ctx, 'find_blocks', {'block': g_blk, 'radius': 28, 'limit': 32}, record_step=False)
+                    if not (ok_gb and isinstance(gb_list, list) and gb_list):
+                        continue
+                    cands_g = [
+                        b['position'] for b in gb_list
+                        if isinstance(b, dict) and isinstance(b.get('position'), dict)
+                        and 3.0 <= _dist3d(bp2, b['position']) <= 24.0
+                        and abs(float(b['position'].get('y', by2)) - by2) <= 10.0
+                    ]
+                    cands_g.sort(key=lambda p: _dist3d(bp2, p))
+                    moved_st = False
+                    for gp in cands_g[:4]:
+                        if not await self._is_dry_surface_block(ctx, gp):
+                            continue
+                        await self._substep(ctx, 'navigate_1321', {
+                            'position': {'x': int(gp['x']), 'y': int(gp['y']) + 1, 'z': int(gp['z'])},
+                            'allow_partial': True, 'timeout': 4000,
+                        }, record_step=False)
+                        await self._refresh_obs(ctx)
+                        now_g = ctx.obs.get('position') or bp2
+                        if _dist3d(bp2, now_g) >= 2.5:
+                            moved_st = True
+                            await self._quarry_for_stone(ctx, target_cobble)
+                            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
+                                for h_st in ('north', 'east', 'south', 'west'):
+                                    ok_s2, _, _ = await self._substep(ctx, 'dig_staircase', {'direction': h_st, 'steps': 8}, record_step=False)
+                                    await self._refresh_obs(ctx)
+                                    if ok_s2 or int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                                        break
+                            break
+                    if moved_st or int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                        break
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+                # Controlled 2x1 shallow vertical shaft directly into solid cliff/ridge beneath feet (safe: verifies solid non-liquid below before every cut!)
+                bp3 = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                sx, sy, sz = int(math.floor(float(bp3.get('x', 0)))), int(math.floor(float(bp3.get('y', 64)))), int(math.floor(float(bp3.get('z', 0))))
+                if sy >= 65:
+                    hz_st = {'water', 'lava', 'flowing_water', 'flowing_lava', 'air', 'cave_air', 'void_air'}
+                    for depth in range(1, 7):
+                        if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                            break
+                        ty = sy - depth
+                        ok_b1, inf_b1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': sx, 'y': ty - 1, 'z': sz}}, record_step=False)
+                        nb1 = str(inf_b1.get('name', '')) if (ok_b1 and isinstance(inf_b1, dict)) else ''
+                        if not nb1 or nb1 in hz_st:
+                            break
+                        d_ok_v, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': sx, 'y': ty, 'z': sz}, 'collect': True})
+                        await self._refresh_obs(ctx)
+                        if not d_ok_v:
+                            break
+                    # Once 3-6 blocks inside solid rock, dig_staircase/tunnel works cleanly
+                    if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
+                        for h_st2 in ('north', 'east', 'south', 'west'):
+                            ok_t2, _, _ = await self._substep(ctx, 'dig_tunnel', {'direction': h_st2, 'steps': 4}, record_step=False)
+                            await self._refresh_obs(ctx)
+                            if ok_t2 and int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                                break
             if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
                 rem = target_cobble - int(ctx.inventory().get('cobblestone', 0))
                 await self._substep(ctx, 'collect_blocks', {'block': 'stone', 'count': max(1, min(rem, 16)), 'radius': 20})
@@ -3134,12 +3228,19 @@ class HybridSkillExecutor:
                     await self._escape_water_to_dry_ground(ctx)
                     blocked_landings.append((float(cur.get('x', 0)), float(cur.get('z', 0))))
                     moved = False
-                    # world-01 fix: when surface/riverbank mine_iron hits unsafe_route (deep water), actively seek dry high ground (y>=63) first!
-                    if code == 'unsafe_route' and cur_y >= 48:
-                        for dry_blk in ('grass_block', 'stone', 'dirt'):
+                    # Surface/mountain relocation (w01 riverbank unsafe_route + w07 Y=135 mountain peak route_blocked!):
+                    if code in ('unsafe_route', 'route_blocked') and cur_y >= 48:
+                        dry_blocks = ('stone', 'grass_block', 'dirt', 'snow_block', 'gravel') if cur_y >= 85 else ('grass_block', 'stone', 'dirt')
+                        for dry_blk in dry_blocks:
                             f_ok, dry_cands, _ = await self._substep(ctx, 'find_blocks', {'block': dry_blk, 'radius': 32, 'limit': 24}, record_step=False)
                             if not (f_ok and isinstance(dry_cands, list)):
                                 continue
+                            # On high narrow peaks (Y>=85 like w07 Y=135), prefer LOWER solid ground off the ridge!
+                            if cur_y >= 85:
+                                dry_cands = sorted(
+                                    dry_cands,
+                                    key=lambda dc: (float((dc.get('position') or {}).get('y', cur_y)) if isinstance(dc, dict) else cur_y),
+                                )
                             for dc in dry_cands:
                                 dp = dc.get('position') if isinstance(dc, dict) else None
                                 if not isinstance(dp, dict) or float(dp.get('y', 0)) < 63.0:

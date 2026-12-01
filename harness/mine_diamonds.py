@@ -143,7 +143,16 @@ async def mine_diamonds_step(game, args):
                     ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False,
                 )
             except HarnessError as error:
-                if error.code == 'route_blocked' and descending:
+                if error.code == 'route_blocked' and not descending and avoid_cells:
+                    # Dead-end cavern turnaround (prevents v13.9 w07 stagnant_descent while keeping primary allow_revisit=False!)
+                    try:
+                        active_dir, receipt = await cut_section(
+                            game, active_dir, False, n,
+                            ores=DIAMOND_ORES, avoid_cells=set(), allow_revisit=True,
+                        )
+                    except HarnessError:
+                        raise error
+                elif error.code == 'route_blocked' and descending:
                     # Hazard/aquifer below all 4 descending headings: bypass horizontally into UNVISITED rock only (never ping-pong!).
                     bypass_streak += 1
                     if bypass_streak > 3:
