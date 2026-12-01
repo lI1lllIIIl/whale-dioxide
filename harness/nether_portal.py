@@ -1798,7 +1798,7 @@ class NetherPortalBuilder:
                     queue.append(p)
             comp.sort(key=lambda pt: _dist3(cur, pt))
             clusters.append(comp)
-        clusters.sort(key=lambda c: (0 if len(c) >= min_sources else 1, -len(c), _dist3(cur, c[0])))
+        clusters.sort(key=lambda c: (0 if len(c) >= min_sources else 1, _dist3(cur, c[0]), -len(c)))
         best = clusters[0]
         if len(best) < min_sources and len(sources) < min_sources:
             return []
@@ -2087,6 +2087,19 @@ class NetherPortalBuilder:
 
         if await self._inspect(target) != 'obsidian':
             return False, f'obsidian_not_formed_at_{target}'
+
+        # Step safely back down the stair ramp from high perches (>=3 blocks above floor) to prevent 1-HP fall damage!
+        floor_y = layout['origin'][1]
+        if stand_pos[1] >= floor_y + 3:
+            for h in range(stand_pos[1] - 1, floor_y, -1):
+                step_offset = stand_pos[1] - h
+                step_pos = (stand_pos[0] + v[0] * step_offset, h + 1, stand_pos[2] + v[2] * step_offset)
+                await self.ex._substep(
+                    self.ctx,
+                    'navigate_1321',
+                    {'position': _pt(*step_pos), 'range': 0.8, 'timeout': 6000},
+                    record_step=False,
+                )
         return True, None
 
     async def _build_portal_bucket_cast(
