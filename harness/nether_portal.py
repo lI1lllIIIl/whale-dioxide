@@ -1819,7 +1819,7 @@ class NetherPortalBuilder:
             else:
                 u = (1, 0, 0)
                 v = (0, 0, -dz)
-            for offs in range(5, 16):
+            for offs in (*range(9, 17), *range(6, 9)):
                 for dy in (0, 1, -1):
                     origin = (lx + dx * offs, ly + dy, lz + dz * offs)
                     layout = compute_portal_layout(origin, u, v)
@@ -1907,6 +1907,22 @@ class NetherPortalBuilder:
                 'interact_with_item',
                 {'position': _pt(*lpos), 'item': 'bucket'},
             )
+            await self.ex._refresh_obs(self.ctx)
+            used_sources.add(lpos)
+            if int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
+                return True
+        # Second pass: refresh live still lava scan in case first cluster partially solidified
+        refreshed2 = await self._find_still_lava_pool(radius=48, min_sources=1)
+        for pt in refreshed2:
+            if pt not in lava_pool:
+                lava_pool.append(pt)
+        fresh2 = [pt for pt in lava_pool if pt not in used_sources]
+        fresh2.sort(key=lambda pt: _dist3(cur, pt))
+        for lpos in fresh2[:6]:
+            if await self._inspect(lpos) != 'lava':
+                used_sources.add(lpos)
+                continue
+            await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*lpos), 'item': 'bucket'})
             await self.ex._refresh_obs(self.ctx)
             used_sources.add(lpos)
             if int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
