@@ -938,7 +938,7 @@ async def _run(options, payload, runtime, handoffs):
                         break
                     if mode == Mode.TASK and call['function']['name'] == 'skill_build_nether_portal':
                         lf_chk = _build_live_ground_truth(state)
-                        inv_chk = (state.latest_observation.inventory if state.latest_observation else None) or {}
+                        inv_chk = state.get('inventory') if isinstance(state, dict) and isinstance(state.get('inventory'), dict) else {}
                         total_b_chk = int(inv_chk.get('bucket', 0)) + int(inv_chk.get('water_bucket', 0)) + int(inv_chk.get('lava_bucket', 0))
                         has_bucket_kit = (
                             (total_b_chk >= 2 or (total_b_chk >= 1 and int(inv_chk.get('iron_ingot', 0)) >= 3))

@@ -173,6 +173,8 @@ class V143AltoClefDualPortalTests(unittest.IsolatedAsyncioTestCase):
         runner_src = Path('harness/runner.py').read_text(encoding='utf-8')
         self.assertIn('has_bucket_kit', runner_src)
         self.assertIn('and not has_bucket_kit', runner_src)
+        self.assertNotIn('state.latest_observation', runner_src)
+        self.assertIn("state.get('inventory')", runner_src)
 
 
 if __name__ == '__main__':
