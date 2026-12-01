@@ -1815,11 +1815,11 @@ class NetherPortalBuilder:
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             if dx != 0:
                 u = (0, 0, 1)
-                v = (dx, 0, 0)
+                v = (-dx, 0, 0)
             else:
                 u = (1, 0, 0)
-                v = (0, 0, dz)
-            for offs in range(3, 14):
+                v = (0, 0, -dz)
+            for offs in range(5, 16):
                 for dy in (0, 1, -1):
                     origin = (lx + dx * offs, ly + dy, lz + dz * offs)
                     layout = compute_portal_layout(origin, u, v)
@@ -1975,6 +1975,12 @@ class NetherPortalBuilder:
         if int(self.ctx.inventory().get('lava_bucket', 0)) <= 0:
             if not await self._scoop_lava_from_pool(lava_pool, used_sources):
                 return False, 'lava_scoop_failed'
+            await self.ex._substep(
+                self.ctx,
+                'navigate_1321',
+                {'position': _pt(*layout['stand_cells'][0]), 'range': 2.0, 'timeout': 15000},
+                record_step=False,
+            )
         if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
             return False, 'lost_water_bucket'
 
