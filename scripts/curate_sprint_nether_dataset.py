@@ -216,7 +216,7 @@ def extract_world_examples(world_dir: Path) -> tuple[dict, list[dict], list[dict
                     continue
             # Check subsequent execution outcome in this task episode
             ep_skill_ok = None
-            for nxt in events[idx + 1: idx + 80]:
+            for nxt in events[idx + 1:]:
                 nt = nxt.get('type') or nxt.get('kind')
                 nd = nxt.get('data') or {}
                 if nt == 'harness_model_response' and nd.get('mode') == 'thinking':
@@ -253,7 +253,7 @@ def extract_world_examples(world_dir: Path) -> tuple[dict, list[dict], list[dict
                 continue
             # Verify this exact skill call succeeded!
             call_ok = False
-            for nxt in events[idx + 1: idx + 25]:
+            for nxt in events[idx + 1:]:
                 nt = nxt.get('type') or nxt.get('kind')
                 nd = nxt.get('data') or {}
                 if nt == 'harness_model_request' and nd.get('mode') == 'task':
@@ -300,7 +300,7 @@ def balance_rows(
 ) -> tuple[list[dict], dict]:
     """Enforce anti-forgetting & anti-impatience ratio balance without blind duplication."""
     rng = random.Random(seed)
-    early = [r for r in rows if r['bucket'] == 'early_mid']
+    early = [r for r in rows if r['bucket'] == 'early_mid' and r['provenance'] != 'preportal_ckpt']
     portal_fresh = [r for r in rows if r['bucket'] == 'portal_nether' and r['provenance'] != 'preportal_ckpt']
     portal_ckpt = [r for r in rows if r['bucket'] == 'portal_nether' and r['provenance'] == 'preportal_ckpt']
 
