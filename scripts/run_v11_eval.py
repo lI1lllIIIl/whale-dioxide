@@ -106,7 +106,35 @@ def verify_native_tick_probe(run_dir: Path):
             stop(server)
 
 
-def run_worker(run_dir: Path, idx: int, seed: int, slot: int, minutes: int, prefix: str, difficulty: str):
+_MILESTONE_PATTERNS = (
+    ("Isn't It Iron Pick", 'iron_ready'),
+    ('Cover Me with Diamonds', 'diamond_ready'),
+    ('Ice Bucket Challenge', 'obsidian_ready'),
+    ('We Need to Go Deeper', 'nether_entered'),
+)
+
+
+def _snapshot_world_safe(proc, srv_world: Path, out_dir: Path, meta: dict):
+    try:
+        if proc.stdin and proc.poll() is None:
+            proc.stdin.write('save-all flush\n')
+            proc.stdin.flush()
+            time.sleep(1.2)
+        dst_world = out_dir / 'world'
+        if dst_world.exists():
+            shutil.rmtree(dst_world, ignore_errors=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(srv_world, dst_world, ignore=shutil.ignore_patterns('session.lock'))
+        save_json(out_dir / 'meta.json', meta)
+        print(f'[MILESTONE-CKPT] Saved {out_dir.name}', flush=True)
+    except Exception as exc:
+        print(f'[MILESTONE-CKPT] Snapshot warning ({out_dir.name}): {exc!r}', flush=True)
+
+
+def run_worker(
+    run_dir: Path, idx: int, seed: int, slot: int, minutes: int, prefix: str, difficulty: str,
+    *, milestones_dir: Path | None = None,
+):
     tag = f'world-{idx + 1:02d}'
     mc_port = 25950 + slot
     username = f'{prefix}_{idx + 1}'
@@ -153,6 +181,8 @@ def run_worker(run_dir: Path, idx: int, seed: int, slot: int, minutes: int, pref
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
 
+    saved_milestones: set[str] = set()
+
     def watch():
         with (srv / 'console.log').open('w') as logf:
             for line in proc.stdout:
@@ -160,6 +190,21 @@ def run_worker(run_dir: Path, idx: int, seed: int, slot: int, minutes: int, pref
                 logf.flush()
                 if 'Done (' in line:
                     ready.set()
+                if milestones_dir is not None and username in line and 'advancement' in line:
+                    for needle, ms_name in _MILESTONE_PATTERNS:
+                        if needle in line and ms_name not in saved_milestones:
+                            saved_milestones.add(ms_name)
+                            snap_dir = milestones_dir / f'{prefix}_seed{seed}_{ms_name}'
+                            meta = {
+                                'seed': seed, 'tag': tag, 'username': username,
+                                'milestone': ms_name, 'advancement': needle,
+                                'run_dir': str(run_dir), 'saved_utc': time.time(),
+                            }
+                            threading.Thread(
+                                target=_snapshot_world_safe,
+                                args=(proc, srv / 'world', snap_dir, meta),
+                                daemon=True,
+                            ).start()
 
     threading.Thread(target=watch, daemon=True).start()
     started = time.monotonic()
@@ -212,8 +257,12 @@ def main():
         ap.add_argument('--minutes', type=int, required=True)
         ap.add_argument('--prefix', default='AIMCv11')
         ap.add_argument('--difficulty', default='normal')
+        ap.add_argument('--save-milestones-dir', type=Path, default=None)
         wa = ap.parse_args()
-        run_worker(wa.run_dir.resolve(), wa.idx, wa.seed, wa.slot, wa.minutes, wa.prefix, wa.difficulty)
+        run_worker(
+            wa.run_dir.resolve(), wa.idx, wa.seed, wa.slot, wa.minutes, wa.prefix, wa.difficulty,
+            milestones_dir=wa.save_milestones_dir.resolve() if wa.save_milestones_dir else None,
+        )
         return
 
     ap = argparse.ArgumentParser()
@@ -226,6 +275,7 @@ def main():
     ap.add_argument('--prefix', default='AIMCv11')
     ap.add_argument('--difficulty', default='normal')
     ap.add_argument('--smoke-probe', action='store_true', help='Run /ticks/start probe before worlds')
+    ap.add_argument('--save-milestones-dir', type=Path, default=None, help='Auto-snapshot natural survival milestone checkpoints')
     args = ap.parse_args()
 
     assert 1 <= args.concurrency <= 4, 'Single GPU max 4 concurrent worlds!'
@@ -295,6 +345,7 @@ def main():
                         '--run-dir', str(run_dir), '--idx', str(idx), '--seed', str(seed),
                         '--slot', str(slot), '--minutes', str(args.minutes),
                         '--prefix', args.prefix, '--difficulty', args.difficulty,
+                        *(['--save-milestones-dir', str(args.save_milestones_dir.resolve())] if args.save_milestones_dir else []),
                     ],
                     stdout=logf, stderr=subprocess.STDOUT, cwd=ROOT,
                 )

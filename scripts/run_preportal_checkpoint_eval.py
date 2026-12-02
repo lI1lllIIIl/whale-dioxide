@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path('/workspace/aimc-v9')
+ROOT = Path(__file__).resolve().parents[1]
 HOST = Path('/workspace/aimc')
 sys.path.insert(0, str(ROOT))
 
@@ -78,6 +78,7 @@ def provision_preportal_gear(proc, username: str, with_water_bucket: bool):
         f'give {username} minecraft:cooked_beef 12',
         f'give {username} minecraft:torch 16',
         f'give {username} minecraft:shield 1',
+        f'give {username} minecraft:flint_and_steel 1',
         f'advancement grant {username} only minecraft:story/root',
         f'advancement grant {username} only minecraft:story/mine_stone',
         f'advancement grant {username} only minecraft:story/upgrade_tools',

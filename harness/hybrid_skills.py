@@ -447,18 +447,24 @@ class HybridSkillExecutor:
                 ctx.obs = {**ctx.obs, 'inventory': dict(result['inventory'])}
             elif tool_name == 'navigate' and isinstance(result, dict) and isinstance(result.get('position'), dict):
                 ctx.obs = {**ctx.obs, 'position': dict(result['position'])}
-            elif tool_name in ('dig_block', 'place_block', 'place_nearby') and getattr(self, '_section_cache', None) is not None:
-                p_inv = None
-                if isinstance(result, dict) and isinstance(result.get('position'), dict):
-                    p_inv = result['position']
-                elif isinstance(args, dict) and isinstance(args.get('position'), dict):
-                    p_inv = args['position']
-                elif isinstance(args, dict) and isinstance(args.get('reference_position'), dict):
-                    p_inv = args['reference_position']
-                if isinstance(p_inv, dict) and {'x', 'y', 'z'} <= set(p_inv):
-                    self._section_cache.invalidate(p_inv['x'], p_inv['y'], p_inv['z'])
-                else:
+            elif tool_name in (
+                'dig_block', 'place_block', 'place_nearby', 'interact_with_item', 'use_item',
+                'dig_staircase', 'dig_tunnel', 'collect_blocks', 'mine_iron', 'mine_diamonds_step',
+            ) and getattr(self, '_section_cache', None) is not None:
+                if tool_name in ('dig_staircase', 'dig_tunnel', 'collect_blocks', 'mine_iron', 'mine_diamonds_step'):
                     self._section_cache.clear()
+                else:
+                    p_inv = None
+                    if isinstance(result, dict) and isinstance(result.get('position'), dict):
+                        p_inv = result['position']
+                    elif isinstance(args, dict) and isinstance(args.get('position'), dict):
+                        p_inv = args['position']
+                    elif isinstance(args, dict) and isinstance(args.get('reference_position'), dict):
+                        p_inv = args['reference_position']
+                    if isinstance(p_inv, dict) and {'x', 'y', 'z'} <= set(p_inv):
+                        self._section_cache.invalidate(p_inv['x'], p_inv['y'], p_inv['z'])
+                    else:
+                        self._section_cache.clear()
             if record_step:
                 ctx.steps.append({'tool': tool_name, 'ok': True})
         else:
@@ -1918,9 +1924,78 @@ class HybridSkillExecutor:
                         break
             if unsafe:
                 continue
-            d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': cx, 'y': cy, 'z': cz}, 'collect': False})
+            inv_p = ctx.inventory()
+            held_p = ctx.obs.get('held_item')
+            pit_tool = 'hand' if bname in ('dirt', 'grass_block') else next(
+                (p for p in ('wooden_pickaxe', 'stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe') if int(inv_p.get(p, 0)) > 0 or held_p == p),
+                None,
+            )
+            dig_arg = {'position': {'x': cx, 'y': cy, 'z': cz}, 'collect': False, **({'tool': pit_tool} if pit_tool else {})}
+            d_ok, _, _ = await self._substep(ctx, 'dig_block', dig_arg)
             await self._refresh_obs(ctx)
             if d_ok:
+                return {'x': cx, 'y': cy, 'z': cz}
+
+        # Pass 2: Narrow 1x2 staircase / tunnel fallback (fixes eval-081afa1 w04 stuck at Y=50 holding lava_bucket!).
+        # Carve a 1-block side wall niche at (px+dx, py, pz+dz), then dig a contained 1x1 pit at (px+dx, py-1, pz+dz).
+        inv_p2 = ctx.inventory()
+        held_p2 = ctx.obs.get('held_item')
+        has_any_pick = next(
+            (p for p in ('wooden_pickaxe', 'stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe') if int(inv_p2.get(p, 0)) > 0 or held_p2 == p),
+            None,
+        )
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            cx, cy, cz = px + dx, py - 1, pz + dz
+            if avoid_pos is not None:
+                ax, ay, az = float(avoid_pos.get('x', 0)), float(avoid_pos.get('y', cy)), float(avoid_pos.get('z', 0))
+                if math.hypot(cx - ax, cz - az) < min_avoid_dist and abs(cy - ay) <= 3.0:
+                    continue
+            ok_w, w_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx, 'y': cy + 1, 'z': cz}}, record_step=False)
+            wname = str((w_res or {}).get('name') or (w_res or {}).get('block') or '') if (ok_w and isinstance(w_res, dict)) else ''
+            if wname not in solid_non_gravity and wname not in ('air', 'cave_air', 'void_air', 'short_grass', 'snow'):
+                continue
+            ok_b, b_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx, 'y': cy, 'z': cz}}, record_step=False)
+            bname2 = str((b_res or {}).get('name') or (b_res or {}).get('block') or '') if (ok_b and isinstance(b_res, dict)) else ''
+            if bname2 not in solid_non_gravity:
+                continue
+            if (wname in solid_non_gravity and wname not in ('dirt', 'grass_block')) or (bname2 not in ('dirt', 'grass_block')):
+                if not has_any_pick:
+                    continue
+            # Check above niche is not falling gravel/sand/liquid, and all 5 pit walls/bottom are solid non-liquid!
+            ok_top, top_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx, 'y': cy + 2, 'z': cz}}, record_step=False)
+            tname = str((top_res or {}).get('name') or '') if (ok_top and isinstance(top_res, dict)) else ''
+            if tname in liquids or tname in ('gravel', 'sand', 'red_sand'):
+                continue
+            unsafe2 = False
+            for ndx, ndy, ndz in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
+                ok_n, n_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx + ndx, 'y': cy + ndy, 'z': cz + ndz}}, record_step=False)
+                nname = str((n_res or {}).get('name') or '') if (ok_n and isinstance(n_res, dict)) else ''
+                if nname in liquids or nname in ('air', 'cave_air', 'void_air', 'unknown', ''):
+                    unsafe2 = True
+                    break
+            if not unsafe2 and wname in solid_non_gravity:
+                for ndx, ndz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    ok_nw, nw_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx + ndx, 'y': cy + 1, 'z': cz + ndz}}, record_step=False)
+                    nwname = str((nw_res or {}).get('name') or '') if (ok_nw and isinstance(nw_res, dict)) else ''
+                    if nwname in liquids:
+                        unsafe2 = True
+                        break
+            if unsafe2:
+                continue
+            if wname in solid_non_gravity:
+                w_tool = 'hand' if wname in ('dirt', 'grass_block') else has_any_pick
+                w_ok, _, _ = await self._substep(
+                    ctx, 'dig_block', {'position': {'x': cx, 'y': cy + 1, 'z': cz}, 'collect': False, **({'tool': w_tool} if w_tool else {})}
+                )
+                await self._refresh_obs(ctx)
+                if not w_ok:
+                    continue
+            p_tool2 = 'hand' if bname2 in ('dirt', 'grass_block') else has_any_pick
+            d_ok2, _, _ = await self._substep(
+                ctx, 'dig_block', {'position': {'x': cx, 'y': cy, 'z': cz}, 'collect': False, **({'tool': p_tool2} if p_tool2 else {})}
+            )
+            await self._refresh_obs(ctx)
+            if d_ok2:
                 return {'x': cx, 'y': cy, 'z': cz}
         return None
 
@@ -2012,7 +2087,7 @@ class HybridSkillExecutor:
 
         hot_done = self._hot_stuff_done(ctx)
         cur_y_b = float((ctx.obs.get('position') or {}).get('y', 64))
-        max_water_dy = 28.0 if cur_y_b >= 44.0 else 6.0
+        max_water_dy = 28.0 if cur_y_b >= 44.0 else 12.0
         lava_sources = await self._find_liquid_sources(ctx, 'lava', radius=radius_lava, max_dy=4.0) if (not hot_done and (empty_b > 0 or water_b > 0)) else []
         water_sources = await self._find_liquid_sources(ctx, 'water', radius=radius_water, max_dy=max_water_dy) if (empty_b > 0 or lava_b > 0) else []
 
@@ -3198,9 +3273,9 @@ class HybridSkillExecutor:
             wood_budget = _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4
             if int(ctx.inventory().get('crafting_table', 0)) <= 0:
                 await self._reclaim_nearby_crafting_table(ctx)
-            for _ in range(2):
+            for _ in range(3):
                 wood_budget = _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4
-                if wood_budget >= 28:
+                if wood_budget >= 36:
                     break
                 if not await self._harvest_nearby_log(ctx):
                     break
@@ -4232,14 +4307,23 @@ class HybridSkillExecutor:
                 int(ctx.inventory().get('crafting_table', 0)) > 0
                 or _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 >= 4
             )
-            stick_equiv = (
-                int(ctx.inventory().get('stick', 0))
-                + _count_matching(ctx.inventory(), PLANK_TYPES) * 2
-                + _count_matching(ctx.inventory(), WOOD_LOGS) * 8
-            )
-            want_stone_picks = 2 if stick_equiv >= 12 else 1
+            # Reserve sticks strictly for diamond_pickaxe (fixes eval-081afa1 w01 need_sticks_for_diamond_pickaxe with 3 diamonds!):
+            # Never burn our last 2..4 sticks on extra stone_pickaxe when diamond_pickaxe is still needed!
+            need_dpick_now = want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+            reserve_sticks = 4 if need_dpick_now else 2
+            def _cur_stick_equiv():
+                inv_se = ctx.inventory()
+                return (
+                    int(inv_se.get('stick', 0))
+                    + _count_matching(inv_se, PLANK_TYPES) * 2
+                    + _count_matching(inv_se, WOOD_LOGS) * 8
+                )
+            se0 = _cur_stick_equiv()
+            want_stone_picks = 2 if se0 >= reserve_sticks + 8 else (1 if se0 >= reserve_sticks + 2 else 0)
             for _ in range(2):
                 if _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') >= want_stone_picks:
+                    break
+                if _cur_stick_equiv() < reserve_sticks + 2:
                     break
                 if _stone_material_count(ctx.inventory()) < 3 or not can_craft_table:
                     break
@@ -4247,7 +4331,7 @@ class HybridSkillExecutor:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                         await self._safe_craft(ctx, 'stick', 4)
-                if int(ctx.inventory().get('stick', 0)) >= 2:
+                if int(ctx.inventory().get('stick', 0)) >= 2 and _cur_stick_equiv() >= reserve_sticks + 2:
                     c_sp, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
                     await self._refresh_obs(ctx)
                     await self._reclaim_nearby_crafting_table(ctx)
@@ -4303,6 +4387,16 @@ class HybridSkillExecutor:
                         if span_x <= 6.0 and span_z <= 6.0 and int(ctx.inventory().get('diamond', 0)) <= initial_diamonds:
                             stagnant_windows += 1
                             cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
+                            # If trapped below Y=-55 global lava sea (eval-081afa1 w02!), climb 3 blocks above lava sea FIRST!
+                            if py_after <= -55.0:
+                                from .nether_portal import NetherPortalBuilder
+                                climber_d = NetherPortalBuilder(self, ctx)
+                                climbed_d = await climber_d._ascend_staircase_steps(cur_dir, steps=3)
+                                await self._refresh_obs(ctx)
+                                if climbed_d >= 2:
+                                    stagnant_windows = 0
+                                    recent_seg_positions.clear()
+                                    continue
                             await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 4}, record_step=False)
                             await self._refresh_obs(ctx)
                             if stagnant_windows >= 2:

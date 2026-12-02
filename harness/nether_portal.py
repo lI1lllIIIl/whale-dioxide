@@ -197,7 +197,12 @@ class NetherPortalBuilder:
             return {**payload, 'tool': tool}
         return payload
 
-    async def _inspect(self, pos: tuple[int, int, int]) -> str:
+    async def _inspect(self, pos: tuple[int, int, int], *, allow_occluded: bool = False) -> str:
+        section_cache = getattr(self.ex, '_section_cache', None)
+        if section_cache is not None:
+            cached = await section_cache.block_at(pos[0], pos[1], pos[2])
+            if cached is not None and (cached != 'occluded' or allow_occluded):
+                return cached
         ok, res, _ = await self.ex._substep(self.ctx, 'inspect_block', {'position': _pt(*pos)}, record_step=False)
         if ok and isinstance(res, dict):
             return str(res.get('name') or 'air')
@@ -211,7 +216,7 @@ class NetherPortalBuilder:
         for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)):
             if allow_water_above and (dx, dy, dz) == (0, 1, 0):
                 continue
-            nb = await self._inspect((pos[0] + dx, pos[1] + dy, pos[2] + dz))
+            nb = await self._inspect((pos[0] + dx, pos[1] + dy, pos[2] + dz), allow_occluded=True)
             if nb in LIQUID_BLOCKS:
                 return False
         return True
@@ -590,16 +595,18 @@ class NetherPortalBuilder:
         if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
             return True
 
-        # Ascend staircase bursts toward aquifer (Y=44 at night) or surface rivers/oceans (Y=60 by day).
+        # Ascend staircase bursts toward surface rivers/oceans (Y=64) checking for underground aquifers along the way!
+        # 16 bursts * 8 steps = 128 blocks -> reaches surface from Y=-54 in a SINGLE call (fixes eval-081afa1 w03/w04!).
+        # Only cap at Y=44 at night if injured (health < 12); healthy armored bots break through to surface river water!
         heading_idx = 0
-        for _ in range(10):
+        for _ in range(16):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
+            hp_wb = float(self.ctx.obs.get('health', 20))
             is_day_wb = (self.ctx.obs.get('time') or {}).get('is_day')
             if is_day_wb is None:
                 is_day_wb = self.ctx.obs.get('is_day', True)
-            if cur_y >= (60.0 if bool(is_day_wb) else 44.0):
-                break
-            if not bool(is_day_wb) and cur_y >= 44.0:
+            ceil_y = 44.0 if (not bool(is_day_wb) and hp_wb < 12.0) else 64.0
+            if cur_y >= ceil_y:
                 break
             climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
             if climbed < 3:
@@ -613,12 +620,13 @@ class NetherPortalBuilder:
                     await self._relocate_for_descent(last_err_msg='water aquifer after ascend scoop', attempt=0)
                 return True
 
-        # Night aquifer horizontal probe at Y<=44: scan 4 headings horizontally for underground lakes without exposing to surface night!
+        # Injured night aquifer horizontal probe at Y<56: scan horizontally only if we stopped low due to low HP.
         cur_y_after = float((self.ctx.obs.get('position') or {}).get('y', 64))
+        hp_after = float(self.ctx.obs.get('health', 20))
         is_day_after = (self.ctx.obs.get('time') or {}).get('is_day')
         if is_day_after is None:
             is_day_after = self.ctx.obs.get('is_day', True)
-        if not bool(is_day_after) and cur_y_after < 56.0:
+        if not bool(is_day_after) and hp_after < 12.0 and cur_y_after < 56.0:
             cur_p = self.ctx.obs.get('position') or {'x': 0, 'y': cur_y_after, 'z': 0}
             for dx, dz in ((16, 0), (0, 16), (-16, 0), (0, -16)):
                 await self.ex._stepwise_move(self.ctx, {'x': int(round(float(cur_p['x']) + dx)), 'z': int(round(float(cur_p['z']) + dz))}, max_hop=10.0)
@@ -1604,7 +1612,7 @@ class NetherPortalBuilder:
             if name not in AIR_BLOCKS and name not in NON_SOLID_BLOCKS:
                 if not await self._is_safe_to_dig(sc):
                     return False, 'unsafe_standing_carve'
-                await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*sc), 'collect': False})
+                await self.ex._substep(self.ctx, 'dig_block', self._with_dig_tool({'position': _pt(*sc), 'collect': False}, name))
 
         await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_target), 'range': 0.7, 'timeout': 10000}, record_step=False)
         await self.ex._refresh_obs(self.ctx)
@@ -1629,14 +1637,14 @@ class NetherPortalBuilder:
                 continue
             if not await self._is_safe_to_dig(cell):
                 return False, f'unsafe_frame_carve_at_{cell}'
-            await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*cell), 'collect': False})
+            await self.ex._substep(self.ctx, 'dig_block', self._with_dig_tool({'position': _pt(*cell), 'collect': False}, name))
 
         # Ensure BOTH bottom corners (u=0,y=0 and u=3,y=0) are solid 鈥?clear grass/snow/non-solid blocks too before placing scaffold!
         for bc in layout['bottom_corners']:
             bc_name = await self._inspect(bc)
             if bc_name in NON_SOLID_BLOCKS:
                 if bc_name not in AIR_BLOCKS:
-                    await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*bc), 'collect': False})
+                    await self.ex._substep(self.ctx, 'dig_block', self._with_dig_tool({'position': _pt(*bc), 'collect': False}, bc_name))
                 placed_bc = await self._place_at(scaffold_item, bc, ref=(bc[0], bc[1] - 1, bc[2]))
                 if not placed_bc and await self._inspect(bc) in NON_SOLID_BLOCKS:
                     return False, f'bottom_corner_place_failed_at_{bc}'
