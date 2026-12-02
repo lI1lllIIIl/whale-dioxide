@@ -3984,12 +3984,20 @@ class HybridSkillExecutor:
             await self._try_scoop_water_bucket(ctx, radius=48)
             await self._refresh_obs(ctx)
         await self._maintain_and_place_torch(ctx, min_spacing=9)
-        # Keep >= 2 sticks reserved before descending to Y=-54 so diamond_pickaxe never starves for sticks (world-05!).
-        if int(ctx.inventory().get('stick', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 >= 2:
-            await self._ensure_planks(ctx, 4)
-            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+        # Keep >= 8 sticks reserved before descending to Y=-54 (while preserving >=4 planks if crafting_table==0)
+        # so stone_pickaxe + torches + diamond_pickaxe never starve for sticks (fixes seed20269303 need_sticks_for_diamond_pickaxe!).
+        need_ct_planks = 4 if int(ctx.inventory().get('crafting_table', 0)) <= 0 else 0
+        for _ in range(2):
+            if int(ctx.inventory().get('stick', 0)) >= 8:
+                break
+            if _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 < need_ct_planks + 2:
+                break
+            await self._ensure_planks(ctx, need_ct_planks + 2)
+            if _count_matching(ctx.inventory(), PLANK_TYPES) >= need_ct_planks + 2:
                 await self._safe_craft(ctx, 'stick', 4)
                 await self._refresh_obs(ctx)
+            else:
+                break
         await self._reclaim_nearby_crafting_table(ctx, max_dist=20.0, max_dy=5.0)
         if int(ctx.inventory().get('crafting_table', 0)) <= 0:
             await self._ensure_planks(ctx, 4)
