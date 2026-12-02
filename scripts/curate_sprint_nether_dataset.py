@@ -15,6 +15,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import random
 import re
 import sys
@@ -311,41 +312,55 @@ def balance_rows(
     if not early and not portal_fresh and not portal_ckpt:
         return [], {'total': 0, 'early_ratio': 0.0, 'portal_ratio': 0.0, 'preportal_ckpt_ratio': 0.0}
 
+    # Sort portal_ckpt so portal_build (actual skill_build_nether_portal wins) is ALWAYS prioritized over nether_post!
+    portal_ckpt.sort(key=lambda r: (0 if r.get('phase') == 'portal_build' else 1, 0 if r.get('entered_nether') else 1))
+
     # Priority 1: keep all genuine early-mid examples; allocate portal budget up to (1 - target_early_ratio) / target_early_ratio
     if early:
         target_portal_n = max(1, int(round(len(early) * (1.0 - target_early_ratio) / target_early_ratio)))
-        # Strictly cap preportal_ckpt <= max_preportal_ckpt_ratio of total!
-        max_ckpt_n = int((len(early) + len(portal_fresh)) * max_preportal_ckpt_ratio / max(1e-6, 1.0 - max_preportal_ckpt_ratio))
-        sel_portal = list(portal_fresh)
+        sel_portal_fresh = list(portal_fresh)
         # Mild bounded oversampling (<= max_portal_oversample) ONLY for genuine fresh_seed / natural_ckpt portal wins
-        if portal_fresh and len(sel_portal) < target_portal_n:
+        if portal_fresh and len(sel_portal_fresh) < target_portal_n:
             reps = 1
-            while len(sel_portal) < target_portal_n and reps < max_portal_oversample:
+            while len(sel_portal_fresh) < target_portal_n and reps < max_portal_oversample:
                 for item in portal_fresh:
-                    if len(sel_portal) >= target_portal_n:
+                    if len(sel_portal_fresh) >= target_portal_n:
                         break
                     copy_item = dict(item)
                     copy_item['decision_id'] = f"{item['decision_id']}__rep{reps}"
-                    sel_portal.append(copy_item)
+                    sel_portal_fresh.append(copy_item)
                 reps += 1
-        need_from_ckpt = min(len(portal_ckpt), max(0, target_portal_n - len(sel_portal)), max_ckpt_n)
-        sel_portal.extend(portal_ckpt[:need_from_ckpt])
-        # If portal pool is still smaller than target_portal_n, optionally trim oversized early pool ONLY if portal > 0
-        # so early_ratio stays within [target_early_ratio, 0.85] (never diluting portal signal to 0.5%!)
+        # Strictly cap preportal_ckpt <= max_preportal_ckpt_ratio of total!
+        max_ckpt_n = int((len(early) + len(sel_portal_fresh)) * max_preportal_ckpt_ratio / max(1e-6, 1.0 - max_preportal_ckpt_ratio))
+        need_from_ckpt = min(len(portal_ckpt), max(0, target_portal_n - len(sel_portal_fresh)), max_ckpt_n)
+        sel_portal_ckpt = list(portal_ckpt[:need_from_ckpt])
+        sel_portal = sel_portal_fresh + sel_portal_ckpt
+        # If portal pool is still smaller than target_portal_n, trim oversized early pool ONLY while strictly preserving
+        # preportal_ckpt_ratio <= max_preportal_ckpt_ratio!
         sel_early = list(early)
         if sel_portal and len(sel_early) > int(len(sel_portal) * 0.85 / 0.15):
-            cap_early = max(len(sel_portal) * 3, int(round(len(sel_portal) * target_early_ratio / (1.0 - target_early_ratio))))
-            # Stratified cap across early phases so wood_stone, iron_age, diamond_boots, diamond_pickaxe all stay balanced!
-            by_phase = collections.defaultdict(list)
-            for r in sel_early:
-                by_phase[r['phase']].append(r)
-            strat = []
-            per_p = max(1, cap_early // max(1, len(by_phase)))
-            for p_rows in by_phase.values():
-                strat.extend(p_rows[:per_p])
-            rem = [r for r in sel_early if r not in strat]
-            strat.extend(rem[:max(0, cap_early - len(strat))])
-            sel_early = strat[:cap_early]
+            min_non_ckpt_for_cap = int(math.ceil(len(sel_portal_ckpt) * (1.0 - max_preportal_ckpt_ratio) / max(1e-6, max_preportal_ckpt_ratio))) if sel_portal_ckpt else 0
+            min_early_for_cap = max(0, min_non_ckpt_for_cap - len(sel_portal_fresh))
+            cap_early = max(
+                min_early_for_cap,
+                len(sel_portal) * 3,
+                int(round(len(sel_portal) * target_early_ratio / (1.0 - target_early_ratio))),
+            )
+            if len(sel_early) > cap_early:
+                by_phase = collections.defaultdict(list)
+                for r in sel_early:
+                    by_phase[r['phase']].append(r)
+                strat = []
+                per_p = max(1, cap_early // max(1, len(by_phase)))
+                for p_rows in by_phase.values():
+                    strat.extend(p_rows[:per_p])
+                rem = [r for r in sel_early if r not in strat]
+                strat.extend(rem[:max(0, cap_early - len(strat))])
+                sel_early = strat[:cap_early]
+        # Final mathematical invariant guard: never exceed max_preportal_ckpt_ratio even on tiny pools!
+        while sel_portal_ckpt and (len(sel_portal_ckpt) / max(1, len(sel_early) + len(sel_portal_fresh) + len(sel_portal_ckpt))) > max_preportal_ckpt_ratio + 1e-9:
+            sel_portal_ckpt.pop()
+        sel_portal = sel_portal_fresh + sel_portal_ckpt
         merged = sel_early + sel_portal
     else:
         merged = portal_fresh + portal_ckpt
