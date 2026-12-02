@@ -98,20 +98,28 @@ class TestWave2PortalAndWaterFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dug[0][1], 'iron_pickaxe')
         self.assertEqual(dug[1][1], 'iron_pickaxe')
 
-    async def test_2_ensure_water_bucket_climbs_past_y44_at_night_when_healthy(self):
-        """Reproduces eval-081afa1 w04 stuck at Y=50 at night because old code capped climb at Y=44."""
-        pos = {'x': 0.5, 'y': 48.0, 'z': 0.5}
+    async def test_2_ensure_water_bucket_stays_underground_at_night_and_tunnels_for_aquifer(self):
+        """Strict nighttime safety rule: NEVER break onto surface at night; dig protected underground tunnels at Y<=44 and ascend once dawn arrives."""
+        pos = {'x': 0.5, 'y': 44.0, 'z': 0.5}
         inv = {'bucket': 1, 'diamond_pickaxe': 1, 'iron_pickaxe': 2, 'cobblestone': 32}
-        ascend_ys = []
+        tunnel_calls = []
+        is_day = {'flag': False}
 
         async def handler(call, name, args):
             if name == 'observe':
                 return _ok(call, name, {
                     'position': dict(pos), 'inventory': dict(inv), 'held_item': 'iron_pickaxe',
-                    'health': 20, 'food': 20, 'time': {'is_day': False}, 'nearby_entities': [],
+                    'health': 20, 'food': 20, 'time': {'is_day': is_day['flag']}, 'nearby_entities': [],
                 })
             if name == 'find_blocks':
                 return _ok(call, name, [])
+            if name == 'dig_tunnel':
+                tunnel_calls.append(dict(args))
+                # Simulate aquifer found on 2nd night tunnel burst!
+                if len(tunnel_calls) >= 2:
+                    inv['bucket'] = 0
+                    inv['water_bucket'] = 1
+                return _ok(call, name, {'steps_completed': 4})
             return _ok(call, name, {})
 
         game = _FakeGame(handler)
@@ -124,24 +132,18 @@ class TestWave2PortalAndWaterFixes(unittest.IsolatedAsyncioTestCase):
         builder = NetherPortalBuilder(ex, ctx)
 
         async def fake_ascend(direction, steps=8, **kw):
-            ascend_ys.append(pos['y'])
-            pos['y'] += float(steps)
-            ctx.obs['position'] = dict(pos)
-            return steps
+            raise AssertionError('MUST NOT ascend above Y=44 onto surface during night!')
 
         async def fake_local_water(*a, **kw):
-            if pos['y'] >= 62.0:
-                inv['bucket'] = 0
-                inv['water_bucket'] = 1
-                ctx.obs['inventory'] = dict(inv)
-                return True
-            return False
+            return int(ctx.inventory().get('water_bucket', 0)) > 0
 
         builder._ascend_staircase_steps = fake_ascend
         builder._try_acquire_local_water = fake_local_water
+        builder._relocate_for_descent = AsyncMock(return_value=True)
         ok = await builder._ensure_water_bucket()
-        self.assertTrue(ok, 'Healthy armored bot at Y=48 at night MUST continue climbing to Y>=62 river!')
-        self.assertTrue(ascend_ys and pos['y'] >= 62.0, f'Expected climb past Y=48 to >=62, got {ascend_ys} -> {pos}')
+        self.assertTrue(ok)
+        self.assertGreaterEqual(len(tunnel_calls), 2)
+        self.assertTrue(all(c.get('protected') is True for c in tunnel_calls))
 
     async def test_3_mine_diamond_boots_reserves_sticks_for_diamond_pickaxe(self):
         """Reproduces eval-081afa1 w01 burning its last 2 sticks on a 2nd stone_pickaxe, leaving 0 sticks for diamond_pickaxe!"""

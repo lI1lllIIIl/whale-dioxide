@@ -133,13 +133,19 @@ async def execute_game_skill(game, name, args):
     if name not in CUTS:
         raise HarnessError('unknown_tool', f'Unknown game tool {name}')
     dig_tool = None
-    if isinstance(args, dict) and 'tool' in args:
+    use_protect = False
+    if isinstance(args, dict) and ('tool' in args or 'protected' in args):
         args = dict(args)
-        raw_tool = args.pop('tool')
+        raw_tool = args.pop('tool', None)
         if isinstance(raw_tool, str) and raw_tool.strip():
             dig_tool = raw_tool.removeprefix('minecraft:')
+        use_protect = bool(args.pop('protected', False))
     validate(CUTS[name]['parameters'], args)
-    return await excavate(game, name, args, dig_tool=dig_tool)
+    protect_fn = None
+    if use_protect:
+        from .mining import cover_opening
+        protect_fn = cover_opening
+    return await excavate(game, name, args, protect=protect_fn, dig_tool=dig_tool)
 
 
 async def confirm_landing(game, y):
