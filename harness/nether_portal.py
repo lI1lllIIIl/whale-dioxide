@@ -484,7 +484,7 @@ class NetherPortalBuilder:
                             if climbed < 3:
                                 heading_idx += 1
                         else:
-                            ok_t, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': heading, 'steps': 4})
+                            ok_t, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': heading, 'steps': 4}, tunnel=True, protected=True))
                             await self.ex._refresh_obs(self.ctx)
                             if not ok_t:
                                 heading_idx += 1
@@ -821,12 +821,12 @@ class NetherPortalBuilder:
         for k in range(4):
             t_dir = CARDINAL_HEADINGS[(attempt + k) % 4]
             t_ok, _, _ = await self.ex._substep(
-                self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+                self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
             )
             await self.ex._refresh_obs(self.ctx)
             if t_ok:
                 await self.ex._substep(
-                    self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+                    self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
                 )
                 await self.ex._refresh_obs(self.ctx)
             new_p = self.ctx.obs.get('position') or cur
@@ -840,12 +840,12 @@ class NetherPortalBuilder:
                 for k in range(4):
                     t_dir = CARDINAL_HEADINGS[(attempt + a_rot + k + 1) % 4]
                     t_ok, _, _ = await self.ex._substep(
-                        self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+                        self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
                     )
                     await self.ex._refresh_obs(self.ctx)
                     if t_ok:
                         await self.ex._substep(
-                            self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+                            self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
                         )
                         await self.ex._refresh_obs(self.ctx)
                         return True
@@ -1218,7 +1218,7 @@ class NetherPortalBuilder:
                         dx_o = float(ob_t['x']) - float(p_now.get('x', 0))
                         dz_o = float(ob_t['z']) - float(p_now.get('z', 0))
                         tun_dir = ('east' if dx_o > 0 else 'west') if abs(dx_o) >= abs(dz_o) else ('south' if dz_o > 0 else 'north')
-                        t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': tun_dir, 'steps': 4}, record_step=False)
+                        t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': tun_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False)
                         await self.ex._refresh_obs(self.ctx)
                         if not t_ok:
                             break
@@ -1296,7 +1296,7 @@ class NetherPortalBuilder:
                             await self.ex._refresh_obs(self.ctx)
                 else:
                     t_ok_l, t_err_l, _ = await self.ex._substep(
-                        self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': heading_l, 'steps': 4}, tunnel=True)
+                        self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': heading_l, 'steps': 4}, tunnel=True, protected=True)
                     )
                     await self.ex._refresh_obs(self.ctx)
                     if not t_ok_l:
@@ -1416,7 +1416,7 @@ class NetherPortalBuilder:
                         for _ in range(3):
                             if float((self.ctx.obs.get('position') or {}).get('y', cy_s2)) <= -50.0:
                                 break
-                            e_ok, e_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', {'direction': CARDINAL_HEADINGS[h_esc % 4], 'steps': 8})
+                            e_ok, e_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', self._with_dig_tool({'direction': CARDINAL_HEADINGS[h_esc % 4], 'steps': 8}, tunnel=True, protected=True))
                             await self.ex._refresh_obs(self.ctx)
                             if not e_ok:
                                 if isinstance(e_err, dict) and e_err.get('code') == 'liquid_at_cut' and (e_err.get('details') or {}).get('block') == 'lava':
@@ -1430,7 +1430,7 @@ class NetherPortalBuilder:
                     await self._ascend_staircase_steps(CARDINAL_HEADINGS[cycle % 4], steps=4)
                     await self.ex._refresh_obs(self.ctx)
                 elif cy_s2 > float(stand[1]) + 1.8:
-                    await self.ex._substep(self.ctx, 'dig_staircase', {'direction': CARDINAL_HEADINGS[cycle % 4], 'steps': 4})
+                    await self.ex._substep(self.ctx, 'dig_staircase', self._with_dig_tool({'direction': CARDINAL_HEADINGS[cycle % 4], 'steps': 4}, tunnel=True, protected=True))
                     await self.ex._refresh_obs(self.ctx)
                 continue
 
