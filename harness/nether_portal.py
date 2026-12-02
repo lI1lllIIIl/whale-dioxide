@@ -660,11 +660,25 @@ class NetherPortalBuilder:
                         dx_w = float(uw_cands[0]['x']) - float(cp_u.get('x', 0))
                         dz_w = float(uw_cands[0]['z']) - float(cp_u.get('z', 0))
                         t_dir = ('east' if dx_w > 0 else 'west') if abs(dx_w) >= abs(dz_w) else ('south' if dz_w > 0 else 'north')
-                t_ok, _, _ = await self.ex._substep(
+                t_ok, t_err, _ = await self.ex._substep(
                     self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
                 )
                 await self.ex._refresh_obs(self.ctx)
                 if not t_ok:
+                    # Struck an underground water aquifer right at the tunnel face! Scoop it immediately!
+                    if (
+                        isinstance(t_err, dict)
+                        and t_err.get('code') in ('liquid_at_cut', 'blocked_cut')
+                        and (t_err.get('details') or {}).get('block') == 'water'
+                        and isinstance((t_err.get('details') or {}).get('position'), dict)
+                        and int(self.ctx.inventory().get('bucket', 0)) > 0
+                    ):
+                        wpos = t_err['details']['position']
+                        await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
+                        await self.ex._refresh_obs(self.ctx)
+                        if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                            await self._relocate_for_descent(last_err_msg='water aquifer direct scoop', attempt=0)
+                            return True
                     tun_idx += 1
                 if await self._try_acquire_local_water(radius_water=64, radius_ice=36):
                     await self._relocate_for_descent(last_err_msg='water aquifer after night tunnel scoop', attempt=0)
@@ -2481,6 +2495,8 @@ class NetherPortalBuilder:
 
         if _in_nether(self.ctx.obs):
             return True, {'already_in_nether': True, 'entered_nether': True, 'dimension': self.ctx.obs.get('dimension')}
+        if hasattr(self.ex, '_safe_auto_eat'):
+            await self.ex._safe_auto_eat(self.ctx)
 
         ok_np, found_np, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'nether_portal', 'radius': 24, 'limit': 4}, record_step=False)
         if ok_np and isinstance(found_np, list) and found_np:

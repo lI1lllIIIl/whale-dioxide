@@ -1777,7 +1777,8 @@ class HybridSkillExecutor:
         inv = ctx.inventory()
         if int(inv.get('bucket', 0)) <= 0 or int(inv.get('water_bucket', 0)) > 0:
             return False
-        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 10.0:
+        await self._safe_auto_eat(ctx)
+        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 4.0:
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
@@ -2004,7 +2005,8 @@ class HybridSkillExecutor:
         inv = ctx.inventory()
         if int(inv.get('bucket', 0)) <= 0 or int(inv.get('water_bucket', 0)) > 0:
             return False
-        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 10.0:
+        await self._safe_auto_eat(ctx)
+        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 4.0:
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
@@ -2086,7 +2088,9 @@ class HybridSkillExecutor:
         - Empty bucket + nearby water/ice: scoop water_bucket.
         """
         res = {'hot_stuff': self._hot_stuff_done(ctx), 'water_ready': int(ctx.inventory().get('water_bucket', 0)) > 0}
-        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 10.0:
+        await self._safe_auto_eat(ctx)
+        hp_b = float(ctx.obs.get('health', 20))
+        if self._nearest_hostile_dist(ctx) <= 6.5 or hp_b < 4.0:
             return res
         await self._recover_cached_water_pit(ctx)
 
@@ -2100,7 +2104,7 @@ class HybridSkillExecutor:
         hot_done = self._hot_stuff_done(ctx)
         cur_y_b = float((ctx.obs.get('position') or {}).get('y', 64))
         max_water_dy = 28.0 if cur_y_b >= 44.0 else 12.0
-        lava_sources = await self._find_liquid_sources(ctx, 'lava', radius=radius_lava, max_dy=4.0) if (not hot_done and (empty_b > 0 or water_b > 0)) else []
+        lava_sources = await self._find_liquid_sources(ctx, 'lava', radius=radius_lava, max_dy=4.0) if (hp_b >= 10.0 and not hot_done and (empty_b > 0 or water_b > 0)) else []
         water_sources = await self._find_liquid_sources(ctx, 'water', radius=radius_water, max_dy=max_water_dy) if (empty_b > 0 or lava_b > 0) else []
 
         # Case 1: Empty bucket + nearby lava (Hot Stuff not yet achieved)
