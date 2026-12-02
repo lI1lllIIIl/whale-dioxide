@@ -27,7 +27,12 @@ def _steer_heading(stand, target_pos, fallback):
 async def scan_face(game, stand):
     hits = []
     leads = []
-    for ore in ORES:
+    ores = ORES
+    if stand[1] >= 24:
+        ores = tuple(o for o in ORES if o != 'deepslate_iron_ore')
+    elif stand[1] <= -20:
+        ores = tuple(o for o in ORES if o != 'iron_ore')
+    for ore in ores:
         result = await game._post('/find_blocks', types=[ore], radius=16, limit=12)
         for b in result.get('blocks') or ():
             x, y, z = b['pos']
@@ -131,7 +136,11 @@ async def mine_iron(game, args):
                 else:
                     direction, r = await cut_section(game, cut_dir, descent, n)
             except HarnessError as error:
-                if error.code == 'route_blocked' and descent and bypass_streak < 3:
+                _atts = (getattr(error, 'details', {}) or {}).get('attempts') or ()
+                _only_no_blocks = bool(_atts) and all(
+                    isinstance(a, dict) and a.get('reason') == 'no_building_blocks' for a in _atts
+                )
+                if error.code == 'route_blocked' and descent and bypass_streak < 3 and not _only_no_blocks:
                     # Cliff edge / cave / aquifer blocked all 4 downward cuts: bypass horizontally into fresh rock!
                     bypass_streak += 1
                     used_descent = False

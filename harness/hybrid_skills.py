@@ -42,7 +42,7 @@ COVER_BLOCK_ITEMS = (
     'dirt', 'cobblestone', 'stone', 'cobbled_deepslate', 'deepslate',
     'andesite', 'granite', 'diorite', 'tuff',
 )
-COVER_BLOCK_RESERVE = 12
+COVER_BLOCK_RESERVE = 24
 BASIC_2X2_ITEMS = frozenset((*PLANK_TYPES, 'stick', 'crafting_table', 'torch', 'wheat'))
 COAL_TARGET_SURFACE = 10
 COAL_TARGET_UNDERGROUND = 12
@@ -1092,7 +1092,9 @@ class HybridSkillExecutor:
     async def _collect_dry_ore(self, ctx, block_names, radius, remaining_fn, *, surface=False):
         if remaining_fn() <= 0:
             return 0
-        pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
+        need_stone_plus = any(('iron' in b or 'diamond' in b or 'gold' in b or 'redstone' in b) for b in block_names)
+        req_picks = PICKAXES[:4] if need_stone_plus else PICKAXES
+        pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), req_picks)
         if not pick:
             return 0
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
@@ -1108,6 +1110,21 @@ class HybridSkillExecutor:
                 continue
             for entry in found:
                 if remaining_fn() <= 0 or mined >= 10 or self._nearest_hostile_dist(ctx) <= 8.0 or float(ctx.obs.get('health', 20)) < 12.0:
+                    break
+                # Refresh current pickaxe every iteration so broken pickaxe never bare-hands ore!
+                pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), req_picks)
+                if not pick and _stone_material_count(ctx.inventory()) >= 3:
+                    if int(ctx.inventory().get('stick', 0)) < 2:
+                        await self._ensure_planks(ctx, 2)
+                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                            await self._safe_craft(ctx, 'stick', 4)
+                    if int(ctx.inventory().get('stick', 0)) >= 2:
+                        c_ok, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                        await self._refresh_obs(ctx)
+                        await self._reclaim_nearby_crafting_table(ctx)
+                        if c_ok:
+                            pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), req_picks)
+                if not pick:
                     break
                 pos = entry.get('position') if isinstance(entry, dict) else None
                 if not isinstance(pos, dict):
@@ -1210,29 +1227,35 @@ class HybridSkillExecutor:
                     return False
             return True
 
-        allow_collect = True
         no_gain_streak = 0
+        max_digs = max(24, int(min_blocks) + 4)
 
         async def _dig_cover_pos(bx, by, bz, block_name, *, adjacent=False):
-            nonlocal allow_collect, no_gain_streak
-            if block_name not in ('dirt', 'grass_block') and pick and ctx.obs.get('held_item') != pick:
-                await self._substep(ctx, 'equip', {'item': pick, 'slot': 'hand'}, record_step=False)
+            nonlocal no_gain_streak
+            cur_pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
+            if block_name not in ('dirt', 'grass_block'):
+                if not cur_pick:
+                    return False
+                if ctx.obs.get('held_item') != cur_pick:
+                    await self._substep(ctx, 'equip', {'item': cur_pick, 'slot': 'hand'}, record_step=False)
             before_cov = _cover_block_count(ctx.inventory())
             pos_d = {'x': bx, 'y': by, 'z': bz}
-            use_col = allow_collect and (not adjacent)
+            # Only use collect=False on immediately adjacent (dist<=2) blocks; distant blocks MUST use collect=True
+            # so drops are actually picked up instead of abandoned 6-10 blocks away!
+            use_col = not adjacent
             d_ok, d_res, _ = await self._substep(ctx, 'dig_block', {'position': pos_d, 'collect': use_col})
             if not d_ok:
                 d_code = d_res.get('code') if isinstance(d_res, dict) else None
-                if d_code in ('unsafe_route', 'path_not_found', 'timeout', 'route_blocked'):
-                    allow_collect = False
                 already_dug = isinstance(d_res, dict) and bool((d_res.get('details') or {}).get('dug'))
                 if already_dug:
                     d_ok = True
                     await asyncio.sleep(0.2)
-                elif use_col and d_code in ('unsafe_route', 'path_not_found', 'timeout', 'route_blocked'):
+                elif adjacent and use_col and d_code in ('unsafe_route', 'path_not_found', 'timeout', 'route_blocked'):
                     d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos_d, 'collect': False})
                     if d_ok:
                         await asyncio.sleep(0.2)
+                else:
+                    return False
             elif adjacent:
                 await asyncio.sleep(0.15)
             await self._refresh_obs(ctx)
@@ -1244,17 +1267,23 @@ class HybridSkillExecutor:
 
         dug = 0
         tried = set()
-        # 1) Immediate safe wall/adjacent blocks right next to feet/head (collect=False at dist=1 avoids 6s unsafe_route stalls!).
+        # 1) Immediate safe wall + adjacent floor (dy=-1, never directly under feet!) + overhead rock.
         adj_offsets = []
         for dist in (1, 2):
-            for dy in (0, 1):
+            for dy in (0, 1, -1):
                 for dx, dz in ((dist, 0), (-dist, 0), (0, dist), (0, -dist)):
-                    adj_offsets.append((px + dx, py + dy, pz + dz, dist == 1))
+                    adj_offsets.append((px + dx, py + dy, pz + dz, True))
+        for dx, dz in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            adj_offsets.append((px + dx, py - 1, pz + dz, True))
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            adj_offsets.append((px + dx, py + 2, pz + dz, True))
         for bx, by, bz, is_adj in adj_offsets:
-            if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= 14 or no_gain_streak >= 3:
+            if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= max_digs or no_gain_streak >= 3:
                 break
             if self._nearest_hostile_dist(ctx) <= 5.0:
                 break
+            if (bx, by, bz) in tried:
+                continue
             tried.add((bx, by, bz))
             i_ok, info, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by, 'z': bz}}, record_step=False)
             bname = str(info.get('name', '')) if (i_ok and isinstance(info, dict)) else ''
@@ -1265,17 +1294,17 @@ class HybridSkillExecutor:
             if await _dig_cover_pos(bx, by, bz, bname, adjacent=is_adj):
                 dug += 1
 
-        # 2) If still short, scan nearby dry solid blocks within radius 10.
-        if _cover_block_count(ctx.inventory()) < min_blocks and dug < 16 and no_gain_streak < 3 and self._nearest_hostile_dist(ctx) > 5.0:
+        # 2) If still short, scan nearby dry solid blocks within radius 10 (always collect=True for distant blocks!).
+        if _cover_block_count(ctx.inventory()) < min_blocks and dug < max_digs and no_gain_streak < 3 and self._nearest_hostile_dist(ctx) > 5.0:
             search_blocks = ('stone', 'deepslate', 'cobblestone', 'cobbled_deepslate', 'dirt', 'andesite', 'granite', 'diorite', 'tuff') if pick else ('dirt', 'grass_block')
             for blk in search_blocks:
-                if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= 16 or no_gain_streak >= 3:
+                if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= max_digs or no_gain_streak >= 3:
                     break
-                f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': blk, 'radius': 10, 'limit': 16}, record_step=False)
+                f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': blk, 'radius': 10, 'limit': 24}, record_step=False)
                 if not (f_ok and isinstance(found, list) and found):
                     continue
                 for entry in found:
-                    if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= 16 or no_gain_streak >= 3:
+                    if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= max_digs or no_gain_streak >= 3:
                         break
                     pos = entry.get('position') if isinstance(entry, dict) else None
                     if not isinstance(pos, dict):
@@ -1332,85 +1361,94 @@ class HybridSkillExecutor:
             (1, -1, 0), (-1, -1, 0), (0, -1, 1), (0, -1, -1),
         )
         cover_item = _best_item(ctx.inventory(), COVER_BLOCK_ITEMS)
-        for dx, dy, dz in cand_offsets:
-            tx, ty, tz = px + dx, py + dy, pz + dz
-            # Require a solid non-liquid floor directly underneath the alcove cell (or build one from cover blocks if air).
-            ok_fl, info_fl, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
-            if not (ok_fl and isinstance(info_fl, dict)):
-                continue
-            fl_name = str(info_fl.get('name', ''))
-            if fl_name in hazards:
-                continue
-            if fl_name in air_blocks:
-                if not cover_item:
+        soft_blocks = {'dirt', 'grass_block', 'sand', 'gravel', 'podzol', 'coarse_dirt', 'snow_block', 'clay'}
+        # Pass 1: already-empty air cells (e.g. open tunnel behind feet) so crafting_table/furnace places instantly
+        # even when pickaxe just broke (pick is None)! Pass 2: carve solid walls only when pickaxe or soft blocks exist.
+        for open_only in (True, False):
+            for dx, dy, dz in cand_offsets:
+                tx, ty, tz = px + dx, py + dy, pz + dz
+                ok_lo, info_lo, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
+                ok_hi, info_hi, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty + 1, 'z': tz}}, record_step=False)
+                if not (ok_lo and isinstance(info_lo, dict) and ok_hi and isinstance(info_hi, dict)):
                     continue
-                ok_fl2, info_fl2, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 2, 'z': tz}}, record_step=False)
-                fl2_name = str(info_fl2.get('name', '')) if ok_fl2 and isinstance(info_fl2, dict) else ''
-                placed_shelf = False
-                if fl2_name and fl2_name not in air_blocks and fl2_name not in hazards:
-                    sh_ok, _, _ = await self._substep(ctx, 'place_block', {
-                        'item': cover_item, 'reference_position': {'x': tx, 'y': ty - 2, 'z': tz}, 'face': 'up',
-                    }, record_step=False)
-                    placed_shelf = bool(sh_ok)
-                if not placed_shelf:
-                    # Try anchoring shelf horizontally against the block directly beneath feet (px, py - 1, pz)
-                    if dy == 0 and abs(dx) + abs(dz) == 1:
-                        face_map = {(1, 0): 'east', (-1, 0): 'west', (0, 1): 'south', (0, -1): 'north'}
+                lo_name = str(info_lo.get('name', ''))
+                hi_name = str(info_hi.get('name', ''))
+                if lo_name in unbreakable or hi_name in unbreakable:
+                    continue
+                to_dig = []
+                if hi_name not in air_blocks:
+                    to_dig.append((tx, ty + 1, tz, hi_name))
+                if lo_name not in air_blocks:
+                    to_dig.append((tx, ty, tz, lo_name))
+                if open_only and to_dig:
+                    continue
+                if (not open_only) and (not to_dig):
+                    continue
+                if to_dig and (not pick) and any(bn not in soft_blocks for _, _, _, bn in to_dig):
+                    continue
+
+                # Require a solid non-liquid floor directly underneath the alcove cell (or build one from cover blocks if air).
+                ok_fl, info_fl, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
+                if not (ok_fl and isinstance(info_fl, dict)):
+                    continue
+                fl_name = str(info_fl.get('name', ''))
+                if fl_name in hazards:
+                    continue
+                if fl_name in air_blocks:
+                    if not cover_item:
+                        continue
+                    ok_fl2, info_fl2, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 2, 'z': tz}}, record_step=False)
+                    fl2_name = str(info_fl2.get('name', '')) if ok_fl2 and isinstance(info_fl2, dict) else ''
+                    placed_shelf = False
+                    if fl2_name and fl2_name not in air_blocks and fl2_name not in hazards:
                         sh_ok, _, _ = await self._substep(ctx, 'place_block', {
-                            'item': cover_item, 'reference_position': {'x': px, 'y': py - 1, 'z': pz}, 'face': face_map[(dx, dz)],
+                            'item': cover_item, 'reference_position': {'x': tx, 'y': ty - 2, 'z': tz}, 'face': 'up',
                         }, record_step=False)
                         placed_shelf = bool(sh_ok)
-                if not placed_shelf:
-                    continue
+                    if not placed_shelf:
+                        if dy == 0 and abs(dx) + abs(dz) == 1:
+                            face_map = {(1, 0): 'east', (-1, 0): 'west', (0, 1): 'south', (0, -1): 'north'}
+                            sh_ok, _, _ = await self._substep(ctx, 'place_block', {
+                                'item': cover_item, 'reference_position': {'x': px, 'y': py - 1, 'z': pz}, 'face': face_map[(dx, dz)],
+                            }, record_step=False)
+                            placed_shelf = bool(sh_ok)
+                    if not placed_shelf:
+                        continue
 
-            ok_lo, info_lo, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty, 'z': tz}}, record_step=False)
-            ok_hi, info_hi, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty + 1, 'z': tz}}, record_step=False)
-            if not (ok_lo and isinstance(info_lo, dict) and ok_hi and isinstance(info_hi, dict)):
-                continue
-            lo_name = str(info_lo.get('name', ''))
-            hi_name = str(info_hi.get('name', ''))
-            if lo_name in unbreakable or hi_name in unbreakable:
-                continue
-
-            # Liquid check on neighbors of any block we will dig.
-            safe = True
-            to_dig = []
-            if hi_name not in air_blocks:
-                to_dig.append((tx, ty + 1, tz))
-            if lo_name not in air_blocks:
-                to_dig.append((tx, ty, tz))
-            for bx, by, bz in to_dig:
-                for nx, ny, nz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
-                    i_ok, n_info, _ = await self._substep(
-                        ctx, 'inspect_block', {'position': {'x': bx + nx, 'y': by + ny, 'z': bz + nz}}, record_step=False,
-                    )
-                    if i_ok and isinstance(n_info, dict) and str(n_info.get('name', '')) in hazards:
-                        safe = False
+                # Liquid check on neighbors of any block we will dig.
+                safe = True
+                for bx, by, bz, _ in to_dig:
+                    for nx, ny, nz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                        i_ok, n_info, _ = await self._substep(
+                            ctx, 'inspect_block', {'position': {'x': bx + nx, 'y': by + ny, 'z': bz + nz}}, record_step=False,
+                        )
+                        if i_ok and isinstance(n_info, dict) and str(n_info.get('name', '')) in hazards:
+                            safe = False
+                            break
+                    if not safe:
                         break
                 if not safe:
-                    break
-            if not safe:
-                continue
+                    continue
 
-            if to_dig and pick and ctx.obs.get('held_item') != pick:
-                await self._substep(ctx, 'equip', {'item': pick, 'slot': 'hand'}, record_step=False)
-            dug_ok = True
-            for bx, by, bz in to_dig:
-                d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': bx, 'y': by, 'z': bz}, 'collect': False})
-                if not d_ok:
-                    dug_ok = False
-                    break
-            if not dug_ok:
-                continue
+                if to_dig and pick and ctx.obs.get('held_item') != pick:
+                    await self._substep(ctx, 'equip', {'item': pick, 'slot': 'hand'}, record_step=False)
+                dug_ok = True
+                for bx, by, bz, _ in to_dig:
+                    d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': bx, 'y': by, 'z': bz}, 'collect': False})
+                    if not d_ok:
+                        dug_ok = False
+                        break
+                if not dug_ok:
+                    continue
 
-            p_ok, _, _ = await self._substep(ctx, 'place_block', {
-                'item': item,
-                'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
-                'face': 'up',
-            })
-            if p_ok:
-                await self._refresh_obs(ctx)
-                return True, {'position': {'x': tx, 'y': ty, 'z': tz}, 'alcove': True}
+                p_ok, _, _ = await self._substep(ctx, 'place_block', {
+                    'item': item,
+                    'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
+                    'face': 'up',
+                })
+                if p_ok:
+                    await self._refresh_obs(ctx)
+                    return True, {'position': {'x': tx, 'y': ty, 'z': tz}, 'alcove': True}
         return False, {'code': 'no_support', 'message': 'could not carve alcove or place station'}
 
     async def _place_station_nearby(self, ctx, item):
@@ -3071,8 +3109,13 @@ class HybridSkillExecutor:
                     await self._run_stone_age(ctx, {'target_cobblestone': 16})
                     await self._refresh_obs(ctx)
 
+        # Ensure solid cover blocks (including stone/cobble) BEFORE checking backup stone_pickaxe so coming out of stone_age
+        # with 0 cobblestone still yields both >=24 bridging blocks AND a 2nd full-durability stone_pickaxe!
+        if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+            if _cover_block_count(ctx.inventory()) < COVER_BLOCK_RESERVE or (not has_iron_pick and _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') < 2 and _stone_material_count(ctx.inventory()) < 3):
+                await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
         # v8 high-win-rate habit: carry 2x stone_pickaxe before descending so pick #1 never breaks halfway down!
-        if need_more_iron and not has_iron_pick and int(ctx.inventory().get('stone_pickaxe', 0)) < 2 and _stone_material_count(ctx.inventory()) >= 3:
+        if need_more_iron and not has_iron_pick and _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') < 2 and _stone_material_count(ctx.inventory()) >= 3:
             if int(ctx.inventory().get('stick', 0)) < 2:
                 await self._ensure_planks(ctx, 2)
                 if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -3148,7 +3191,11 @@ class HybridSkillExecutor:
                 iron_goal = max(9, min(target_ingots, 12)) if target_ingots >= 8 else (max(6, target_ingots) if target_ingots >= 6 else max(3, target_ingots))
             else:
                 iron_goal = max(3, min(target_ingots, 9))
-            for _mine_attempt in range(5):
+            mine_loop_start = time.monotonic()
+            _mine_attempt = 0
+            pick_refills = 0
+            cover_refills = 0
+            while _mine_attempt < 5:
                 if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
                     await self._escape_water_to_dry_ground(ctx)
                     if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
@@ -3161,7 +3208,7 @@ class HybridSkillExecutor:
                 m_ok, m_res, _ = await self._substep(ctx, 'mine_iron', {
                     'target_y': min(plan_y, cur_y),
                     'count': min(24, need_raw),
-                    'max_steps': 128,
+                    'max_steps': 96,
                     '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-250:],
                 })
                 if isinstance(m_res, dict):
@@ -3175,6 +3222,10 @@ class HybridSkillExecutor:
                 ingots = int(ctx.inventory().get('iron_ingot', 0))
                 if raw_iron + ingots >= iron_goal:
                     break
+                mine_elapsed = time.monotonic() - mine_loop_start
+                # Soft wall-clock budget guard: if we already spent >=3m and have >=3 iron, smelt immediately instead of timing out!
+                if (mine_elapsed >= 180.0 and raw_iron + ingots >= 3) or mine_elapsed >= 270.0:
+                    break
                 if m_ok and raw_iron + ingots >= 3:
                     # Keep digging for a 2nd/3rd backup iron pickaxe (9 ingots on attempts 0-1, 6 ingots on attempt 2) when safe & healthy.
                     min_continue = min(iron_goal, 9)
@@ -3186,6 +3237,7 @@ class HybridSkillExecutor:
                         and not (ctx.obs.get('in_water') or ctx.obs.get('submerged'))
                         and _mine_attempt < 3
                     ):
+                        _mine_attempt += 1
                         continue
                     break
                 code = m_res.get('code') if isinstance(m_res, dict) else None
@@ -3202,23 +3254,35 @@ class HybridSkillExecutor:
                     or ((raw_iron + ingots) >= 3 and not can_craft_stone_pick)
                 ):
                     break
-                # If our stone_pickaxe broke mid-descent, craft a fresh one from mined cobblestone/deepslate and continue!
-                if code == 'need_pickaxe' and _stone_material_count(ctx.inventory()) >= 3:
-                    if int(ctx.inventory().get('stick', 0)) < 2:
-                        await self._ensure_planks(ctx, 2)
-                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
-                            await self._safe_craft(ctx, 'stick', 4)
-                    if int(ctx.inventory().get('stick', 0)) >= 2:
-                        c_ok, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
-                        await self._refresh_obs(ctx)
-                        await self._reclaim_nearby_crafting_table(ctx)
-                        if c_ok:
-                            continue
-                # If blocked because we ran out of cover/building blocks (world-08), replenish solid blocks and retry immediately!
-                if _has_no_building_blocks_reason(m_res) or (code in ('route_blocked', 'no_building_blocks') and _cover_block_count(ctx.inventory()) < 6):
+                # If our stone_pickaxe broke mid-descent, craft 1-2 fresh ones from mined cobblestone/deepslate without burning mining attempts!
+                if code == 'need_pickaxe':
+                    c_ok = False
+                    if _stone_material_count(ctx.inventory()) >= 3:
+                        want_cnt = 2 if _stone_material_count(ctx.inventory()) >= 6 else 1
+                        need_sticks = want_cnt * 2
+                        if int(ctx.inventory().get('stick', 0)) < need_sticks:
+                            await self._ensure_planks(ctx, 2)
+                            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                                await self._safe_craft(ctx, 'stick', 4)
+                        if int(ctx.inventory().get('stick', 0)) >= 2:
+                            craft_n = 2 if (_stone_material_count(ctx.inventory()) >= 6 and int(ctx.inventory().get('stick', 0)) >= 4) else 1
+                            c_ok, _ = await self._safe_craft(ctx, 'stone_pickaxe', craft_n)
+                            if not c_ok and craft_n > 1:
+                                c_ok, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                            await self._refresh_obs(ctx)
+                            await self._reclaim_nearby_crafting_table(ctx)
+                    if c_ok and pick_refills < 2:
+                        pick_refills += 1
+                        continue
+                    # Critical escape: never fall through into relocation with 0 stone+ pickaxes! Break to smelt if raw_iron>=3 or exit cleanly.
+                    if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
+                        break
+                # If blocked because we ran out of cover/building blocks (world-08), replenish solid blocks and retry without burning attempts!
+                if _has_no_building_blocks_reason(m_res) or (code in ('route_blocked', 'no_building_blocks') and _cover_block_count(ctx.inventory()) < 8):
                     before_cov = _cover_block_count(ctx.inventory())
                     await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
-                    if _cover_block_count(ctx.inventory()) > before_cov:
+                    if _cover_block_count(ctx.inventory()) > before_cov and cover_refills < 2:
+                        cover_refills += 1
                         continue
                 # On blocked/unsafe/place_failed landing, relocate away from ALL previously blocked landings until we have >=6 iron (2 pickaxes)!
                 reloc_min_iron = min(iron_goal, 6)
@@ -3226,6 +3290,7 @@ class HybridSkillExecutor:
                     if len(self._visited_iron_cells) > 250:
                         self._visited_iron_cells = set(sorted(self._visited_iron_cells)[-120:])
                     if await self._step_into_solid_rock_fallback(ctx, max_steps=7):
+                        _mine_attempt += 1
                         continue
                 if code in ('route_blocked', 'unsafe_route', 'place_failed') and raw_iron + ingots < reloc_min_iron:
                     await self._escape_water_to_dry_ground(ctx)
@@ -3282,9 +3347,11 @@ class HybridSkillExecutor:
                             moved = True
                             break
                     if moved:
+                        _mine_attempt += 1
                         continue
                     # If horizontal navigation failed or ping-ponged on a cliff/water pocket, tunnel deeper into solid dry rock!
                     if await self._step_into_solid_rock_fallback(ctx, max_steps=7):
+                        _mine_attempt += 1
                         continue
                 break
 
@@ -4095,7 +4162,7 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
                     await self._reclaim_nearby_crafting_table(ctx)
 
-            if _cover_block_count(ctx.inventory()) < 8:
+            if _cover_block_count(ctx.inventory()) < 16:
                 await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
             ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
                 'target_y': target_y,

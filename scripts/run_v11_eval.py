@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-ROOT = Path('/workspace/aimc-v9')
+ROOT = Path(__file__).resolve().parents[1]
 HOST = Path('/workspace/aimc')
 sys.path.insert(0, str(ROOT))
 
