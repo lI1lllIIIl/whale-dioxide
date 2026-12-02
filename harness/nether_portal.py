@@ -164,6 +164,38 @@ class NetherPortalBuilder:
     def __init__(self, executor, ctx):
         self.ex = executor
         self.ctx = ctx
+        self._dry_origin_before_water: tuple[int, int, int] | None = None
+
+    def _tunnel_dig_tool(self) -> str | None:
+        inv = self.ctx.inventory()
+        held = self.ctx.obs.get('held_item')
+        for pick in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'):
+            if int(inv.get(pick, 0)) > 0 or held == pick:
+                return pick
+        return None
+
+    def _dig_tool_for(self, block_name: str | None) -> str | None:
+        clean = str(block_name or '').removeprefix('minecraft:')
+        if clean == 'obsidian':
+            inv = self.ctx.inventory()
+            held = self.ctx.obs.get('held_item')
+            for pick in ('netherite_pickaxe', 'diamond_pickaxe'):
+                if int(inv.get(pick, 0)) > 0 or held == pick:
+                    return pick
+            return 'diamond_pickaxe'
+        if (
+            clean in FALLING_BLOCKS
+            or clean in ('dirt', 'grass_block', 'podzol', 'coarse_dirt', 'rooted_dirt', 'snow', 'snow_block', 'clay', 'mud')
+            or 'leaves' in clean
+        ):
+            return 'hand'
+        return self._tunnel_dig_tool()
+
+    def _with_dig_tool(self, payload: dict, block_name: str | None = None, *, tunnel: bool = False) -> dict:
+        tool = self._tunnel_dig_tool() if tunnel else self._dig_tool_for(block_name)
+        if tool:
+            return {**payload, 'tool': tool}
+        return payload
 
     async def _inspect(self, pos: tuple[int, int, int]) -> str:
         ok, res, _ = await self.ex._substep(self.ctx, 'inspect_block', {'position': _pt(*pos)}, record_step=False)
@@ -349,7 +381,9 @@ class NetherPortalBuilder:
                         blocked = True
                         break
                     want_collect = (cur_name == 'gravel') and int(self.ctx.inventory().get('flint', 0)) <= 0 and int(self.ctx.inventory().get('gravel', 0)) <= 0
-                    d_ok, _, _ = await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*cpos), 'collect': want_collect})
+                    d_ok, _, _ = await self.ex._substep(
+                        self.ctx, 'dig_block', self._with_dig_tool({'position': _pt(*cpos), 'collect': want_collect}, cur_name)
+                    )
                     if not d_ok:
                         if await self._inspect(cpos) not in AIR_BLOCKS:
                             blocked = True
@@ -470,7 +504,7 @@ class NetherPortalBuilder:
                         await self._step_away_from({spot}, preferred=stand_back)
                         if not await self._place_at('gravel', spot, ref=(spot[0], spot[1] - 1, spot[2])):
                             break
-                        await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*spot), 'collect': True})
+                        await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*spot), 'collect': True, 'tool': 'hand'})
                         await self.ex._refresh_obs(self.ctx)
 
         if int(self.ctx.inventory().get('flint', 0)) <= 0:
@@ -511,7 +545,16 @@ class NetherPortalBuilder:
         inv = self.ctx.inventory()
         if int(inv.get('water_bucket', 0)) > 0:
             return True
+        cur0 = self.ctx.obs.get('position') or {}
+        if isinstance(cur0, dict) and 'x' in cur0 and not (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')):
+            self._dry_origin_before_water = (
+                int(math.floor(float(cur0['x']))),
+                int(math.floor(float(cur0.get('y', 64)))),
+                int(math.floor(float(cur0['z']))),
+            )
         if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
+            if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'):
+                await self._relocate_for_descent(last_err_msg='water aquifer after scoop', attempt=0)
             return True
 
         inv = self.ctx.inventory()
@@ -562,6 +605,12 @@ class NetherPortalBuilder:
             if climbed < 3:
                 heading_idx += 1
             if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
+                if (
+                    float((self.ctx.obs.get('position') or {}).get('y', 64)) < 58.0
+                    or self.ctx.obs.get('in_water')
+                    or self.ctx.obs.get('submerged')
+                ):
+                    await self._relocate_for_descent(last_err_msg='water aquifer after ascend scoop', attempt=0)
                 return True
 
         # Night aquifer horizontal probe at Y<=44: scan 4 headings horizontally for underground lakes without exposing to surface night!
@@ -627,7 +676,7 @@ class NetherPortalBuilder:
             below_pos = (int(math.floor(cx)), int(math.floor(cy)) - 1, int(math.floor(cz)))
             below_name = await self._inspect(below_pos)
             if 'leaves' in below_name:
-                await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*below_pos), 'collect': False}, record_step=False)
+                await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*below_pos), 'collect': False, 'tool': 'hand'}, record_step=False)
                 await self.ex._refresh_obs(self.ctx)
                 return True
 
@@ -673,27 +722,70 @@ class NetherPortalBuilder:
                     return True
             return False
 
-        # Case C: Underground water aquifer (Y<58) -> tunnel horizontally 2x4 blocks (schema max steps=4!) to bypass!
+        # Case C: Underground water aquifer (Y<58)
+        # C1) Fast /get_section dry-rock landing scan (<5ms): walk straight out of water onto confirmed dry rock!
+        section_cache = getattr(self.ex, '_section_cache', None)
+        if section_cache is not None:
+            dry_landings = await section_cache.find_dry_rock_landing(
+                int(math.floor(cx)), int(math.floor(cy)), int(math.floor(cz)), radius=12,
+            )
+            if dry_landings:
+                for lx, ly, lz in dry_landings[:4]:
+                    await self.ex._substep(
+                        self.ctx,
+                        'navigate_1321',
+                        {'position': _pt(lx, ly, lz), 'range': 1.5, 'allow_partial': True, 'timeout': 4500},
+                        record_step=False,
+                    )
+                    await self.ex._refresh_obs(self.ctx)
+                    new_p = self.ctx.obs.get('position') or cur
+                    in_w = bool(self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'))
+                    if not in_w and math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 2.5:
+                        return True
+
+        # C2) Tunnel horizontally 2x4 blocks (schema max steps=4!) across all 4 headings to bypass aquifer wall
         for k in range(4):
             t_dir = CARDINAL_HEADINGS[(attempt + k) % 4]
-            t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
+            t_ok, _, _ = await self.ex._substep(
+                self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+            )
             await self.ex._refresh_obs(self.ctx)
             if t_ok:
-                await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
+                await self.ex._substep(
+                    self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+                )
                 await self.ex._refresh_obs(self.ctx)
             new_p = self.ctx.obs.get('position') or cur
             if t_ok or math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 3.0:
                 return True
-        # Climb 4 steps out of flooded pocket then tunnel (steps<=4)
-        climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[attempt % 4], steps=4)
-        if climbed >= 2:
-            for k in range(4):
-                t_dir = CARDINAL_HEADINGS[(attempt + k + 1) % 4]
-                t_ok, _, _ = await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
-                await self.ex._refresh_obs(self.ctx)
-                if t_ok:
-                    await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': t_dir, 'steps': 4}, record_step=False)
+
+        # C3) Try ascending 4 steps out of flooded pocket across ALL 4 headings (not just 1!), then tunnel horizontally
+        for a_rot in range(4):
+            climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[(attempt + a_rot) % 4], steps=4)
+            if climbed >= 2:
+                for k in range(4):
+                    t_dir = CARDINAL_HEADINGS[(attempt + a_rot + k + 1) % 4]
+                    t_ok, _, _ = await self.ex._substep(
+                        self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+                    )
                     await self.ex._refresh_obs(self.ctx)
+                    if t_ok:
+                        await self.ex._substep(
+                            self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True), record_step=False
+                        )
+                        await self.ex._refresh_obs(self.ctx)
+                        return True
+                return True
+
+        # C4) Backtrack toward pre-water dry origin if recorded within 48 blocks
+        dry_orig = getattr(self, '_dry_origin_before_water', None)
+        if dry_orig is not None:
+            d_orig = _dist3(cur, dry_orig)
+            if 4.0 <= d_orig <= 48.0:
+                await self.ex._stepwise_move(self.ctx, _pt(*dry_orig), max_hop=10.0, arrival_dist=2.5)
+                await self.ex._refresh_obs(self.ctx)
+                new_p = self.ctx.obs.get('position') or cur
+                if not (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')) and _dist3(cur, new_p) >= 3.0:
                     return True
         return False
 
@@ -732,13 +824,13 @@ class NetherPortalBuilder:
                 ok, res_or_err, _ = await self.ex._substep(
                     self.ctx,
                     'dig_staircase',
-                    {'direction': heading, 'steps': 8},
+                    self._with_dig_tool({'direction': heading, 'steps': 8}, tunnel=True),
                 )
             else:
                 ok, res_or_err, _ = await self.ex._substep(
                     self.ctx,
                     'dig_tunnel',
-                    {'direction': heading, 'steps': 4},
+                    self._with_dig_tool({'direction': heading, 'steps': 4}, tunnel=True),
                 )
             await self.ex._refresh_obs(self.ctx)
             new_y = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
@@ -992,7 +1084,7 @@ class NetherPortalBuilder:
                 d_ok, _, _ = await self.ex._substep(
                     self.ctx,
                     'dig_block',
-                    {'position': _pt(*opos), 'collect': not defer_collect},
+                    self._with_dig_tool({'position': _pt(*opos), 'collect': not defer_collect}, 'obsidian'),
                 )
                 if defer_collect and d_ok:
                     await self.ex.game.wait_action(0.45)
@@ -1088,21 +1180,42 @@ class NetherPortalBuilder:
                 if cycle >= max_cycles - 1:
                     return False, {**meta, 'reason': 'no_safe_lava_bank'}
                 # Enclosed mid-level lava has no safe bank: descend rapidly toward Y=-54 lava sea (up to 3 bursts = -24 blocks/cycle)!
+                # If surrounded by water aquifer / leaves / cliff (0 descent), relocate onto dry rock FIRST!
                 heading_l = CARDINAL_HEADINGS[cycle % 4]
                 cur_yl = float((self.ctx.obs.get('position') or {}).get('y', 64))
                 if cur_yl > -48:
+                    hit_lava_desc = False
+                    last_desc_err = ''
                     for _ in range(3):
                         if float((self.ctx.obs.get('position') or {}).get('y', 64)) <= -50:
                             break
-                        d_ok, d_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', {'direction': heading_l, 'steps': 8})
+                        d_ok, d_err, _ = await self.ex._substep(
+                            self.ctx, 'dig_staircase', self._with_dig_tool({'direction': heading_l, 'steps': 8}, tunnel=True)
+                        )
                         await self.ex._refresh_obs(self.ctx)
                         if not d_ok:
-                            if isinstance(d_err, dict) and d_err.get('code') == 'liquid_at_cut' and (d_err.get('details') or {}).get('block') == 'lava':
-                                break
+                            if isinstance(d_err, dict):
+                                last_desc_err = f"{d_err.get('code', '')} {d_err.get('message', '')} {(d_err.get('details') or {}).get('block', '')}"
+                                if d_err.get('code') == 'liquid_at_cut' and (d_err.get('details') or {}).get('block') == 'lava':
+                                    hit_lava_desc = True
+                                    break
                             heading_l = CARDINAL_HEADINGS[(CARDINAL_HEADINGS.index(heading_l) + 1) % 4]
+                    after_yl = float((self.ctx.obs.get('position') or {}).get('y', cur_yl))
+                    if not hit_lava_desc and (cur_yl - after_yl) < 1.5:
+                        relocated = await self._relocate_for_descent(last_err_msg=last_desc_err, attempt=cycle)
+                        if relocated and float((self.ctx.obs.get('position') or {}).get('y', after_yl)) > -48:
+                            await self.ex._substep(
+                                self.ctx, 'dig_staircase', self._with_dig_tool({'direction': heading_l, 'steps': 8}, tunnel=True)
+                            )
+                            await self.ex._refresh_obs(self.ctx)
                 else:
-                    await self.ex._substep(self.ctx, 'dig_tunnel', {'direction': heading_l, 'steps': 4})
+                    t_ok_l, t_err_l, _ = await self.ex._substep(
+                        self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': heading_l, 'steps': 4}, tunnel=True)
+                    )
                     await self.ex._refresh_obs(self.ctx)
+                    if not t_ok_l:
+                        err_txt = f"{t_err_l.get('code', '')} {t_err_l.get('message', '')}" if isinstance(t_err_l, dict) else ''
+                        await self._relocate_for_descent(last_err_msg=err_txt, attempt=cycle)
                 continue
 
             stand = bank['stand']

@@ -292,6 +292,39 @@ POST /get_block  {"pos": [100, 64, -200]}
 
 `not_loaded` 表示该区块还没加载，等一会儿重试；坐标缺失/不是数字（`{}`、`{"pos":[8,99]}`、`{"x":"abc"}`）返回 `bad_args`。
 
+### 3.4.1 批量查询区块段（16×16×16）
+
+```
+POST /get_section  {}
+POST /get_section  {"cx": 6, "cy": 4, "cz": -13}
+POST /get_section  {"pos": [100, 64, -200], "encoding": "rle"}
+```
+
+纯只读，直接从 bot 本地已加载区块缓存返回指定 `16×16×16` 区块段（不向游戏服发包，也不占动作锁）。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `cx` / `cy` / `cz` | 无 | 整数区块段坐标（原点为 `[cx*16, cy*16, cz*16]`），与 `x`/`y`/`z`/`pos` 二选一 |
+| `x` / `y` / `z` 或 `pos` | 无 | 世界方块坐标，自动换算为所在区块段 `floor(v / 16)`；全部省略 `{}` 时查询 bot 当前所在区块段 |
+| `encoding` | `"rle"` | `"rle"` 返回游程编码 `[[paletteIdx, runLen], ...]`（推荐，通常仅几 KB）；`"flat"` 返回长度 4096 的调色板索引数组 |
+
+```json
+{"ok": true, "result": {
+  "section": [6, 4, -13],
+  "origin": [96, 64, -208],
+  "size": [16, 16, 16],
+  "order": "yzx",
+  "encoding": "rle",
+  "palette": ["occluded", "stone", "air"],
+  "data": [[0, 1792], [1, 256], [2, 2048]],
+  "stats": {"visible": 2304, "occluded": 1792, "runs": 3}
+}}
+```
+
+- **索引顺序（`order: "yzx"`）**：`index = (dy << 8) | (dz << 4) | dx`（`dx, dy, dz ∈ 0..15`），对应世界坐标 `[origin[0] + dx, origin[1] + dy, origin[2] + dz]`。
+- **防矿透口径（与 `/find_blocks` 一致）**：返回空气、透明/无碰撞箱方块，以及至少一面邻接空气或透明方块的暴露实心方块；六面均被不透明实心方块包裹的埋藏格统一返回 `"occluded"`（未加载的相邻区块边缘按不透明保守处理）。
+- **边界与限流**：仅支持 bot 周围 8 区块内已加载区块段（超出范围报 `out_of_range`，未加载报 `not_loaded`，`cy` 越界报 `bad_args`）；单 bot 限流 20 次/秒（超限返回 `rate_limited` 与 `retry_after_ms`）。
+
 ### 3.5 查找实体
 
 ```
@@ -395,13 +428,20 @@ POST /move_to  {"x": 200, "z": -300, "allow_partial": true}
 
 ```
 POST /dig  {"pos": [100, 64, -200], "collect": true}
+POST /dig  {"pos": [100, 64, -200], "tool": "hand"}
+POST /dig  {"pos": [100, 64, -200], "tool": "shears"}
+POST /dig  {"pos": [100, 64, -200], "tool": "diamond_pickaxe"}
 ```
 
 ```json
 {"ok": true, "result": {"dug": "stone", "dig_ms": 1150, "tool": "stone_pickaxe", "gained": {"cobblestone": 1}, "sneaked": false}}
 ```
 
-`gained` 是"物品名 → 数量"的对象。没有合适工具时会附 `warning`。
+- `tool`（默认 `"auto"`）：控制挖掘前主手工具的选择策略（与 `/attack` 的 `weapon` 对齐）：
+  - `"auto"`（或不传）：从背包自动选取可采集且挖掘最快的工具（含 1.21 组件附魔如效率）；同速时**优先保留当前主手已装备的工具**（避免覆盖显式装备的精准采集/时运工具），其次比较剩余耐久；无需专用工具时若背包有空槽则切空手；
+  - `"hand"`：严格保留当前主手物品（含空手、或提前通过 `/equip` 装备的特定附魔工具），不自动切换；
+  - 具体物品名（如 `"shears"`、`"diamond_pickaxe"`、`"iron_axe"`）：若当前主手已是该物品则保留该实例，否则从背包选择最优同款装备；背包中不存在时在寻路前直接返回 `missing_item`。
+- `gained` 是"物品名 → 数量"的对象。实际使用的工具无法采集该方块时会附 `warning`。
 
 目标不在眼睛 5 格内时会先走过去（包括斜下方、要下到槽里才够得着的方块）；走到了还够不着返回 `out_of_reach`（附 `pos`）。
 

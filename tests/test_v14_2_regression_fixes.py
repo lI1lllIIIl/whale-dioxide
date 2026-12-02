@@ -43,7 +43,7 @@ class TestV142RegressionFixes(unittest.IsolatedAsyncioTestCase):
         # Directly verify native_interrupt source code grants 45s unbreakable grace on tick['dead']
         import inspect
         src = inspect.getsource(run_native_interrupt)
-        self.assertIn("grant_replan_grace(45., breakable=False)", src)
+        self.assertIn("grant_replan_grace(12., breakable=True)", src)
         # Verify unbreakable 45s grace is NOT broken by post-respawn hurt at t+5s
         mgr.frame = None
         mgr.grant_replan_grace(45.0, breakable=False)

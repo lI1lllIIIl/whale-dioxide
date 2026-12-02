@@ -81,7 +81,8 @@ async def mine_iron(game, args):
         raise HarnessError(
             'below_target', f'At Y={pos[1]}; choose this level or return to the requested mining level.'
         )
-    await equip_pick(game, iron=True)
+    picked = await equip_pick(game, iron=True, prefer_cheapest=True)
+    tunnel_pick = picked if isinstance(picked, str) and picked else None
     try:
         while sum(p['raw_iron'] for p in pickups) < count:
             _LAST_LEAD.pop(id(game), None)
@@ -112,7 +113,8 @@ async def mine_iron(game, args):
                     'step_budget', 'Excavation step budget reached before the requested iron count.'
                 )
             if steps:
-                await equip_pick(game, iron=True)
+                picked = await equip_pick(game, iron=True, prefer_cheapest=True)
+                tunnel_pick = picked if isinstance(picked, str) and picked else None
             descent = pos[1] > target
             cut_dir = direction
             if lead is not None and (pos[1] <= target + 12 or lead[1] >= pos[1] - 4):
@@ -132,9 +134,9 @@ async def mine_iron(game, args):
             used_descent = descent
             try:
                 if use_avoid:
-                    direction, r = await cut_section(game, cut_dir, descent, n, avoid_cells=avoid_cells)
+                    direction, r = await cut_section(game, cut_dir, descent, n, avoid_cells=avoid_cells, dig_tool=tunnel_pick)
                 else:
-                    direction, r = await cut_section(game, cut_dir, descent, n)
+                    direction, r = await cut_section(game, cut_dir, descent, n, dig_tool=tunnel_pick)
             except HarnessError as error:
                 _atts = (getattr(error, 'details', {}) or {}).get('attempts') or ()
                 _only_no_blocks = bool(_atts) and all(
@@ -147,10 +149,10 @@ async def mine_iron(game, args):
                     bypass_n = min(6, budget - steps)
                     if use_avoid:
                         direction, r = await cut_section(
-                            game, cut_dir, False, bypass_n, avoid_cells=avoid_cells, allow_revisit=False,
+                            game, cut_dir, False, bypass_n, avoid_cells=avoid_cells, allow_revisit=False, dig_tool=tunnel_pick,
                         )
                     else:
-                        direction, r = await cut_section(game, cut_dir, False, bypass_n)
+                        direction, r = await cut_section(game, cut_dir, False, bypass_n, dig_tool=tunnel_pick)
                 else:
                     partial = getattr(error, 'details', {}) or {}
                     if 'last_completed_position' in partial:

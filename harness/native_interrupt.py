@@ -26,8 +26,9 @@ async def run_native_interrupt(game, manager, world, log):
                 raise RuntimeError(tick['error'])
             if tick['dead']:
                 manager.consecutive_interrupt_deaths = getattr(manager, 'consecutive_interrupt_deaths', 0) + 1
-                # Restore v12.2 (0 deaths) / v13.8 (3 deaths) unbreakable 45s replan grace so naked night respawns never spiral!
-                manager.grant_replan_grace(45., breakable=False)
+                # Breakable 12s grace: gives Thinking room to replan without spam, while interrupts.py breaks grace
+                # after 3.5s on hurt with hp <= 10 so bots are never beaten to death during a 40s Thinking generation!
+                manager.grant_replan_grace(12., breakable=True)
                 return Mode.THINKING, json.dumps(dict(kind='interrupt_return', source=source.value,
                                                       reason='interrupt_death', report=tick))
             if tick.get('handoff_at_ms') is not None:

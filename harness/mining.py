@@ -60,11 +60,16 @@ async def equip_tunnel_pick(game):
     raise HarnessError('need_pickaxe', 'A stone or better pickaxe is needed to tunnel.')
 
 
-async def equip_pick(game, iron, *, diamond=False):
+async def equip_pick(game, iron, *, diamond=False, prefer_cheapest=False):
     stock = inventory_counts(await game._request('GET', '/inventory'))
     if diamond:
         picks = DIAMOND_PICKAXES
         msg = 'Diamond ore requires an iron or better pickaxe.'
+    elif prefer_cheapest:
+        picks = ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe') if iron else (
+            'wooden_pickaxe', 'stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'
+        )
+        msg = 'Iron requires a stone or better pickaxe.' if iron else 'A pickaxe is needed to descend.'
     else:
         picks = [p for p in PICKAXES if not iron or p != 'wooden_pickaxe']
         msg = 'Iron requires a stone or better pickaxe.' if iron else 'A pickaxe is needed to descend.'
@@ -153,13 +158,18 @@ async def cover_opening(game, x, y, z, direction, descending, column):
     await return_to_landing(game, landing)
     if scaffold:
         await check_cut_liquids(game, (x, y, z))
-        await game._post('/dig', pos=[x, y, z], collection_target=scaffold, collect=False)
+        if scaffold in ('dirt', 'sand', 'red_sand', 'gravel'):
+            scaf_tool = 'hand'
+        else:
+            scaf_tool = next((p for p in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe') if stock.get(p, 0)), None)
+        scaf_opts = {'tool': scaf_tool} if scaf_tool else {}
+        await game._post('/dig', pos=[x, y, z], collection_target=scaffold, collect=False, **scaf_opts)
 
 
 OPPOSITE_HEADING = {'north': 'south', 'south': 'north', 'east': 'west', 'west': 'east'}
 
 
-async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_cells=None, allow_revisit=True):
+async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_cells=None, allow_revisit=True, dig_tool=None):
     start = HEADINGS.index(direction)
     attempts = []
     origin = await feet(game)
@@ -183,6 +193,7 @@ async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_ce
                 {'direction': heading, 'steps': steps},
                 protect=cover_opening,
                 ores=ores,
+                dig_tool=dig_tool,
             )
             if avoid_cells is not None:
                 done = int(receipt.get('steps_completed', 0))
@@ -217,9 +228,10 @@ async def cut_section(game, direction, descending, steps, *, ores=ORES, avoid_ce
 
 async def mine_ore_at(game, pos, ore, drop_item, stand, pickups, *, require_diamond_pick=False, protected_landing=None):
     await check_cut_liquids(game, pos)
-    await equip_pick(game, iron=True, diamond=require_diamond_pick)
+    pick = await equip_pick(game, iron=True, diamond=require_diamond_pick, prefer_cheapest=not require_diamond_pick)
+    dig_opts = {'tool': pick} if isinstance(pick, str) and pick else {}
     try:
-        mined = await game._post('/dig', pos=list(pos), collection_target=ore, collect=True)
+        mined = await game._post('/dig', pos=list(pos), collection_target=ore, collect=True, **dig_opts)
     except HarnessError as error:
         receipt = getattr(error, 'details', {}) or {}
         if receipt.get('dug') == ore and (gained := receipt.get('gained', {}).get(drop_item, 0)):

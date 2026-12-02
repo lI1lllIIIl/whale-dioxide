@@ -169,9 +169,15 @@ async def execute(game, name, args):
     if name not in BY_NAME:
         from .game_skills import execute_game_skill
         return await execute_game_skill(game, name, args)
+    tool_override = None
     if isinstance(args, dict):
-        args = {k: v.removeprefix('minecraft:') if k in ('item', 'weapon', 'fuel') and isinstance(v, str) else v
+        args = {k: v.removeprefix('minecraft:') if k in ('item', 'weapon', 'fuel', 'tool') and isinstance(v, str) else v
                 for k, v in args.items()}
+        if name in ('dig_block', 'collect_blocks') and 'tool' in args:
+            raw_tool = args.pop('tool')
+            if raw_tool is not None:
+                validate(ITEM, raw_tool, 'arguments.tool')
+                tool_override = raw_tool
     validate(BY_NAME[name]['parameters'], args)
     post = game._post
     if name == 'observe':
@@ -192,9 +198,11 @@ async def execute(game, name, args):
         result = await post('/move_to', **args['position'], range=1, **options)
         return {**result, 'position': point(result['pos'])}
     if name == 'collect_blocks':
-        return await collect(post, args)
+        return await collect(post, args, tool=tool_override)
     if name == 'dig_block':
         options = {key: value for key, value in args.items() if key != 'position'}
+        if tool_override is not None:
+            options['tool'] = tool_override
         return await post('/dig', pos=coords(args['position']), **options)
     if name == 'query_recipe':
         return await post('/query_recipe', **args)
@@ -251,7 +259,7 @@ DROP_ITEMS = {
 }
 
 
-async def collect(post, args):
+async def collect(post, args, *, tool=None):
     block = args['block'].removeprefix('minecraft:')
     drops = DROP_ITEMS.get(block, (block,))
     gained, dug, failures, failed_columns = {}, 0, [], set()
@@ -291,7 +299,8 @@ async def collect(post, args):
     for candidate in candidates():
         cpos = candidate['pos']
         try:
-            result = await post('/dig', pos=cpos, collect=True, collection_target=block)
+            dig_opts = {'tool': tool} if tool else {}
+            result = await post('/dig', pos=cpos, collect=True, collection_target=block, **dig_opts)
         except HarnessError as error:
             partial = getattr(error, 'details', {})
             remember_warnings(partial)

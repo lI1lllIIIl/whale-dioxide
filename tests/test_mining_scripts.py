@@ -39,7 +39,7 @@ class MiningScriptsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (ended.exception.details['mining']['raw_iron_mined'], ended.exception.code), (0, 'step_budget')
         )
-        cut.assert_awaited_once_with(game, 'east', False, 1)
+        cut.assert_awaited_once_with(game, 'east', False, 1, dig_tool='stone_pickaxe')
 
     async def test_partial_section_counts_last_confirmed_landing(self):
         err = HarnessError('unsupported_landing', 'could not confirm the next landing')

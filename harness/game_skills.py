@@ -132,8 +132,14 @@ async def execute_game_skill(game, name, args):
         return await mine_iron(game, clean_args)
     if name not in CUTS:
         raise HarnessError('unknown_tool', f'Unknown game tool {name}')
+    dig_tool = None
+    if isinstance(args, dict) and 'tool' in args:
+        args = dict(args)
+        raw_tool = args.pop('tool')
+        if isinstance(raw_tool, str) and raw_tool.strip():
+            dig_tool = raw_tool.removeprefix('minecraft:')
     validate(CUTS[name]['parameters'], args)
-    return await excavate(game, name, args)
+    return await excavate(game, name, args, dig_tool=dig_tool)
 
 
 async def confirm_landing(game, y):
@@ -149,10 +155,35 @@ async def confirm_landing(game, y):
     raise HarnessError('unsupported_landing', f'Could not confirm a grounded landing at Y={y}.')
 
 
-async def cut_block(game, pos, block, *, clear_falling, landing_y):
+SOFT_HAND_BLOCKS = frozenset((
+    'dirt', 'grass_block', 'podzol', 'coarse_dirt', 'rooted_dirt', 'mud', 'mycelium',
+    'sand', 'red_sand', 'gravel', 'snow', 'snow_block', 'clay', 'soul_sand', 'soul_soil',
+))
+_FALLBACK_TUNNEL_PICKS = ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
+
+
+async def cut_block(game, pos, block, *, clear_falling, landing_y, dig_tool=None, active_tool_ref=None):
     async def dig(at, name):
         await check_cut_liquids(game, at)
-        await game._post('/dig', pos=at, collection_target=name, collect=False)
+        chosen = active_tool_ref[0] if active_tool_ref is not None else dig_tool
+        eff_tool = None
+        if chosen is not None:
+            eff_tool = 'hand' if name in SOFT_HAND_BLOCKS else chosen
+        dig_opts = {'tool': eff_tool} if eff_tool else {}
+        try:
+            await game._post('/dig', pos=at, collection_target=name, collect=False, **dig_opts)
+        except HarnessError as err:
+            if err.code != 'missing_item' or not eff_tool or eff_tool == 'hand':
+                raise
+            # Selected tunnel pickaxe broke mid-segment: seamlessly step to next carried pickaxe or signal need_pickaxe.
+            from .game_tools import inventory_counts
+            stock = inventory_counts(await game._request('GET', '/inventory'))
+            replacement = next((p for p in _FALLBACK_TUNNEL_PICKS if p != eff_tool and stock.get(p, 0) > 0), None)
+            if not replacement:
+                raise HarnessError('need_pickaxe', f'Tool {eff_tool} exhausted mid-cut and no backup pickaxe remains.')
+            if active_tool_ref is not None:
+                active_tool_ref[0] = replacement
+            await game._post('/dig', pos=at, collection_target=name, collect=False, tool=replacement)
 
     try:
         await dig(pos, block)
@@ -187,13 +218,14 @@ async def cut_block(game, pos, block, *, clear_falling, landing_y):
     return len(falling) + 1
 
 
-async def excavate(game, name, args, *, protect=None, ores=ORES):
+async def excavate(game, name, args, *, protect=None, ores=ORES, dig_tool=None):
     status = await game._request('GET', '/status')
     x, y, z = map(math.floor, status['pos'])
     dx, _, dz = FACES[args['direction']]
     descent = int(name == 'dig_staircase')
     completed = 0
     dug = 0
+    active_tool_ref = [dig_tool]
 
     def stop(reason, where, block):
         error = HarnessError(reason, f'{reason} at {where}: {block}')
@@ -246,7 +278,10 @@ async def excavate(game, name, args, *, protect=None, ores=ORES):
                     cleared_falling = True
                 if seal_before_toe and h == ny:
                     await seal()
-                cut_count = await cut_block(game, pos, block, clear_falling=protect is not None, landing_y=y)
+                cut_count = await cut_block(
+                    game, pos, block, clear_falling=protect is not None, landing_y=y,
+                    dig_tool=active_tool_ref[0], active_tool_ref=active_tool_ref,
+                )
                 dug += cut_count
                 if cut_count > 1:
                     cleared_falling = True
@@ -264,7 +299,8 @@ async def excavate(game, name, args, *, protect=None, ores=ORES):
                             stop('blocked_cut', [nx, h, nz], cur_name)
                         if cur_name in FALLING_BLOCKS:
                             await check_cut_liquids(game, [nx, h, nz])
-                            await game._post('/dig', pos=[nx, h, nz], collection_target=cur_name, collect=False)
+                            f_opts = {'tool': 'hand'} if active_tool_ref[0] is not None else {}
+                            await game._post('/dig', pos=[nx, h, nz], collection_target=cur_name, collect=False, **f_opts)
                             dug += 1
                             dug_falling = True
                             settled_clean = False
@@ -277,7 +313,8 @@ async def excavate(game, name, args, *, protect=None, ores=ORES):
                     if ceiling in FALLING_BLOCKS:
                         if settled_clean:
                             await check_cut_liquids(game, [nx, y + 2, nz])
-                            await game._post('/dig', pos=[nx, y + 2, nz], collection_target=ceiling, collect=False)
+                            f_opts = {'tool': 'hand'} if active_tool_ref[0] is not None else {}
+                            await game._post('/dig', pos=[nx, y + 2, nz], collection_target=ceiling, collect=False, **f_opts)
                             dug += 1
                             settled_clean = False
                         else:

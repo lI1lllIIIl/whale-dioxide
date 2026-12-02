@@ -122,7 +122,8 @@ async def mine_diamonds_step(game, args):
 
             # Always verify we still hold an iron+ pickaxe for diamonds, then tunnel with stone_pickaxe if available to save iron durability!
             await equip_pick(game, iron=True, diamond=True)
-            await equip_tunnel_pick(game)
+            picked = await equip_tunnel_pick(game)
+            tunnel_pick = picked if isinstance(picked, str) and picked else None
             descending = pos[1] > target_y
             if lead is not None:
                 active_dir = _steer_heading(pos, lead, active_dir)
@@ -140,7 +141,7 @@ async def mine_diamonds_step(game, args):
             try:
                 active_dir, receipt = await cut_section(
                     game, active_dir, descending, n,
-                    ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False,
+                    ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False, dig_tool=tunnel_pick,
                 )
             except HarnessError as error:
                 if error.code == 'route_blocked' and not descending and avoid_cells:
@@ -148,7 +149,7 @@ async def mine_diamonds_step(game, args):
                     try:
                         active_dir, receipt = await cut_section(
                             game, active_dir, False, n,
-                            ores=DIAMOND_ORES, avoid_cells=set(), allow_revisit=True,
+                            ores=DIAMOND_ORES, avoid_cells=set(), allow_revisit=True, dig_tool=tunnel_pick,
                         )
                     except HarnessError:
                         raise error
@@ -162,7 +163,7 @@ async def mine_diamonds_step(game, args):
                     try:
                         active_dir, receipt = await cut_section(
                             game, active_dir, False, bypass_n,
-                            ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False,
+                            ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False, dig_tool=tunnel_pick,
                         )
                     except HarnessError as bypass_err:
                         if bypass_err.code == 'route_blocked':
