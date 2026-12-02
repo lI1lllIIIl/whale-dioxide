@@ -4192,9 +4192,18 @@ class HybridSkillExecutor:
                     # Daytime-only self-rescue (NEVER surface at night!): require explicit isDay=True and early/mid daylight (<11000 ticks)!
                     def _is_confirmed_daylight() -> bool:
                         ti = ctx.obs.get('time') if isinstance(ctx.obs.get('time'), dict) else {}
-                        if ti.get('isDay') is not True:
+                        is_d = ti.get('isDay')
+                        if is_d is None:
+                            is_d = ti.get('is_day')
+                        if is_d is None:
+                            is_d = ctx.obs.get('is_day')
+                        if is_d is not True:
                             return False
                         tod = ti.get('timeOfDay')
+                        if tod is None:
+                            tod = ti.get('time_of_day')
+                        if tod is None:
+                            tod = ctx.obs.get('time_of_day')
                         if tod is not None and int(tod) >= 11000:
                             return False
                         return not self._is_dangerous_surface_night(ctx)
@@ -4396,7 +4405,9 @@ class HybridSkillExecutor:
             # Reserve sticks strictly for diamond_pickaxe (fixes eval-081afa1 w01 need_sticks_for_diamond_pickaxe with 3 diamonds!):
             # Never burn our last 2..4 sticks on extra stone_pickaxe when diamond_pickaxe is still needed!
             need_dpick_now = want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
-            reserve_sticks = 4 if need_dpick_now else 2
+            # diamond_pickaxe requires exactly 2 sticks; reserving 2 sticks (instead of 4) still guarantees diamond_pickaxe
+            # while allowing stone_pickaxe crafting at 4-5 sticks so iron_pickaxe is never burned on deepslate (world-02!).
+            reserve_sticks = 2
             def _cur_stick_equiv():
                 inv_se = ctx.inventory()
                 return (

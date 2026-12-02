@@ -562,7 +562,10 @@ class NetherPortalBuilder:
                 int(math.floor(float(cur0.get('y', 64)))),
                 int(math.floor(float(cur0['z']))),
             )
-        if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
+        init_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
+        init_rw = 16 if init_y_w < 40.0 else 48
+        init_ri = 12 if init_y_w < 40.0 else 36
+        if await self._try_acquire_local_water(radius_water=init_rw, radius_ice=init_ri):
             if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'):
                 await self._relocate_for_descent(last_err_msg='water aquifer after scoop', attempt=0)
             return True
@@ -597,7 +600,8 @@ class NetherPortalBuilder:
         inv = self.ctx.inventory()
         if int(inv.get('bucket', 0)) <= 0 and int(inv.get('lava_bucket', 0)) <= 0:
             return False
-        if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
+        pre_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
+        if await self._try_acquire_local_water(radius_water=(16 if pre_y_w < 40.0 else 48), radius_ice=(12 if pre_y_w < 40.0 else 36)):
             return True
 
         # Ascend staircase bursts toward underground aquifers (Y=44 cap at night — NEVER expose to surface night!)
@@ -614,7 +618,12 @@ class NetherPortalBuilder:
             climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
             if climbed < 3:
                 heading_idx += 1
-            if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
+            post_y_w = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
+            # While deep underground (Y<40), only scoop water right next to the staircase (radius<=10)
+            # so pathfinding NEVER drags the bot back down toward unreachable wall-blocked water!
+            rw_step = 10 if post_y_w < 40.0 else 48
+            ri_step = 8 if post_y_w < 40.0 else 36
+            if await self._try_acquire_local_water(radius_water=rw_step, radius_ice=ri_step):
                 if (
                     float((self.ctx.obs.get('position') or {}).get('y', 64)) < 58.0
                     or self.ctx.obs.get('in_water')
@@ -680,7 +689,7 @@ class NetherPortalBuilder:
                             await self._relocate_for_descent(last_err_msg='water aquifer direct scoop', attempt=0)
                             return True
                     tun_idx += 1
-                if await self._try_acquire_local_water(radius_water=64, radius_ice=36):
+                if await self._try_acquire_local_water(radius_water=10, radius_ice=8):
                     await self._relocate_for_descent(last_err_msg='water aquifer after night tunnel scoop', attempt=0)
                     return True
             if not bool((self.ctx.obs.get('time') or {}).get('is_day', self.ctx.obs.get('is_day', False))):
