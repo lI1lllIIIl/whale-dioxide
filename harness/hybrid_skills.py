@@ -1200,9 +1200,12 @@ class HybridSkillExecutor:
                 return True
         return False
 
-    async def _ensure_cover_blocks(self, ctx, *, min_blocks=COVER_BLOCK_RESERVE):
-        """Ensure enough solid cover blocks (stone/cobble/deepslate/dirt/etc.) so mine_iron/mine_diamonds never fail with no_building_blocks."""
-        if _cover_block_count(ctx.inventory()) >= min_blocks:
+    async def _ensure_cover_blocks(self, ctx, *, min_blocks=COVER_BLOCK_RESERVE, min_stone=0):
+        """Ensure enough solid cover blocks (and optional real stone for spare stone_pickaxe) so mining never fails with no_building_blocks."""
+        def _ready():
+            return _cover_block_count(ctx.inventory()) >= min_blocks and _stone_material_count(ctx.inventory()) >= min_stone
+
+        if _ready():
             return True
         if self._nearest_hostile_dist(ctx) <= 5.0 or float(ctx.obs.get('health', 20)) < 8.0:
             return False
@@ -1277,8 +1280,9 @@ class HybridSkillExecutor:
             adj_offsets.append((px + dx, py - 1, pz + dz, True))
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             adj_offsets.append((px + dx, py + 2, pz + dz, True))
+        stone_sources = ('stone', 'cobblestone', 'deepslate', 'cobbled_deepslate')
         for bx, by, bz, is_adj in adj_offsets:
-            if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= max_digs or no_gain_streak >= 3:
+            if _ready() or dug >= max_digs or no_gain_streak >= 3:
                 break
             if self._nearest_hostile_dist(ctx) <= 5.0:
                 break
@@ -1287,7 +1291,7 @@ class HybridSkillExecutor:
             tried.add((bx, by, bz))
             i_ok, info, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by, 'z': bz}}, record_step=False)
             bname = str(info.get('name', '')) if (i_ok and isinstance(info, dict)) else ''
-            if bname not in diggable:
+            if bname not in diggable or (_stone_material_count(ctx.inventory()) < min_stone and bname not in stone_sources):
                 continue
             if not await _is_safe_cover_target(bx, by, bz):
                 continue
@@ -1295,16 +1299,18 @@ class HybridSkillExecutor:
                 dug += 1
 
         # 2) If still short, scan nearby dry solid blocks within radius 10 (always collect=True for distant blocks!).
-        if _cover_block_count(ctx.inventory()) < min_blocks and dug < max_digs and no_gain_streak < 3 and self._nearest_hostile_dist(ctx) > 5.0:
+        if not _ready() and dug < max_digs and no_gain_streak < 3 and self._nearest_hostile_dist(ctx) > 5.0:
             search_blocks = ('stone', 'deepslate', 'cobblestone', 'cobbled_deepslate', 'dirt', 'andesite', 'granite', 'diorite', 'tuff') if pick else ('dirt', 'grass_block')
             for blk in search_blocks:
-                if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= max_digs or no_gain_streak >= 3:
+                if _stone_material_count(ctx.inventory()) < min_stone and blk not in stone_sources:
+                    continue
+                if _ready() or dug >= max_digs or no_gain_streak >= 3:
                     break
                 f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': blk, 'radius': 10, 'limit': 24}, record_step=False)
                 if not (f_ok and isinstance(found, list) and found):
                     continue
                 for entry in found:
-                    if _cover_block_count(ctx.inventory()) >= min_blocks or dug >= max_digs or no_gain_streak >= 3:
+                    if _ready() or dug >= max_digs or no_gain_streak >= 3:
                         break
                     pos = entry.get('position') if isinstance(entry, dict) else None
                     if not isinstance(pos, dict):
@@ -1318,7 +1324,7 @@ class HybridSkillExecutor:
                     if await _dig_cover_pos(bx, by, bz, blk, adjacent=False):
                         dug += 1
 
-        return _cover_block_count(ctx.inventory()) >= min_blocks
+        return _ready()
 
     async def _ensure_crafting_table(self, ctx, *, force_local=False):
         if not force_local:
@@ -3112,8 +3118,9 @@ class HybridSkillExecutor:
         # Ensure solid cover blocks (including stone/cobble) BEFORE checking backup stone_pickaxe so coming out of stone_age
         # with 0 cobblestone still yields both >=24 bridging blocks AND a 2nd full-durability stone_pickaxe!
         if need_more_iron and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]):
-            if _cover_block_count(ctx.inventory()) < COVER_BLOCK_RESERVE or (not has_iron_pick and _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') < 2 and _stone_material_count(ctx.inventory()) < 3):
-                await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
+            want_stone = 3 if (not has_iron_pick and _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') < 2) else 0
+            if _cover_block_count(ctx.inventory()) < COVER_BLOCK_RESERVE or _stone_material_count(ctx.inventory()) < want_stone:
+                await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE, min_stone=want_stone)
         # v8 high-win-rate habit: carry 2x stone_pickaxe before descending so pick #1 never breaks halfway down!
         if need_more_iron and not has_iron_pick and _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') < 2 and _stone_material_count(ctx.inventory()) >= 3:
             if int(ctx.inventory().get('stick', 0)) < 2:

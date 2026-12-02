@@ -291,5 +291,38 @@ class MiningSprintFixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Path(__file__).resolve().parents[1]", src)
 
 
+    async def test_8_dirt_reserve_does_not_skip_real_stone_for_spare_pick(self):
+        """Even with dirt=30 (>= COVER_BLOCK_RESERVE), min_stone=3 must dig real stone, not dirt."""
+        inv = {"stone_pickaxe": 1, "dirt": 30, "cobblestone": 0}
+        pos = {"x": 0.5, "y": 64.0, "z": 0.5}
+        dug_names = []
+
+        async def handler(call, name, args):
+            if name == "observe":
+                return _ok(call, name, {"position": dict(pos), "inventory": dict(inv), "held_item": "stone_pickaxe", "health": 20, "food": 20, "nearby_entities": []})
+            if name == "inspect_block":
+                p = args["position"]
+                if p["y"] >= 64:
+                    return _ok(call, name, {"name": "dirt" if p["x"] > 0 else "air"})
+                return _ok(call, name, {"name": "stone"})
+            if name == "dig_block":
+                p = args["position"]
+                b = "dirt" if p["y"] >= 64 else "stone"
+                dug_names.append(b)
+                if b == "stone":
+                    inv["cobblestone"] += 1
+                else:
+                    inv["dirt"] += 1
+                return _ok(call, name, {"dug": b})
+            return _ok(call, name, {})
+
+        game = _FakeGame(handler)
+        ex = hs.HybridSkillExecutor(game, base_execute=game.execute)
+        ctx = hs._SkillContext({"id": "c8"}, {"position": dict(pos), "inventory": dict(inv), "held_item": "stone_pickaxe", "health": 20, "food": 20, "nearby_entities": []}, dict(inv))
+        ok = await ex._ensure_cover_blocks(ctx, min_blocks=hs.COVER_BLOCK_RESERVE, min_stone=3)
+        self.assertTrue(ok)
+        self.assertGreaterEqual(inv["cobblestone"], 3)
+        self.assertNotIn("dirt", dug_names)
+
 if __name__ == "__main__":
     unittest.main()
