@@ -24,13 +24,16 @@ def _steer_heading(stand, target_pos, fallback):
     return 'south' if dz > 0 else 'north'
 
 
-async def scan_diamond_face(game, stand):
+async def scan_diamond_face(game, stand, skip_positions=None):
     hits = []
     leads = []
     for ore in DIAMOND_ORES:
         result = await game._post('/find_blocks', types=[ore], radius=14, limit=12)
         for b in result.get('blocks') or ():
-            x, y, z = b['pos']
+            pt = tuple(b['pos'])
+            if skip_positions and pt in skip_positions:
+                continue
+            x, y, z = pt
             dx, dy, dz = x - stand[0], y - stand[1], z - stand[2]
             # Never quarry the floor directly under the player's feet.
             if (dx, dz) == (0, 0) and dy < 0:
@@ -62,6 +65,7 @@ async def mine_diamonds_step(game, args):
 
     steps = 0
     pickups = []
+    unreachable_ores = set()
     pos = await feet(game)
     avoid_cells.add(pos)
     bypass_streak = 0
@@ -99,7 +103,7 @@ async def mine_diamonds_step(game, args):
                 return out
 
             _LAST_DIAMOND_LEAD.pop(id(game), None)
-            hits = await scan_diamond_face(game, pos)
+            hits = await scan_diamond_face(game, pos, skip_positions=unreachable_ores)
             lead = _LAST_DIAMOND_LEAD.pop(id(game), None)
             mined = False
             for _, at, ore in hits:
@@ -109,11 +113,12 @@ async def mine_diamonds_step(game, args):
                     raise
                 except HarnessError as error:
                     if (
-                        error.code not in ('liquid_at_cut', 'out_of_reach', 'path_not_found', 'nothing_to_dig')
+                        error.code not in ('liquid_at_cut', 'out_of_reach', 'path_not_found', 'nothing_to_dig', 'unsafe_route')
                         or getattr(error, 'details', {}).get('dug')
                         or await feet(game) != pos
                     ):
                         raise
+                    unreachable_ores.add(tuple(at))
                 else:
                     mined = True
                     break

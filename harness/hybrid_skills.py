@@ -1077,6 +1077,11 @@ class HybridSkillExecutor:
                     # Block was already broken and dropped; only pickup hit unsafe_route -> proceed straight to sweep!
                     d_ok = True
                     await asyncio.sleep(0.35)
+                elif d_code == 'out_of_reach':
+                    # Move right next to placed crafting_table (fixes world-03 leaving crafting_table behind at Y=0!)
+                    await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 4500}, record_step=False)
+                    await self._refresh_obs(ctx)
+                    d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': True})
                 elif d_code in ('unsafe_route', 'path_not_found', 'timeout', 'route_blocked'):
                     d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': False})
                     if d_ok:
@@ -4156,8 +4161,8 @@ class HybridSkillExecutor:
             if not done and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
                 inv_d4 = ctx.inventory()
                 if int(inv_d4.get('crafting_table', 0)) <= 0 and (_count_matching(inv_d4, PLANK_TYPES) + _count_matching(inv_d4, WOOD_LOGS) * 4) < 4:
-                    # Try walking to any crafting_table within 32 blocks before reporting need_crafting_table
-                    ok_ct, found_ct, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': 32, 'limit': 4}, record_step=False)
+                    # Try walking to any crafting_table within 48 blocks before reporting need_crafting_table
+                    ok_ct, found_ct, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': 48, 'limit': 4}, record_step=False)
                     if ok_ct and isinstance(found_ct, list) and found_ct:
                         ctp = found_ct[0].get('position') if isinstance(found_ct[0], dict) else None
                         if isinstance(ctp, dict):
@@ -4166,6 +4171,67 @@ class HybridSkillExecutor:
                             done = await self._craft_and_equip_diamond_boots(ctx)
                             if done and _goal_met():
                                 return True, {'diamond_boots': True, 'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'), 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
+                    # Also check nearby mineshaft oak/dark_oak planks within 24 blocks (4 planks = instant crafting_table!)
+                    if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
+                        for ms_blk in ('oak_planks', 'dark_oak_planks'):
+                            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                                break
+                            ok_mp, found_mp, _ = await self._substep(ctx, 'find_blocks', {'block': ms_blk, 'radius': 24, 'limit': 6}, record_step=False)
+                            if ok_mp and isinstance(found_mp, list):
+                                for mp_ent in found_mp[:4]:
+                                    mp_pos = mp_ent.get('position') if isinstance(mp_ent, dict) else None
+                                    if isinstance(mp_pos, dict):
+                                        await self._substep(ctx, 'dig_block', {'position': {k: int(mp_pos[k]) for k in ('x', 'y', 'z')}, 'collect': True}, record_step=False)
+                                        await self._refresh_obs(ctx)
+                                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                                            break
+                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                            done = await self._craft_and_equip_diamond_boots(ctx)
+                            if done and _goal_met():
+                                return True, {'diamond_boots': True, 'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'), 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
+                    # Daytime-only self-rescue (NEVER surface at night!): require explicit isDay=True and early/mid daylight (<11000 ticks)!
+                    def _is_confirmed_daylight() -> bool:
+                        ti = ctx.obs.get('time') if isinstance(ctx.obs.get('time'), dict) else {}
+                        if ti.get('isDay') is not True:
+                            return False
+                        tod = ti.get('timeOfDay')
+                        if tod is not None and int(tod) >= 11000:
+                            return False
+                        return not self._is_dangerous_surface_night(ctx)
+
+                    if (
+                        not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+                        and _is_confirmed_daylight()
+                        and float(ctx.obs.get('health', 20)) >= 12.0
+                    ):
+                        from .nether_portal import NetherPortalBuilder
+                        climber_ct = NetherPortalBuilder(self, ctx)
+                        ct_dirs = ('north', 'east', 'south', 'west')
+                        for c_round in range(10):
+                            if not _is_confirmed_daylight() or float(ctx.obs.get('health', 20)) < 10.0:
+                                break
+                            cy_now = float((ctx.obs.get('position') or {}).get('y', -54))
+                            if cy_now >= 62.0:
+                                break
+                            step_climbed = 0
+                            for cd in ct_dirs:
+                                step_climbed = await climber_ct._ascend_staircase_steps(cd, steps=6)
+                                if step_climbed > 0:
+                                    break
+                            await self._refresh_obs(ctx)
+                            if step_climbed == 0:
+                                break
+                        if float((ctx.obs.get('position') or {}).get('y', -54)) >= 52.0 and not self._is_dangerous_surface_night(ctx):
+                            for _ in range(2):
+                                if (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) >= 8:
+                                    break
+                                if not await self._harvest_nearby_log(ctx):
+                                    break
+                            await self._ensure_planks(ctx, 4)
+                            if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
+                                done = await self._craft_and_equip_diamond_boots(ctx)
+                                if done and _goal_met():
+                                    return True, {'diamond_boots': True, 'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'), 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
                     if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
                         return False, {
                             'diamond_boots': False, 'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'),
@@ -4220,8 +4286,12 @@ class HybridSkillExecutor:
             await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'}, record_step=False)
         # Pre-descent crafting_table check: never descend to Y=-54 without a table or >=4 planks!
         if int(ctx.inventory().get('crafting_table', 0)) <= 0 and (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) < 4:
-            await self._reclaim_nearby_crafting_table(ctx, max_dist=24.0, max_dy=6.0)
-            if int(ctx.inventory().get('crafting_table', 0)) <= 0 and float((ctx.obs.get('position') or {}).get('y', 64)) >= 44.0:
+            await self._reclaim_nearby_crafting_table(ctx, max_dist=40.0, max_dy=12.0)
+            if (
+                int(ctx.inventory().get('crafting_table', 0)) <= 0
+                and float((ctx.obs.get('position') or {}).get('y', 64)) >= 44.0
+                and not self._is_dangerous_surface_night(ctx)
+            ):
                 if await self._harvest_nearby_log(ctx):
                     await self._ensure_planks(ctx, 4)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
@@ -4413,7 +4483,7 @@ class HybridSkillExecutor:
                                     stagnant_windows = 0
                                     recent_seg_positions.clear()
                                     continue
-                            await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 4}, record_step=False)
+                            await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 4, 'protected': True}, record_step=False)
                             await self._refresh_obs(ctx)
                             if stagnant_windows >= 2:
                                 stop_reason = 'stagnant_mining'
@@ -4457,22 +4527,52 @@ class HybridSkillExecutor:
                                 b_cut = await self._sync_bucket_state(ctx, radius_lava=6, radius_water=16, allow_ice_melt=False)
                                 if b_cut.get('hot_stuff'):
                                     lava_scooped = True
-                            # Underground hazard/aquifer/cave-ledge: break out horizontally across up to 3 candidate headings (dig_tunnel max steps=4).
+                            # If trapped at/below Y=-55 global lava sea (world-02 open_passage + liquid_at_cut:lava!), climb 4 blocks FIRST!
+                            cur_y_rec = float(cur.get('y', 0))
                             any_tunnel_moved = False
-                            for h_off in range(3):
-                                try_dir = headings[(headings.index(cur_dir) + h_off) % len(headings)]
-                                moved_any = False
-                                for _ in range(2):
-                                    ok_tun, _, _ = await self._substep(ctx, 'dig_tunnel', {'direction': try_dir, 'steps': 4}, record_step=False)
-                                    if not ok_tun:
+                            if cur_y_rec <= -55.0:
+                                from .nether_portal import NetherPortalBuilder
+                                climber_lv = NetherPortalBuilder(self, ctx)
+                                for h_off in range(len(headings)):
+                                    try_dir = headings[(headings.index(cur_dir) + h_off) % len(headings)]
+                                    climbed_lv = await climber_lv._ascend_staircase_steps(try_dir, steps=4)
+                                    await self._refresh_obs(ctx)
+                                    if climbed_lv >= 2:
+                                        cur_dir = try_dir
+                                        any_tunnel_moved = True
+                                        consecutive_blocked = max(0, consecutive_blocked - 1)
                                         break
-                                    moved_any = True
-                                    any_tunnel_moved = True
-                                if moved_any:
-                                    cur_dir = try_dir
-                                    break
-                            await self._refresh_obs(ctx)
-                            # Cave-ledge recovery (world-06): if ALL 3 dig_tunnel headings failed (unsupported_floor/open_passage),
+                            # Underground hazard/aquifer/cave-ledge: break out horizontally across ALL 4 headings with protected=True!
+                            if not any_tunnel_moved:
+                                for h_off in range(len(headings)):
+                                    try_dir = headings[(headings.index(cur_dir) + h_off) % len(headings)]
+                                    moved_any = False
+                                    for _ in range(2):
+                                        ok_tun, _, _ = await self._substep(ctx, 'dig_tunnel', {'direction': try_dir, 'steps': 4, 'protected': True}, record_step=False)
+                                        if not ok_tun:
+                                            break
+                                        moved_any = True
+                                        any_tunnel_moved = True
+                                    if moved_any:
+                                        cur_dir = try_dir
+                                        break
+                                await self._refresh_obs(ctx)
+                            # Flooded aquifer / boxed-in pocket recovery (world-01 Y=30): climb 4-5 blocks UNDERGROUND (cap Y<=42, NEVER surface at night!) to bypass over the aquifer ceiling!
+                            if not any_tunnel_moved and cur_y_rec < 38.0:
+                                from .nether_portal import NetherPortalBuilder
+                                climber_aq = NetherPortalBuilder(self, ctx)
+                                max_up = max(1, min(5, int(42.0 - cur_y_rec)))
+                                for h_off in range(len(headings)):
+                                    try_dir = headings[(headings.index(cur_dir) + h_off) % len(headings)]
+                                    climbed_aq = await climber_aq._ascend_staircase_steps(try_dir, steps=max_up)
+                                    await self._refresh_obs(ctx)
+                                    if climbed_aq >= 2:
+                                        await self._substep(ctx, 'dig_tunnel', {'direction': try_dir, 'steps': 4, 'protected': True}, record_step=False)
+                                        await self._refresh_obs(ctx)
+                                        cur_dir = try_dir
+                                        any_tunnel_moved = True
+                                        break
+                            # Cave-ledge recovery (world-06): if ALL dig_tunnel/climb headings failed (unsupported_floor/open_passage),
                             # walk along the cave floor onto a nearby solid stone/deepslate wall & clear stale local visited cells!
                             if not any_tunnel_moved:
                                 cur2 = ctx.obs.get('position') or cur

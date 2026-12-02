@@ -24,7 +24,7 @@ def _steer_heading(stand, target_pos, fallback):
     return 'south' if dz > 0 else 'north'
 
 
-async def scan_face(game, stand):
+async def scan_face(game, stand, skip_positions=None):
     hits = []
     leads = []
     ores = ORES
@@ -35,7 +35,10 @@ async def scan_face(game, stand):
     for ore in ores:
         result = await game._post('/find_blocks', types=[ore], radius=16, limit=12)
         for b in result.get('blocks') or ():
-            x, y, z = b['pos']
+            pt = tuple(b['pos'])
+            if skip_positions and pt in skip_positions:
+                continue
+            x, y, z = pt
             # Mine from the supported working face. Never quarry the floor under the bot.
             dx, dy, dz = x - stand[0], y - stand[1], z - stand[2]
             if (dx, dz) == (0, 0) and dy < 0:
@@ -60,6 +63,7 @@ async def mine_iron(game, args):
     steps = scans = level_segments = 0
     bypass_streak = 0
     pickups = []
+    unreachable_ores = set()
 
     def progress():
         out = {
@@ -86,7 +90,7 @@ async def mine_iron(game, args):
     try:
         while sum(p['raw_iron'] for p in pickups) < count:
             _LAST_LEAD.pop(id(game), None)
-            hits = await scan_face(game, pos)
+            hits = await scan_face(game, pos, skip_positions=unreachable_ores)
             lead = _LAST_LEAD.pop(id(game), None)
             scans += 1
             mined = False
@@ -98,11 +102,12 @@ async def mine_iron(game, args):
                 except HarnessError as error:
                     if (
                         error.code
-                        not in ('liquid_at_cut', 'out_of_reach', 'path_not_found', 'nothing_to_dig')
+                        not in ('liquid_at_cut', 'out_of_reach', 'path_not_found', 'nothing_to_dig', 'unsafe_route')
                         or getattr(error, 'details', {}).get('dug')
                         or await feet(game) != pos
                     ):
                         raise
+                    unreachable_ores.add(tuple(at))
                 else:
                     mined = True
                     break
@@ -142,7 +147,15 @@ async def mine_iron(game, args):
                 _only_no_blocks = bool(_atts) and all(
                     isinstance(a, dict) and a.get('reason') == 'no_building_blocks' for a in _atts
                 )
-                if error.code == 'route_blocked' and descent and bypass_streak < 3 and not _only_no_blocks:
+                if error.code == 'route_blocked' and not descent and use_avoid and avoid_cells and not _only_no_blocks:
+                    # Level iron gallery dead-end turnaround (prevents world-04 route_blocked loop when caves block 3 headings)
+                    try:
+                        direction, r = await cut_section(
+                            game, cut_dir, False, n, avoid_cells=set(), allow_revisit=True, dig_tool=tunnel_pick,
+                        )
+                    except HarnessError:
+                        raise error
+                elif error.code == 'route_blocked' and descent and bypass_streak < 3 and not _only_no_blocks:
                     # Cliff edge / cave / aquifer blocked all 4 downward cuts: bypass horizontally into fresh rock!
                     bypass_streak += 1
                     used_descent = False
