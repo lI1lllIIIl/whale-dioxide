@@ -2061,10 +2061,22 @@ class HybridSkillExecutor:
         if int(ctx.inventory().get('bucket', 0)) <= 0:
             return False
         pit = self._cached_water_pit
-        r_ok, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pit, 'item': 'bucket'})
+        await self._substep(ctx, 'interact_with_item', {'position': pit, 'item': 'bucket'})
         await self._refresh_obs(ctx)
+        if int(ctx.inventory().get('water_bucket', 0)) <= 0:
+            # If water landed on an adjacent block instead of exact pit coord, scan water source (level 0) within radius 6!
+            ok_fw, found_fw, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': 6, 'limit': 10}, record_step=False)
+            if ok_fw and isinstance(found_fw, list):
+                for ent in found_fw:
+                    wp = ent.get('position') if isinstance(ent, dict) else None
+                    wlvl = (ent.get('properties') or {}).get('level') if isinstance(ent, dict) else None
+                    if isinstance(wp, dict) and (wlvl is None or str(wlvl) == '0'):
+                        await self._substep(ctx, 'interact_with_item', {'position': {'x': int(wp['x']), 'y': int(wp['y']), 'z': int(wp['z'])}, 'item': 'bucket'})
+                        await self._refresh_obs(ctx)
+                        if int(ctx.inventory().get('water_bucket', 0)) > 0:
+                            break
         self._cached_water_pit = None
-        return bool(r_ok and int(ctx.inventory().get('water_bucket', 0)) > 0)
+        return int(ctx.inventory().get('water_bucket', 0)) > 0
 
     async def _sync_bucket_state(self, ctx, *, radius_lava=16, radius_water=36, allow_ice_melt=True):
         """Unified pre-diamond-pickaxe & travel bucket state machine:

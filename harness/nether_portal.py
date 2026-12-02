@@ -1450,25 +1450,8 @@ class NetherPortalBuilder:
                         meta['hot_stuff_scooped'] = True
                         if hasattr(self.ex, '_hot_stuff_achieved'):
                             self.ex._hot_stuff_achieved = True
-                elif (
-                    int(self.ctx.inventory().get('lava_bucket', 0)) <= 0
-                    and int(self.ctx.inventory().get('bucket', 0)) <= 0
-                    and int(self.ctx.inventory().get('water_bucket', 0)) >= 1
-                    and hasattr(self.ex, '_dig_1x1_safe_pit')
-                ):
-                    pit = await self.ex._dig_1x1_safe_pit(self.ctx, avoid_pos=_pt(*lava_pos), min_avoid_dist=3.0)
-                    if pit is not None:
-                        await self.ex._substep(self.ctx, 'interact_with_item', {'position': pit, 'item': 'water_bucket'})
-                        await self.ex._refresh_obs(self.ctx)
-                        if int(self.ctx.inventory().get('bucket', 0)) > 0:
-                            self.ex._cached_water_pit = pit
-                            await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*lava_pos), 'item': 'bucket'})
-                            await self.ex._refresh_obs(self.ctx)
-                            if int(self.ctx.inventory().get('lava_bucket', 0)) > 0:
-                                meta['hot_stuff_scooped'] = True
-                                self.ex._hot_stuff_achieved = True
-                                await self.ex._safely_dump_lava(self.ctx, pool_pos=_pt(*lava_pos))
-                            await self.ex._recover_cached_water_pit(self.ctx)
+                # With only 1 water_bucket (0 spare empty bucket), never risk lost_water_bucket on a pit swap right
+                # before casting obsidian (fixes preportal2 world-03!). Only scoop Hot Stuff here when holding >=2 buckets.
 
             if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
                 return False, {**meta, 'reason': 'lost_water_bucket'}
