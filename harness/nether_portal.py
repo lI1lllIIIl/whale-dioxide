@@ -1154,13 +1154,15 @@ class NetherPortalBuilder:
                 # If lava is directly below, ONLY mine while water covers the top so lava cools immediately on break!
                 if below == 'lava' and above != 'water':
                     continue
-                # Never breach a lower lava pocket by digging obsidian directly beside uncovered lava!
+                # Never breach a lower lava pocket by dry-digging obsidian beside uncovered lava;
+                # HOWEVER when water sits directly on top (above == 'water') and we stay on dry bank (defer_collect=True),
+                # water immediately pours into the mined cell and cools any adjacent lava safely (fixes natural w03 0/10 obsidian!).
                 side_lava = False
                 for dx, dz in CARDINAL_2D:
                     if await self._inspect((opos[0] + dx, opos[1], opos[2] + dz)) == 'lava':
                         side_lava = True
                         break
-                if side_lava:
+                if side_lava and above != 'water':
                     continue
                 # Stand on dry bank when within reach so underwater dig slowdown (5x) & lava walks never trigger
                 if stand_pos is not None and _dist3(_pt(*stand_pos), opos) <= 4.2:
@@ -1253,7 +1255,7 @@ class NetherPortalBuilder:
         rejected_lava: set[tuple[int, int, int]] = self.ex._rejected_portal_lava
         cluster_fail_counts: dict[tuple[int, int, int], int] = {}
         last_lava_fail = 'no_lava_pool_found'
-        max_cycles = 10
+        max_cycles = 16
         for cycle in range(max_cycles):
             if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
                 break
