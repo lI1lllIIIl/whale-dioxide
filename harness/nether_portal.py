@@ -1756,7 +1756,15 @@ class NetherPortalBuilder:
             ob_pts.sort(key=lambda pos: _dist3(cur_op, pos))
             if ob_pts:
                 ob_t = ob_pts[0]
-                await self.ex._stepwise_move(self.ctx, {'x': int(ob_t['x']), 'z': int(ob_t['z'])}, max_hop=10.0, arrival_dist=3.0)
+                if cur_y_ob < 48.0:
+                    # Wave-30B: Underground, only take a direct <=2.5s path to nearby obsidian — NEVER route 23s around a dark skeleton cavern!
+                    await self.ex._substep(
+                        self.ctx, 'navigate_1321',
+                        {'position': {'x': int(ob_t['x']), 'y': int(ob_t['y']), 'z': int(ob_t['z'])}, 'range': 2.5, 'timeout': 2500},
+                        record_step=False,
+                    )
+                else:
+                    await self.ex._stepwise_move(self.ctx, {'x': int(ob_t['x']), 'z': int(ob_t['z'])}, max_hop=10.0, arrival_dist=3.0)
                 await self.ex._refresh_obs(self.ctx)
                 cur_op2 = self.ctx.obs.get('position') or cur_op
                 if _dist3(cur_op2, ob_t) > 4.5 and abs(float(ob_t.get('y', 0)) - float(cur_op2.get('y', 0))) <= 4.0 and _dist3(cur_op2, ob_t) <= 32.0:

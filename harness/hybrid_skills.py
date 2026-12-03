@@ -1180,6 +1180,14 @@ class HybridSkillExecutor:
                             if int(ctx.inventory().get('crafting_table', 0)) <= 0:
                                 await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('crafting_table',)))
                             break
+            if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                # Wave-30A: Free a slot if full & step onto dug table coord + sweep drop so portable crafting_table is NEVER lost!
+                await self._drop_junk_if_full(ctx, min_empty_slots=2, max_drops=3)
+                await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'range': 0.8, 'timeout': 2500}, record_step=False)
+                await self._refresh_obs(ctx)
+                if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                    await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('crafting_table',)))
+                    await self._refresh_obs(ctx)
             return int(ctx.inventory().get('crafting_table', 0)) > 0
         return False
 
