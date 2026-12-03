@@ -466,7 +466,11 @@ class NetherPortalBuilder:
                 if (side_a not in open_set and side_b not in open_set) or (flank_a not in open_set and flank_b not in open_set):
                     sealed_corridor = True
 
-        if (not sealed_corridor) or h_dist <= 12.0 or (is_creeper and h_dist <= 10.0):
+        # Wave-27A: If safely sealed behind a solid 2-block wall inside a 1x2 corridor (and hostile > 3.5m,
+        # not a creeper right on the wall <= 5m), STAY safely behind the wall and abort climbing cleanly —
+        # NEVER call _run_escape_and_heal to sprint 20 blocks backwards down a staircase into an open mob cave!
+        need_escape = (not sealed_corridor) or h_dist <= 3.5 or (is_creeper and h_dist <= 5.0)
+        if need_escape:
             if hasattr(self.ex, '_run_escape_and_heal'):
                 await self.ex._run_escape_and_heal(self.ctx, {'min_safe_distance': 16})
                 await self.ex._refresh_obs(self.ctx)
@@ -475,6 +479,79 @@ class NetherPortalBuilder:
         if h_after <= 12.0 or (c_after and h_after <= 10.0):
             return 'abort'
         return 'continue'
+
+    async def _safe_descend_staircase(self, heading: str, steps: int = 8):
+        """Wave-27B: Hostile-aware descending staircase toward lava:
+        - If a same-level hostile is within 15m (e.g. w02 breaching a skeleton cave at Y=-18!),
+          immediately seal any open 2-block doorway toward the hostile, rotate into SOLID rock away
+          from the hostile (steps<=4), or abort cleanly if exposed within 8.5m (creeper 10.5m).
+        """
+        h_dist, is_creeper, h_pos = self._nearest_same_level_hostile(max_dist=15.0)
+        use_heading = heading
+        use_steps = steps
+        if h_dist <= 15.0:
+            cur = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+            fx = math.floor(float(cur.get('x', 0)))
+            fy = math.floor(float(cur.get('y', 0)))
+            fz = math.floor(float(cur.get('z', 0)))
+            open_set = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
+            # Seal open 2-block doorway toward hostile if breached into a cave!
+            sealed_toward = False
+            if h_pos is not None and h_dist <= 14.0 and h_dist > 1.8:
+                dx_h = float(h_pos['x']) - float(cur.get('x', 0))
+                dz_h = float(h_pos['z']) - float(cur.get('z', 0))
+                if abs(dx_h) >= abs(dz_h):
+                    hdx, hdz = (1 if dx_h >= 0 else -1), 0
+                else:
+                    hdx, hdz = 0, (1 if dz_h >= 0 else -1)
+                c_low = (fx + hdx, fy, fz + hdz)
+                c_high = (fx + hdx, fy + 1, fz + hdz)
+                inv = self.ctx.inventory()
+                cover_item = None
+                for min_cnt in (2, 1):
+                    for blk in (
+                        'cobblestone', 'cobbled_deepslate', 'dirt', 'deepslate', 'stone',
+                        'tuff', 'andesite', 'diorite', 'granite', 'netherrack',
+                    ):
+                        if int(inv.get(blk, 0)) >= min_cnt:
+                            cover_item = blk
+                            break
+                    if cover_item is not None:
+                        break
+                if cover_item is not None:
+                    for cell in (c_low, c_high):
+                        if (await self._inspect(cell)) in (AIR_BLOCKS | NON_SOLID_BLOCKS):
+                            await self._place_at(cover_item, cell)
+                    await self.ex._refresh_obs(self.ctx)
+                if (await self._inspect(c_low)) not in open_set and (await self._inspect(c_high)) not in open_set:
+                    sealed_toward = True
+
+            # Choose a solid-rock heading pointing AWAY from hostile so we never dig into the mob cavern!
+            cand_dirs = list(CARDINAL_HEADINGS)
+            if h_pos is not None:
+                vx = float(h_pos['x']) - float(cur.get('x', 0))
+                vz = float(h_pos['z']) - float(cur.get('z', 0))
+                cand_dirs.sort(key=lambda d: HEADING_DELTA[d][0] * vx + HEADING_DELTA[d][1] * vz)
+            solid_away = None
+            for d_try in cand_dirs:
+                ddx, ddz = HEADING_DELTA[d_try]
+                c_mid = await self._inspect((fx + ddx, fy, fz + ddz))
+                c_dn = await self._inspect((fx + ddx, fy - 1, fz + ddz))
+                if c_mid not in open_set and c_dn not in open_set:
+                    solid_away = d_try
+                    break
+            if (h_dist <= 8.5 or (is_creeper and h_dist <= 10.5)) and not sealed_toward:
+                return False, {'code': 'hostile_nearby', 'message': f'hostile_nearby ({h_dist:.1f}m) during descent'}, {}
+            if solid_away is None:
+                return False, {'code': 'hostile_nearby', 'message': f'no solid-rock descent away from hostile ({h_dist:.1f}m)'}, {}
+            use_heading = solid_away
+            use_steps = min(steps, 4)
+
+        return await self.ex._substep(
+            self.ctx,
+            'dig_staircase',
+            self._with_dig_tool({'direction': use_heading, 'steps': use_steps}, tunnel=True, protected=True),
+        )
 
     async def _ascend_staircase_steps(self, direction: str, steps: int = 8, *, stop_on_gravel: bool = False) -> int:
         """Safely carve an ascending 1x2 staircase (+1 forward, +1 up per step), guarding against falling gravel/sand."""
@@ -1291,11 +1368,7 @@ class NetherPortalBuilder:
                 cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             heading = CARDINAL_HEADINGS[heading_idx % 4]
             if cur_y > -48:
-                ok, res_or_err, _ = await self.ex._substep(
-                    self.ctx,
-                    'dig_staircase',
-                    self._with_dig_tool({'direction': heading, 'steps': 8}, tunnel=True, protected=True),
-                )
+                ok, res_or_err, _ = await self._safe_descend_staircase(heading, steps=8)
             else:
                 ok, res_or_err, _ = await self.ex._substep(
                     self.ctx,
@@ -1761,9 +1834,7 @@ class NetherPortalBuilder:
                     for _ in range(3):
                         if float((self.ctx.obs.get('position') or {}).get('y', 64)) <= -50:
                             break
-                        d_ok, d_err, _ = await self.ex._substep(
-                            self.ctx, 'dig_staircase', self._with_dig_tool({'direction': heading_l, 'steps': 8}, tunnel=True, protected=True)
-                        )
+                        d_ok, d_err, _ = await self._safe_descend_staircase(heading_l, steps=8)
                         await self.ex._refresh_obs(self.ctx)
                         if not d_ok:
                             if isinstance(d_err, dict):
@@ -1776,9 +1847,7 @@ class NetherPortalBuilder:
                     if not hit_lava_desc and (cur_yl - after_yl) < 1.5:
                         relocated = await self._relocate_for_descent(last_err_msg=last_desc_err, attempt=cycle)
                         if relocated and float((self.ctx.obs.get('position') or {}).get('y', after_yl)) > -48:
-                            await self.ex._substep(
-                                self.ctx, 'dig_staircase', self._with_dig_tool({'direction': heading_l, 'steps': 8}, tunnel=True, protected=True)
-                            )
+                            await self._safe_descend_staircase(heading_l, steps=8)
                             await self.ex._refresh_obs(self.ctx)
                 else:
                     t_ok_l, t_err_l, _ = await self.ex._substep(
@@ -1902,7 +1971,7 @@ class NetherPortalBuilder:
                         for _ in range(3):
                             if float((self.ctx.obs.get('position') or {}).get('y', cy_s2)) <= -50.0:
                                 break
-                            e_ok, e_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', self._with_dig_tool({'direction': CARDINAL_HEADINGS[h_esc % 4], 'steps': 8}, tunnel=True, protected=True))
+                            e_ok, e_err, _ = await self._safe_descend_staircase(CARDINAL_HEADINGS[h_esc % 4], steps=8)
                             await self.ex._refresh_obs(self.ctx)
                             if not e_ok:
                                 if isinstance(e_err, dict) and e_err.get('code') in ('liquid_at_cut', 'blocked_cut') and ((e_err.get('details') or {}).get('block') == 'lava' or 'lava' in str(e_err.get('message', '')).lower()):
@@ -1916,7 +1985,7 @@ class NetherPortalBuilder:
                     await self._ascend_staircase_steps(CARDINAL_HEADINGS[cycle % 4], steps=4)
                     await self.ex._refresh_obs(self.ctx)
                 elif cy_s2 > float(stand[1]) + 1.8:
-                    await self.ex._substep(self.ctx, 'dig_staircase', self._with_dig_tool({'direction': CARDINAL_HEADINGS[cycle % 4], 'steps': 4}, tunnel=True, protected=True))
+                    await self._safe_descend_staircase(CARDINAL_HEADINGS[cycle % 4], steps=4)
                     await self.ex._refresh_obs(self.ctx)
                 continue
 

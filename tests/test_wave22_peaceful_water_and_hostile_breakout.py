@@ -121,8 +121,8 @@ class TestWave22And23PeacefulWaterAndHostileDefense(unittest.TestCase):
             (11, 19, 5): 'stone',
             (11, 20, 5): 'air',
             (11, 21, 5): 'air',
-            (10, 21, 4): 'stone',
-            (10, 21, 6): 'stone',
+            (10, 21, 4): 'air',
+            (10, 21, 6): 'air',
         }
         dig_calls = []
         escaped = {'done': False}
