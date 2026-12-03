@@ -1004,6 +1004,17 @@ class NetherPortalBuilder:
                             climbed_aq = await self._ascend_staircase_steps(t_dir, steps=min(4, int(round(dy_w))))
                             if climbed_aq > 0:
                                 ascended_to_aquifer = True
+                        elif math.hypot(dx_w, dz_w) <= 10.0 and -10.0 <= dy_w <= -2.0:
+                            # Wave-26: Underground aquifer directly below us at night (e.g. Y=40 while standing at Y=48):
+                            # staircase safely DOWN to it instead of tunneling above it for 20 minutes!
+                            d_ok_aq, _, _ = await self.ex._substep(
+                                self.ctx, 'dig_staircase',
+                                self._with_dig_tool({'direction': t_dir, 'steps': min(4, int(round(-dy_w)))}, tunnel=True, protected=True),
+                                record_step=False,
+                            )
+                            await self.ex._refresh_obs(self.ctx)
+                            if d_ok_aq:
+                                ascended_to_aquifer = True
                 if not ascended_to_aquifer:
                     nh_night, _, _ = self._nearest_same_level_hostile(max_dist=12.0)
                     if nh_night <= 12.0:
