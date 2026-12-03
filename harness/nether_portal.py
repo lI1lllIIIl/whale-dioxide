@@ -169,7 +169,7 @@ class NetherPortalBuilder:
     def _tunnel_dig_tool(self) -> str | None:
         inv = self.ctx.inventory()
         held = self.ctx.obs.get('held_item')
-        for pick in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'):
+        for pick in ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'):
             if int(inv.get(pick, 0)) > 0 or held == pick:
                 return pick
         return None
@@ -719,10 +719,10 @@ class NetherPortalBuilder:
             return True
 
         # Ascend staircase bursts toward underground aquifers (Y=44 cap at night — NEVER expose to surface night!)
-        # or surface rivers/oceans (Y=64 by day; 16 bursts reaches surface from Y=-54 in a single call!).
+        # or surface rivers/oceans (Y=64 by day; 24 bursts reliably reaches surface from Y=-54 in a single call!).
         heading_idx = 0
         zero_climb_streak = 0
-        for _ in range(16):
+        for _ in range(24):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             is_day_wb = (self.ctx.obs.get('time') or {}).get('is_day')
             if is_day_wb is None:
