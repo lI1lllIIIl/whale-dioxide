@@ -4245,13 +4245,12 @@ class HybridSkillExecutor:
             },
         )
 
-    async def _craft_surplus_diamond_gear(self, ctx, *, allow_pickaxe_without_boots: bool = False):
+    async def _craft_surplus_diamond_gear(self, ctx):
         """Optional post-boots bridge: spend ONLY surplus diamonds already in inventory
         in priority order: diamond_pickaxe (3) -> diamond_sword (2) -> remaining diamond armor.
-        When allow_pickaxe_without_boots=True (Wave-32B iron_pickaxe exhaustion rescue), crafts ONLY diamond_pickaxe."""
+        Never delays or fails diamond_boots completion."""
         crafted_extra = []
-        has_boots_sg = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
-        if not has_boots_sg and not allow_pickaxe_without_boots:
+        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
             return crafted_extra
         if int(ctx.inventory().get('diamond', 0)) < 2:
             return crafted_extra
@@ -4279,9 +4278,6 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
                 if ok or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
                     crafted_extra.append('diamond_pickaxe')
-
-        if not has_boots_sg:
-            return crafted_extra
 
         # 2) diamond_sword (2 diamonds + 1 stick)
         if int(ctx.inventory().get('diamond', 0)) >= 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
@@ -4543,12 +4539,7 @@ class HybridSkillExecutor:
                             'hint': 'Already have >=4 diamonds for diamond_boots but 0 crafting_table and <4 planks/logs; recover crafting_table or surface wood first.',
                         }
 
-        # 2) Strictly require iron_pickaxe (or better); if holding >=3 diamonds & diamond_pickaxe is wanted, craft diamond_pickaxe first!
-        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
-            if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
-                await self._craft_surplus_diamond_gear(ctx, allow_pickaxe_without_boots=True)
-                await self._reclaim_nearby_crafting_table(ctx)
-                await self._refresh_obs(ctx)
+        # 2) Strictly require iron_pickaxe (or better); if holding raw_iron >= 3 on-site, smelt & craft a fresh iron_pickaxe!
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
             if int(ctx.inventory().get('iron_ingot', 0)) < 3 and int(ctx.inventory().get('raw_iron', 0)) >= 3:
                 await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
@@ -4695,15 +4686,8 @@ class HybridSkillExecutor:
                 await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
                 await self._refresh_obs(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
-                # Wave-32B: If last iron_pickaxe broke while holding >=3 diamonds and diamond_pickaxe is wanted,
-                # immediately craft diamond_pickaxe (1,561 durability) directly via _craft_surplus_diamond_gear instead of failing!
-                if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
-                    await self._craft_surplus_diamond_gear(ctx, allow_pickaxe_without_boots=True)
-                    await self._reclaim_nearby_crafting_table(ctx)
-                    await self._refresh_obs(ctx)
-                if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
-                    stop_reason = 'pickaxe_exhausted'
-                    break
+                stop_reason = 'pickaxe_exhausted'
+                break
             # With /dig {"tool": "stone_pickaxe"}, deepslate tunneling consumes ONLY stone_pickaxe while iron_pickaxe stays
             # 100% reserved for diamond_ore! Keep 2x stone_pickaxe when wood/sticks are plentiful, else 1.
             can_craft_table = (
@@ -5059,18 +5043,14 @@ class HybridSkillExecutor:
                     'reason': stop_reason,
                     'position': ctx.obs.get('position'),
                 }
-            # Last-chance craft check before reporting pickaxe_exhausted (fixes w08 & Wave-31 9301_iron w03 breaking last iron_pickaxe on 3rd diamond!)
+            # Last-chance craft check before reporting pickaxe_exhausted (fixes w08 breaking last iron_pickaxe on 3rd diamond AFTER boots!)
             if (want_pick and not has_dpick_now and diamonds_now >= 3) or (not has_boots_now and diamonds_now >= 4):
                 await self._craft_and_equip_diamond_boots(ctx)
                 await self._refresh_obs(ctx)
-                if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
-                    await self._craft_surplus_diamond_gear(ctx, allow_pickaxe_without_boots=True)
-                    await self._reclaim_nearby_crafting_table(ctx)
-                    await self._refresh_obs(ctx)
                 has_boots_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
                 has_dpick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
                 diamonds_now = int(ctx.inventory().get('diamond', 0))
-                if _goal_met() or (want_pick and has_dpick_now and not already_has_dpick):
+                if _goal_met():
                     return True, {
                         'diamond_boots': has_boots_now,
                         'diamond_pickaxe': has_dpick_now,
@@ -5080,16 +5060,6 @@ class HybridSkillExecutor:
                         'reason': 'crafted_on_final_pickaxe',
                         'position': ctx.obs.get('position'),
                     }
-            if want_pick and has_dpick_now and not already_has_dpick:
-                return True, {
-                    'diamond_boots': has_boots_now,
-                    'diamond_pickaxe': has_dpick_now,
-                    'diamonds': diamonds_now,
-                    'segments': segments_done,
-                    'lava_scooped': lava_scooped,
-                    'reason': 'crafted_on_final_pickaxe',
-                    'position': ctx.obs.get('position'),
-                }
             return False, {
                 'diamond_boots': has_boots_now,
                 'diamond_pickaxe': has_dpick_now,
@@ -5114,7 +5084,6 @@ class HybridSkillExecutor:
             diamonds_now > initial_diamonds
             or lava_scooped
             or (has_boots_now and not already_has_boots and not want_pick)
-            or (want_pick and has_dpick_now and not already_has_dpick)
             or (not hard_stop and (descended_far or (cur_y <= target_y + 2 and net_horiz >= 12.0)))
         )
         if _goal_met():

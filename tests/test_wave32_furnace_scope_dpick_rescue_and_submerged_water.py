@@ -88,10 +88,9 @@ class TestWave32Fixes(unittest.TestCase):
         self.assertEqual(len(smelt_calls), 1)
         self.assertEqual(ctx.obs['inventory'].get('bucket', 0), 1)
 
-    def test_32b_craft_diamond_pickaxe_on_final_iron_pickaxe_break_without_boots(self):
-        """Wave-32B: When iron_ready calls skill_mine_diamond_boots(craft_diamond_pickaxe=True)
-        and breaks its last iron_pickaxe while holding 3 diamonds + 2 sticks (no boots yet),
-        it crafts diamond_pickaxe immediately instead of failing with pickaxe_exhausted."""
+    def test_32b_strict_diamond_boots_priority_never_crafts_dpick_before_boots(self):
+        """Strict priority invariant: diamond_boots ALWAYS has higher priority than diamond_pickaxe.
+        With 3 diamonds and NO diamond_boots yet, NEVER spend diamonds on diamond_pickaxe."""
         ex = HybridSkillExecutor(game=None, base_execute=None)
         ex._refresh_obs = _noop
         ex._safe_auto_eat = _noop
@@ -116,14 +115,8 @@ class TestWave32Fixes(unittest.TestCase):
         crafted_items = []
 
         async def fake_safe_craft(c, item, count=1):
-            inv = c.obs['inventory']
-            if item == 'diamond_pickaxe' and inv.get('diamond', 0) >= 3 and inv.get('stick', 0) >= 2:
-                inv['diamond'] -= 3
-                inv['stick'] -= 2
-                inv['diamond_pickaxe'] = 1
-                crafted_items.append(item)
-                return True, {}
-            return False, {}
+            crafted_items.append(item)
+            return True, {}
 
         async def fake_substep(c, tool, args, record_step=True):
             if tool == 'mine_diamonds_step':
@@ -134,9 +127,9 @@ class TestWave32Fixes(unittest.TestCase):
         ex._substep = fake_substep
 
         ok, meta = asyncio.run(ex._run_mine_diamond_boots(ctx, {'target_y': -54, 'max_segments': 1, 'craft_diamond_pickaxe': True}))
-        self.assertTrue(ok)
-        self.assertIn('diamond_pickaxe', crafted_items)
-        self.assertTrue(meta.get('diamond_pickaxe'))
+        self.assertFalse(ok)
+        self.assertNotIn('diamond_pickaxe', crafted_items)
+        self.assertEqual(ctx.obs['inventory'].get('diamond', 0), 3)
 
     def test_32b_smelt_iron_reserves_2_sticks_for_diamond_pickaxe(self):
         """Wave-32B: _run_smelt_iron_gear must not spend the last 2 sticks on a 2nd stone_pickaxe
