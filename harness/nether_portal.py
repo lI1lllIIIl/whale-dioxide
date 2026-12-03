@@ -362,6 +362,120 @@ class NetherPortalBuilder:
                 return True
         return False
 
+    def _nearest_same_level_hostile(self, max_dist: float = 16.0) -> tuple[float, bool, dict | None]:
+        """Return (dist, is_creeper, pos_dict_or_none) for nearest same-level hostile within max_dist."""
+        pos = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(pos.get('y', 64))
+        best_dist = float('inf')
+        best_creeper = False
+        best_pos: dict | None = None
+        for ent in (self.ctx.obs.get('nearby_entities') or ()):
+            if not isinstance(ent, dict):
+                continue
+            ename = str(ent.get('name') or '').lower()
+            etype = str(ent.get('type') or '').lower()
+            if etype != 'hostile' and ename not in (
+                'creeper', 'skeleton', 'zombie', 'spider', 'cave_spider',
+                'witch', 'bogged', 'stray', 'drowned', 'enderman',
+            ):
+                continue
+            ep = ent.get('position') or ent.get('pos')
+            ep_dict: dict | None = None
+            if isinstance(ep, dict) and 'x' in ep and 'z' in ep:
+                ey = float(ep.get('y', cur_y))
+                edist = _dist3(pos, ep)
+                ep_dict = {'x': float(ep['x']), 'y': ey, 'z': float(ep['z'])}
+            elif isinstance(ep, (list, tuple)) and len(ep) >= 3:
+                ey = float(ep[1])
+                edist = _dist3(pos, ep)
+                ep_dict = {'x': float(ep[0]), 'y': ey, 'z': float(ep[2])}
+            else:
+                ey = cur_y
+                edist = float(ent.get('dist') or ent.get('distance') or 99.0)
+            if abs(ey - cur_y) <= 6.0 and edist <= max_dist and edist < best_dist:
+                best_dist = edist
+                best_creeper = 'creeper' in ename
+                best_pos = ep_dict
+        return best_dist, best_creeper, best_pos
+
+    async def _handle_zero_climb_breakout(self, heading_idx: int) -> str:
+        """Handle 4-direction ascent stall safely:
+        - No hostile within 16m: genuine overhead gravel/water stall -> protected 4-block horizontal breakout.
+        - Hostile within 16m: NEVER call dig_tunnel while exposed (mobs outrun tunneling)!
+          Instead: immediately place a 2-block wall toward the mob (0.3s tunnel seal / arrow cover),
+          run _run_escape_and_heal, and abort climbing if hostile remains within 12m.
+        Returns 'continue' or 'abort'.
+        """
+        h_dist, is_creeper, h_pos = self._nearest_same_level_hostile(max_dist=16.0)
+        if h_dist > 16.0:
+            if self._tunnel_dig_tool() is None:
+                return 'abort'
+            for t_off in range(4):
+                td_try = CARDINAL_HEADINGS[(heading_idx + t_off) % 4]
+                t_ok, _, _ = await self.ex._substep(
+                    self.ctx, 'dig_tunnel',
+                    self._with_dig_tool({'direction': td_try, 'steps': 4}, tunnel=True, protected=True),
+                    record_step=False,
+                )
+                await self.ex._refresh_obs(self.ctx)
+                if t_ok:
+                    break
+            return 'continue'
+
+        # Hostile within 16m: NEVER dig_tunnel in front of a mob!
+        cur = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+        fx = math.floor(float(cur.get('x', 0)))
+        fy = math.floor(float(cur.get('y', 0)))
+        fz = math.floor(float(cur.get('z', 0)))
+        inv = self.ctx.inventory()
+        cover_item = None
+        for min_cnt in (2, 1):
+            for blk in (
+                'cobblestone', 'cobbled_deepslate', 'dirt', 'deepslate', 'stone',
+                'tuff', 'andesite', 'diorite', 'granite', 'netherrack',
+            ):
+                if int(inv.get(blk, 0)) >= min_cnt:
+                    cover_item = blk
+                    break
+            if cover_item is not None:
+                break
+
+        sealed_corridor = False
+        if cover_item is not None and h_pos is not None and h_dist > 1.8:
+            dx_h = float(h_pos['x']) - float(cur.get('x', 0))
+            dz_h = float(h_pos['z']) - float(cur.get('z', 0))
+            if abs(dx_h) >= abs(dz_h):
+                hdx, hdz = (1 if dx_h >= 0 else -1), 0
+            else:
+                hdx, hdz = 0, (1 if dz_h >= 0 else -1)
+            c_low = (fx + hdx, fy, fz + hdz)
+            c_high = (fx + hdx, fy + 1, fz + hdz)
+            for cell in (c_low, c_high):
+                cname = await self._inspect(cell)
+                if cname in AIR_BLOCKS or cname in NON_SOLID_BLOCKS:
+                    await self._place_at(cover_item, cell)
+            await self.ex._refresh_obs(self.ctx)
+            open_set = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
+            low_solid = (await self._inspect(c_low)) not in open_set
+            high_solid = (await self._inspect(c_high)) not in open_set
+            if low_solid and high_solid:
+                side_a = await self._inspect((fx - hdz, fy + 1, fz + hdx))
+                side_b = await self._inspect((fx + hdz, fy + 1, fz - hdx))
+                flank_a = await self._inspect((fx + hdx - hdz, fy + 1, fz + hdz + hdx))
+                flank_b = await self._inspect((fx + hdx + hdz, fy + 1, fz + hdz - hdx))
+                if (side_a not in open_set and side_b not in open_set) or (flank_a not in open_set and flank_b not in open_set):
+                    sealed_corridor = True
+
+        if (not sealed_corridor) or h_dist <= 12.0 or (is_creeper and h_dist <= 10.0):
+            if hasattr(self.ex, '_run_escape_and_heal'):
+                await self.ex._run_escape_and_heal(self.ctx, {'min_safe_distance': 16})
+                await self.ex._refresh_obs(self.ctx)
+
+        h_after, c_after, _ = self._nearest_same_level_hostile(max_dist=16.0)
+        if h_after <= 12.0 or (c_after and h_after <= 10.0):
+            return 'abort'
+        return 'continue'
+
     async def _ascend_staircase_steps(self, direction: str, steps: int = 8, *, stop_on_gravel: bool = False) -> int:
         """Safely carve an ascending 1x2 staircase (+1 forward, +1 up per step), guarding against falling gravel/sand."""
         dx, dz = HEADING_DELTA[direction]
@@ -763,15 +877,8 @@ class NetherPortalBuilder:
                                 z0 += 1
                                 h0 += 1
                                 if z0 >= 4:
-                                    for t_off in range(4):
-                                        t_ok, _, _ = await self.ex._substep(
-                                            self.ctx, 'dig_tunnel',
-                                            self._with_dig_tool({'direction': CARDINAL_HEADINGS[(h0 + t_off) % 4], 'steps': 4}, tunnel=True, protected=True),
-                                            record_step=False,
-                                        )
-                                        await self.ex._refresh_obs(self.ctx)
-                                        if t_ok:
-                                            break
+                                    if await self._handle_zero_climb_breakout(h0) == 'abort':
+                                        return False
                                     z0 = 0
                             elif climbed0 < 3:
                                 z0 = 0
@@ -815,36 +922,8 @@ class NetherPortalBuilder:
                 zero_climb_streak += 1
                 heading_idx += 1
                 if zero_climb_streak >= 4:
-                    # Overhead gravel/water/mob-cavern blocked all 4 ascent headings: punch a protected horizontal tunnel AWAY from any nearby hostile mob!
-                    cur_b = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
-                    bx_b, bz_b = float(cur_b.get('x', 0)), float(cur_b.get('z', 0))
-                    h_vec = None
-                    best_hd = 16.0
-                    for ent in (self.ctx.obs.get('nearby_entities') or ()):
-                        if not isinstance(ent, dict):
-                            continue
-                        en = str(ent.get('name') or '').lower()
-                        et = str(ent.get('type') or '').lower()
-                        if et != 'hostile' and en not in ('creeper', 'skeleton', 'zombie', 'spider', 'cave_spider', 'witch', 'bogged', 'stray', 'drowned', 'enderman'):
-                            continue
-                        ep = ent.get('position') or ent.get('pos')
-                        if isinstance(ep, dict) and 'x' in ep and 'z' in ep:
-                            hd = _dist3(cur_b, ep)
-                            if hd < best_hd:
-                                best_hd = hd
-                                h_vec = (float(ep['x']) - bx_b, float(ep['z']) - bz_b)
-                    t_dirs = [CARDINAL_HEADINGS[(heading_idx + t_off) % 4] for t_off in range(4)]
-                    if h_vec is not None:
-                        t_dirs.sort(key=lambda d: HEADING_DELTA[d][0] * h_vec[0] + HEADING_DELTA[d][1] * h_vec[1])
-                    for td_try in t_dirs:
-                        t_ok, _, _ = await self.ex._substep(
-                            self.ctx, 'dig_tunnel',
-                            self._with_dig_tool({'direction': td_try, 'steps': 4}, tunnel=True, protected=True),
-                            record_step=False,
-                        )
-                        await self.ex._refresh_obs(self.ctx)
-                        if t_ok:
-                            break
+                    if await self._handle_zero_climb_breakout(heading_idx) == 'abort':
+                        return False
                     zero_climb_streak = 0
             elif climbed < 3:
                 zero_climb_streak = 0
@@ -889,15 +968,8 @@ class NetherPortalBuilder:
                             dawn_zero += 1
                             tun_idx += 1
                             if dawn_zero >= 4:
-                                for d_off in range(4):
-                                    dt_ok, _, _ = await self.ex._substep(
-                                        self.ctx, 'dig_tunnel',
-                                        self._with_dig_tool({'direction': CARDINAL_HEADINGS[(tun_idx + d_off) % 4], 'steps': 4}, tunnel=True, protected=True),
-                                        record_step=False,
-                                    )
-                                    await self.ex._refresh_obs(self.ctx)
-                                    if dt_ok:
-                                        break
+                                if await self._handle_zero_climb_breakout(tun_idx) == 'abort':
+                                    return False
                                 dawn_zero = 0
                         elif cl_d < 3:
                             dawn_zero = 0
@@ -933,6 +1005,11 @@ class NetherPortalBuilder:
                             if climbed_aq > 0:
                                 ascended_to_aquifer = True
                 if not ascended_to_aquifer:
+                    nh_night, _, _ = self._nearest_same_level_hostile(max_dist=12.0)
+                    if nh_night <= 12.0:
+                        if await self._handle_zero_climb_breakout(tun_idx) == 'abort':
+                            return False
+                        continue
                     t_ok, t_err, _ = await self.ex._substep(
                         self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
                     )

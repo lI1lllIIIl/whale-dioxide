@@ -115,6 +115,8 @@ def run_worker(
                         if needle in line and ms_name not in saved_ms:
                             saved_ms.add(ms_name)
                             snap = save_milestones_dir / f'NATCKPT_seed{seed}_{ms_name}'
+                            if (snap / 'world').exists():
+                                continue
                             smeta = {
                                 'seed': seed, 'tag': tag, 'username': username, 'milestone': ms_name,
                                 'advancement': needle, 'source_ckpt': str(ckpt_dir),
