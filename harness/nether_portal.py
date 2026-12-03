@@ -718,8 +718,8 @@ class NetherPortalBuilder:
                 int(math.floor(float(cur0['z']))),
             )
         init_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
-        init_rw = 16 if init_y_w < 40.0 else 48
-        init_ri = 12 if init_y_w < 40.0 else 36
+        init_rw = 10 if init_y_w < 58.0 else 48
+        init_ri = 8 if init_y_w < 58.0 else 36
         if await self._try_acquire_local_water(radius_water=init_rw, radius_ice=init_ri):
             await self._escape_surface_water_to_shore()
             return True
@@ -775,7 +775,7 @@ class NetherPortalBuilder:
         if int(inv.get('bucket', 0)) <= 0 and int(inv.get('lava_bucket', 0)) <= 0:
             return False
         pre_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
-        if await self._try_acquire_local_water(radius_water=(16 if pre_y_w < 40.0 else 48), radius_ice=(12 if pre_y_w < 40.0 else 36)):
+        if await self._try_acquire_local_water(radius_water=(10 if pre_y_w < 58.0 else 48), radius_ice=(8 if pre_y_w < 58.0 else 36)):
             return True
 
         # Ascend staircase bursts toward underground aquifers (Y=44 cap at night — NEVER expose to surface night!)
@@ -812,10 +812,10 @@ class NetherPortalBuilder:
             else:
                 zero_climb_streak = 0
             post_y_w = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
-            # While deep underground (Y<40), only scoop water right next to the staircase (radius<=10)
-            # so pathfinding NEVER drags the bot back down toward unreachable wall-blocked water!
-            rw_step = 10 if post_y_w < 40.0 else 48
-            ri_step = 8 if post_y_w < 40.0 else 36
+            # While underground (Y<58), only scoop water right next to the staircase (radius<=10)
+            # so pathfinding NEVER chases surface water above solid rock and drags the bot 36 blocks back down!
+            rw_step = 10 if post_y_w < 58.0 else 48
+            ri_step = 8 if post_y_w < 58.0 else 36
             if await self._try_acquire_local_water(radius_water=rw_step, radius_ice=ri_step):
                 if (
                     float((self.ctx.obs.get('position') or {}).get('y', 64)) < 58.0
@@ -839,11 +839,34 @@ class NetherPortalBuilder:
                 if is_day_now is None:
                     is_day_now = self.ctx.obs.get('is_day', False)
                 if bool(is_day_now):
-                    for _ in range(4):
-                        if float((self.ctx.obs.get('position') or {}).get('y', 64)) >= 64.0:
+                    dawn_zero = 0
+                    for _ in range(10):
+                        cur_yd = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                        if cur_yd >= 64.0:
                             break
-                        await self._ascend_staircase_steps(CARDINAL_HEADINGS[tun_idx % 4], steps=8)
-                        if await self._try_acquire_local_water(radius_water=64, radius_ice=36):
+                        cl_d = await self._ascend_staircase_steps(CARDINAL_HEADINGS[tun_idx % 4], steps=8)
+                        if cl_d == 0:
+                            dawn_zero += 1
+                            tun_idx += 1
+                            if dawn_zero >= 4:
+                                for d_off in range(4):
+                                    dt_ok, _, _ = await self.ex._substep(
+                                        self.ctx, 'dig_tunnel',
+                                        self._with_dig_tool({'direction': CARDINAL_HEADINGS[(tun_idx + d_off) % 4], 'steps': 4}, tunnel=True, protected=True),
+                                        record_step=False,
+                                    )
+                                    await self.ex._refresh_obs(self.ctx)
+                                    if dt_ok:
+                                        break
+                                dawn_zero = 0
+                        elif cl_d < 3:
+                            dawn_zero = 0
+                            tun_idx += 1
+                        else:
+                            dawn_zero = 0
+                        post_yd = float((self.ctx.obs.get('position') or {}).get('y', cur_yd))
+                        if await self._try_acquire_local_water(radius_water=(10 if post_yd < 58.0 else 64), radius_ice=(8 if post_yd < 58.0 else 36)):
+                            await self._escape_surface_water_to_shore()
                             return True
                     break
                 # Steer tunnel toward any underground water SOURCE (level=0) within 64 blocks (dy <= 14), else probe 4 headings

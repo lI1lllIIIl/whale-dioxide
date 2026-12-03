@@ -1679,17 +1679,23 @@ class HybridSkillExecutor:
             return banks[0][1]
         return None
 
-    async def _approach_liquid_safely(self, ctx, target_pos, *, max_reach=3.8, approach_range=2.5):
+    async def _approach_liquid_safely(self, ctx, target_pos, *, max_reach=2.85, approach_range=2.2):
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+        tgt_y = float(target_pos.get('y', cur_y))
         if _dist3d(cur, target_pos) <= max_reach:
             return True
+        # Underground safety (fixes world-01 Y=48 -> Y=11.8 staircase drop & 6-min unsafe_route loop!):
+        # Never run 2D XZ pathfinding underground toward surface/upper-cave water >3.5 blocks above our stone ceiling!
+        if cur_y < 56.0 and (tgt_y - cur_y) > 3.5:
+            return False
         bank_pos = await self._find_dry_bank_beside(ctx, target_pos)
         nav_goal = bank_pos or {'x': int(target_pos['x']), 'y': int(target_pos['y']), 'z': int(target_pos['z'])}
-        if _dist3d(cur, target_pos) > 7.0 or abs(float(cur.get('y', 64)) - float(target_pos.get('y', 64))) > 3.0:
-            await self._stepwise_move(ctx, {'x': int(nav_goal['x']), 'z': int(nav_goal['z'])}, max_hop=10.0, arrival_dist=2.5)
+        if _dist3d(cur, target_pos) > 7.0 or abs(cur_y - tgt_y) > 3.0:
+            await self._stepwise_move(ctx, {'x': int(nav_goal['x']), 'z': int(nav_goal['z'])}, max_hop=10.0, arrival_dist=2.2)
             await self._refresh_obs(ctx)
             cur = ctx.obs.get('position') or cur
-            if _dist3d(cur, target_pos) <= 4.2:
+            if _dist3d(cur, target_pos) <= 2.95:
                 return True
         await self._substep(ctx, 'navigate_1321', {
             'position': {'x': int(nav_goal['x']), 'y': int(nav_goal['y']), 'z': int(nav_goal['z'])},
@@ -1772,9 +1778,34 @@ class HybridSkillExecutor:
             ab_name = str((ab_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_ab and isinstance(ab_res, dict)) else ''
             if ab_name in ('lava', 'flowing_lava'):
                 continue
-            d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': mx, 'y': my, 'z': mz}, 'collect': False})
+            breach_pick = next((p for p in ('iron_pickaxe', 'stone_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe') if int(ctx.inventory().get(p, 0)) > 0 or ctx.obs.get('held_item') == p), None)
+            dig_args = {'position': {'x': mx, 'y': my, 'z': mz}, 'collect': False}
+            if breach_pick:
+                dig_args['tool'] = breach_pick
+            d_ok, _, _ = await self._substep(ctx, 'dig_block', dig_args)
             if d_ok:
                 await self._refresh_obs(ctx)
+                # If water is still >2.95 blocks away (session.js goNear(p, 3)!), clear the companion 1x2 tunnel block and step into the dry breach!
+                cur_b = ctx.obs.get('position') or cur
+                if _dist3d(cur_b, target_pos) > 2.95 and my in (py, py + 1):
+                    ok_fl, fl_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': mx, 'y': py - 1, 'z': mz}}, record_step=False)
+                    fl_name = str((fl_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_fl and isinstance(fl_res, dict)) else ''
+                    if fl_name and fl_name not in non_dig:
+                        mate_y = py + 1 if my == py else py
+                        ok_m, m_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': mx, 'y': mate_y, 'z': mz}}, record_step=False)
+                        m_name = str((m_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_m and isinstance(m_res, dict)) else ''
+                        mate_clear = m_name in ('air', 'cave_air', 'void_air')
+                        if not mate_clear and m_name and m_name not in non_dig:
+                            ok_ma, ma_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': mx, 'y': mate_y + 1, 'z': mz}}, record_step=False)
+                            ma_name = str((ma_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_ma and isinstance(ma_res, dict)) else ''
+                            if ma_name not in ('lava', 'flowing_lava'):
+                                m_dig = {'position': {'x': mx, 'y': mate_y, 'z': mz}, 'collect': False}
+                                if breach_pick:
+                                    m_dig['tool'] = breach_pick
+                                mate_clear, _, _ = await self._substep(ctx, 'dig_block', m_dig)
+                        if mate_clear:
+                            await self._substep(ctx, 'navigate_1321', {'position': {'x': mx, 'y': py, 'z': mz}, 'range': 0.5, 'timeout': 2500}, record_step=False)
+                            await self._refresh_obs(ctx)
                 return True
         return False
 
@@ -1845,7 +1876,7 @@ class HybridSkillExecutor:
             if level is not None and str(level) != '0':
                 continue
             pos = entry['position']
-            max_water_dy = 28.0 if cur_y >= 48.0 else 6.0
+            max_water_dy = 28.0 if cur_y >= 58.0 else 4.5
             if abs(float(pos.get('y', cur_y)) - cur_y) > max_water_dy:
                 continue
             key = ('water', int(pos['x']), int(pos['y']), int(pos['z']))
@@ -4024,12 +4055,13 @@ class HybridSkillExecutor:
                 crafted.append('bucket')
                 await self._refresh_obs(ctx)
                 if int(ctx.inventory().get('water_bucket', 0)) <= 0:
-                    await self._try_scoop_water_bucket(ctx, radius=48)
+                    rw_sm = 48 if float((ctx.obs.get('position') or {}).get('y', 64)) >= 58.0 else 10
+                    await self._try_scoop_water_bucket(ctx, radius=rw_sm)
 
         if (
             int(ctx.inventory().get('bucket', 0)) > 0
             and int(ctx.inventory().get('water_bucket', 0)) <= 0
-            and float((ctx.obs.get('position') or {}).get('y', 64)) >= 48.0
+            and float((ctx.obs.get('position') or {}).get('y', 64)) >= 58.0
             and not self._is_dangerous_surface_night(ctx)
         ):
             await self._try_scoop_water_bucket(ctx, radius=48)
