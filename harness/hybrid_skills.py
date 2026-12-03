@@ -4007,7 +4007,13 @@ class HybridSkillExecutor:
             await self._refresh_obs(ctx)
 
         # 3) shield (1 iron + 6 planks) -> equip off-hand
-        if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and _spendable_iron() >= 1:
+        # Wave-25B: Underground (Y < 48), never spend our last 6 planks on a shield if that leaves <4 planks & <8 sticks
+        # for Y=-54 stone_pickaxe mining + diamond_pickaxe!
+        cur_y_sh = float((ctx.obs.get('position') or {}).get('y', 64))
+        inv_sh = ctx.inventory()
+        wood_planks_equiv = _count_matching(inv_sh, PLANK_TYPES) + _count_matching(inv_sh, WOOD_LOGS) * 4
+        shield_wood_ok = (cur_y_sh >= 48.0) or (wood_planks_equiv >= 10) or (int(inv_sh.get('stick', 0)) >= 8)
+        if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and _spendable_iron() >= 1 and shield_wood_ok:
             await self._ensure_planks(ctx, 6)
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 6:
                 c_ok, _ = await self._safe_craft(ctx, 'shield', 1)
@@ -4540,6 +4546,7 @@ class HybridSkillExecutor:
         start_y_skill = float(start_pos_skill.get('y', 64))
         recent_seg_positions = []
         stagnant_windows = 0
+        deep_dry_streak = 0
 
         # Opportunistically fill empty bucket with water on surface (Y>=44) BEFORE diving down to Y=-54!
         if (
@@ -4695,6 +4702,24 @@ class HybridSkillExecutor:
                 if isinstance(p_after, dict) and 'x' in p_after and 'z' in p_after:
                     py_after = float(p_after.get('y', 64))
                     recent_seg_positions.append((float(p_after['x']), py_after, float(p_after['z'])))
+                    if py_after <= -56.0 and int(res.get('diamonds_mined', 0) or 0) == 0:
+                        deep_dry_streak += 1
+                        if deep_dry_streak >= 2:
+                            # Wave-25B: Escaping Y=-58 bedrock/lava soup back up to clean Y=-54 strip-mining layer!
+                            from .nether_portal import NetherPortalBuilder
+                            climber_bd = NetherPortalBuilder(self, ctx)
+                            for bd_off in range(4):
+                                bd_dir = headings[(headings.index(cur_dir) + bd_off) % len(headings)]
+                                cl_bd = await climber_bd._ascend_staircase_steps(bd_dir, steps=3)
+                                await self._refresh_obs(ctx)
+                                if cl_bd >= 2:
+                                    cur_dir = bd_dir
+                                    self._diamond_heading_idx = headings.index(bd_dir)
+                                    deep_dry_streak = 0
+                                    recent_seg_positions.clear()
+                                    break
+                    else:
+                        deep_dry_streak = 0
                     if py_after <= target_y + 2 and len(recent_seg_positions) >= 3:
                         win = recent_seg_positions[-3:]
                         span_x = max(p[0] for p in win) - min(p[0] for p in win)

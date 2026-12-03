@@ -1616,17 +1616,42 @@ class NetherPortalBuilder:
         meta['obsidian_mined'] += await self._mine_safe_obsidian_nearby(target_obsidian)
         if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
             return True, meta
-        # Extended 64-block scan for ruined portal / natural underground obsidian before spending time hunting water!
-        # 1b) Natural obsidian / ruined portal shortcut (also try horizontal tunnel approach when blocked by stone wall, e.g. w02!)
-        ob_scan_radius = 64 if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 else 32
-        ok_ob, found_ob, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'obsidian', 'radius': ob_scan_radius, 'limit': 24}, record_step=False)
+        # Wave-25A: Safe natural obsidian / ruined portal scan:
+        # - Underground (Y < 48): NEVER march 46 blocks blindly through an unlit deepslate mob cavern (fixes w01 min-2 zombie death!)
+        #   Only inspect/approach natural obsidian within 16 blocks & |dy| <= 4 when no same-level hostile is within 16 blocks.
+        # - Surface daytime (Y >= 48 & is_day): still allows 48-block ruined portal shortcut; NEVER surface at night!
+        cur_op0 = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y_ob = float(cur_op0.get('y', 64))
+        is_day_ob = (self.ctx.obs.get('time') or {}).get('is_day')
+        if is_day_ob is None:
+            is_day_ob = self.ctx.obs.get('is_day', True)
+        if cur_y_ob < 48.0:
+            ob_scan_radius = 16
+        elif bool(is_day_ob):
+            ob_scan_radius = 48 if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 else 28
+        else:
+            ob_scan_radius = 16
+        nh_ob, _, _ = self._nearest_same_level_hostile(max_dist=16.0)
+        ok_ob, found_ob, _ = (False, [], {})
+        if nh_ob > 16.0:
+            ok_ob, found_ob, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'obsidian', 'radius': ob_scan_radius, 'limit': 24}, record_step=False)
         if ok_ob and isinstance(found_ob, list) and found_ob:
-            cur_op = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
-            ob_pts = [e['position'] for e in found_ob if isinstance(e, dict) and isinstance(e.get('position'), dict)]
+            cur_op = self.ctx.obs.get('position') or cur_op0
+            ob_pts = []
+            for e in found_ob:
+                pos_e = e.get('position') if isinstance(e, dict) else None
+                if not isinstance(pos_e, dict):
+                    continue
+                oy_e = float(pos_e.get('y', cur_y_ob))
+                if not bool(is_day_ob) and oy_e > 44.0:
+                    continue
+                if cur_y_ob < 48.0 and (abs(oy_e - cur_y_ob) > 4.0 or _dist3(cur_op, pos_e) > 16.0):
+                    continue
+                ob_pts.append(pos_e)
             ob_pts.sort(key=lambda pos: _dist3(cur_op, pos))
             if ob_pts:
                 ob_t = ob_pts[0]
-                await self.ex._stepwise_move(self.ctx, {'x': int(ob_t['x']), 'z': int(ob_t['z'])}, max_hop=14.0, arrival_dist=3.0)
+                await self.ex._stepwise_move(self.ctx, {'x': int(ob_t['x']), 'z': int(ob_t['z'])}, max_hop=10.0, arrival_dist=3.0)
                 await self.ex._refresh_obs(self.ctx)
                 cur_op2 = self.ctx.obs.get('position') or cur_op
                 if _dist3(cur_op2, ob_t) > 4.5 and abs(float(ob_t.get('y', 0)) - float(cur_op2.get('y', 0))) <= 4.0 and _dist3(cur_op2, ob_t) <= 32.0:
