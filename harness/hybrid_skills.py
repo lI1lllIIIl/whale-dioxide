@@ -1186,7 +1186,8 @@ class HybridSkillExecutor:
         inv = ctx.inventory()
         # Craft 4 torches in 2x2 inventory grid while preserving pickaxe sticks (>=5 sticks if <2 iron_pickaxe and <4 planks).
         wood_left = _count_matching(inv, PLANK_TYPES) + _count_matching(inv, WOOD_LOGS) * 4
-        min_sticks_for_torch = 5 if (_count_item_owned(ctx.obs, inv, 'iron_pickaxe') < 2 and wood_left < 4) else 3
+        need_dpick_sticks = not _has_equipped_or_inv(ctx.obs, inv, 'diamond_pickaxe') and wood_left < 4
+        min_sticks_for_torch = 5 if (_count_item_owned(ctx.obs, inv, 'iron_pickaxe') < 2 and wood_left < 4) else (4 if need_dpick_sticks else 3)
         if int(inv.get('torch', 0)) < 4 and int(inv.get('coal', 0)) >= 2 and int(inv.get('stick', 0)) >= min_sticks_for_torch:
             await self._substep(ctx, 'craft', {'item': 'torch', 'count': 4})
             await self._refresh_obs(ctx)
@@ -4156,12 +4157,79 @@ class HybridSkillExecutor:
             if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
                 inv_chk = ctx.inventory()
                 if int(inv_chk.get('stick', 0)) < 2 and (_count_matching(inv_chk, PLANK_TYPES) + _count_matching(inv_chk, WOOD_LOGS) * 4) < 2:
-                    return False, {
-                        'diamond_boots': True, 'diamond_pickaxe': False,
-                        'diamonds': int(inv_chk.get('diamond', 0)),
-                        'reason': 'need_sticks_for_diamond_pickaxe',
-                        'hint': 'Already have >=3 diamonds for diamond_pickaxe but 0 sticks/planks/logs; gather surface wood or craft sticks first.',
-                    }
+                    # 1) Check nearby mineshaft oak/dark_oak planks within 24 blocks (2 planks -> 4 sticks!)
+                    for ms_blk in ('oak_planks', 'dark_oak_planks'):
+                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                            break
+                        ok_mp, found_mp, _ = await self._substep(ctx, 'find_blocks', {'block': ms_blk, 'radius': 24, 'limit': 4}, record_step=False)
+                        if ok_mp and isinstance(found_mp, list):
+                            for mp_ent in found_mp[:3]:
+                                mp_pos = mp_ent.get('position') if isinstance(mp_ent, dict) else None
+                                if isinstance(mp_pos, dict):
+                                    await self._substep(ctx, 'dig_block', {'position': {k: int(mp_pos[k]) for k in ('x', 'y', 'z')}, 'collect': True}, record_step=False)
+                                    await self._refresh_obs(ctx)
+                                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                                        break
+                    # 2) Strictly daytime-only surface 1-log rescue (NEVER climb onto surface at night!)
+                    def _is_daylight_for_sticks() -> bool:
+                        ti = ctx.obs.get('time') if isinstance(ctx.obs.get('time'), dict) else {}
+                        is_d = ti.get('isDay')
+                        if is_d is None:
+                            is_d = ti.get('is_day')
+                        if is_d is None:
+                            is_d = ctx.obs.get('is_day')
+                        if is_d is not True:
+                            return False
+                        tod = ti.get('timeOfDay')
+                        if tod is None:
+                            tod = ti.get('time_of_day')
+                        if tod is None:
+                            tod = ctx.obs.get('time_of_day')
+                        if tod is not None and int(tod) >= 11000:
+                            return False
+                        return not self._is_dangerous_surface_night(ctx)
+
+                    if (
+                        int(ctx.inventory().get('stick', 0)) < 2
+                        and (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) < 2
+                        and _is_daylight_for_sticks()
+                        and float(ctx.obs.get('health', 20)) >= 10.0
+                    ):
+                        from .nether_portal import NetherPortalBuilder
+                        climber_st = NetherPortalBuilder(self, ctx)
+                        st_dirs = ('north', 'east', 'south', 'west')
+                        for _ in range(16):
+                            if not _is_daylight_for_sticks() or float(ctx.obs.get('health', 20)) < 10.0:
+                                break
+                            cy_now = float((ctx.obs.get('position') or {}).get('y', -54))
+                            if cy_now >= 62.0:
+                                break
+                            step_cl = 0
+                            for sd in st_dirs:
+                                step_cl = await climber_st._ascend_staircase_steps(sd, steps=8)
+                                if step_cl > 0:
+                                    break
+                            await self._refresh_obs(ctx)
+                            if step_cl == 0:
+                                break
+                        if float((ctx.obs.get('position') or {}).get('y', -54)) >= 52.0 and _is_daylight_for_sticks():
+                            for _ in range(2):
+                                if (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) >= 8:
+                                    break
+                                if not await self._harvest_nearby_log(ctx):
+                                    break
+                    if int(ctx.inventory().get('stick', 0)) >= 2 or (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) >= 2:
+                        await self._craft_and_equip_diamond_boots(ctx)
+                        if _goal_met():
+                            return True, {'diamond_boots': True, 'diamond_pickaxe': True, 'diamonds': int(ctx.inventory().get('diamond', 0)), 'segments': 0}
+                    inv_chk = ctx.inventory()
+                    if int(inv_chk.get('stick', 0)) < 2 and (_count_matching(inv_chk, PLANK_TYPES) + _count_matching(inv_chk, WOOD_LOGS) * 4) < 2:
+                        return False, {
+                            'diamond_boots': True, 'diamond_pickaxe': False,
+                            'diamonds': int(inv_chk.get('diamond', 0)),
+                            'reason': 'need_sticks_for_diamond_pickaxe',
+                            'hint': 'Already have >=3 diamonds for diamond_pickaxe but 0 sticks/planks/logs; gather surface wood or craft sticks first.',
+                        }
         elif int(ctx.inventory().get('diamond', 0)) >= 4:
             done = await self._craft_and_equip_diamond_boots(ctx)
             if done and _goal_met():

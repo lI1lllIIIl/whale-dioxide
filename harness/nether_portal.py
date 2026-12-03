@@ -555,6 +555,12 @@ class NetherPortalBuilder:
         inv = self.ctx.inventory()
         if int(inv.get('water_bucket', 0)) > 0:
             return True
+        # Clear stale unreachable water coords on each new portal attempt so a transient hurt/interrupt
+        # never permanently blacklists a water source right next to the bot (fixes seed20269304 dist=1.8!).
+        if hasattr(self.ex, '_unreachable_liquid_coords') and isinstance(self.ex._unreachable_liquid_coords, set):
+            self.ex._unreachable_liquid_coords.difference_update(
+                {k for k in list(self.ex._unreachable_liquid_coords) if isinstance(k, tuple) and k and k[0] == 'water'}
+            )
         cur0 = self.ctx.obs.get('position') or {}
         if isinstance(cur0, dict) and 'x' in cur0 and not (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')):
             self._dry_origin_before_water = (
@@ -607,6 +613,7 @@ class NetherPortalBuilder:
         # Ascend staircase bursts toward underground aquifers (Y=44 cap at night — NEVER expose to surface night!)
         # or surface rivers/oceans (Y=64 by day; 16 bursts reaches surface from Y=-54 in a single call!).
         heading_idx = 0
+        zero_climb_streak = 0
         for _ in range(16):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             is_day_wb = (self.ctx.obs.get('time') or {}).get('is_day')
@@ -616,8 +623,26 @@ class NetherPortalBuilder:
             if cur_y >= ceil_y:
                 break
             climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
-            if climbed < 3:
+            if climbed == 0:
+                zero_climb_streak += 1
                 heading_idx += 1
+                if zero_climb_streak >= 4:
+                    # Overhead gravel/water ceiling blocked all 4 ascent headings: punch a protected horizontal tunnel to clear it!
+                    for t_off in range(4):
+                        t_ok, _, _ = await self.ex._substep(
+                            self.ctx, 'dig_tunnel',
+                            self._with_dig_tool({'direction': CARDINAL_HEADINGS[(heading_idx + t_off) % 4], 'steps': 4}, tunnel=True, protected=True),
+                            record_step=False,
+                        )
+                        await self.ex._refresh_obs(self.ctx)
+                        if t_ok:
+                            break
+                    zero_climb_streak = 0
+            elif climbed < 3:
+                zero_climb_streak = 0
+                heading_idx += 1
+            else:
+                zero_climb_streak = 0
             post_y_w = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
             # While deep underground (Y<40), only scoop water right next to the staircase (radius<=10)
             # so pathfinding NEVER drags the bot back down toward unreachable wall-blocked water!
