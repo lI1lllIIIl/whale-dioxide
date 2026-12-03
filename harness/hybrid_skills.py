@@ -35,9 +35,9 @@ VALUABLE_DROP_ITEMS = frozenset((
     'flint', 'flint_and_steel', 'obsidian',
 ))
 JUNK_DROP_PRIORITY = (
-    'rotten_flesh', 'wheat_seeds', 'melon_seeds', 'pumpkin_seeds', 'beetroot_seeds',
+    'leaf_litter', 'rotten_flesh', 'wheat_seeds', 'melon_seeds', 'pumpkin_seeds', 'beetroot_seeds',
     'short_grass', 'tall_grass', 'fern', 'large_fern', 'dandelion', 'poppy', 'azure_bluet',
-    'oxeye_daisy', 'spider_eye', 'bone', 'string', 'diorite', 'granite',
+    'oxeye_daisy', 'spider_eye', 'bone', 'string', 'sand', 'diorite', 'granite',
     'andesite', 'tuff', 'dirt', 'cobbled_deepslate', 'raw_copper',
 )
 COVER_BLOCK_ITEMS = (
@@ -1058,12 +1058,35 @@ class HybridSkillExecutor:
             if cnt <= 0:
                 continue
             if item in COVER_BLOCK_ITEMS and item != 'dirt' and (_cover_block_count(inv_now) - cnt) < 16:
+                # Wave-28A: Even if this is our ONLY cover block (e.g. cobbled_deepslate: 448 = 7 stacks!),
+                # drop excess stacks down to 64 instead of skipping and leaving empty_slots=0!
+                if cnt > 64:
+                    excess = cnt - 64
+                    ok, _, _ = await self._substep(ctx, 'drop_item', {'item': item, 'count': excess}, record_step=False)
+                    if ok:
+                        dropped += 1
+                        empty += max(1, excess // 64)
+                        await self._refresh_obs(ctx)
                 continue
             ok, _, _ = await self._substep(ctx, 'drop_item', {'item': item, 'all': True}, record_step=False)
             if ok:
                 dropped += 1
                 empty += max(1, (cnt + 63) // 64)
                 await self._refresh_obs(ctx)
+        # Wave-28A pass 2: If still full, trim any multi-stack cover blocks (incl. cobblestone) down to 64
+        if int(empty) < min_empty_slots and dropped < max_drops:
+            for item in ('cobbled_deepslate', 'cobblestone', 'tuff', 'deepslate', 'dirt', 'andesite', 'diorite', 'granite'):
+                if dropped >= max_drops or int(empty) >= min_empty_slots:
+                    break
+                inv_now = ctx.inventory()
+                cnt = int(inv_now.get(item, 0))
+                if cnt > 64:
+                    excess = cnt - 64
+                    ok, _, _ = await self._substep(ctx, 'drop_item', {'item': item, 'count': excess}, record_step=False)
+                    if ok:
+                        dropped += 1
+                        empty += max(1, excess // 64)
+                        await self._refresh_obs(ctx)
         return dropped
 
     async def _reclaim_nearby_crafting_table(self, ctx, *, max_dist=4.5, max_dy=1.2):
@@ -1685,18 +1708,24 @@ class HybridSkillExecutor:
         tgt_y = float(target_pos.get('y', cur_y))
         if _dist3d(cur, target_pos) <= max_reach:
             return True
-        # Underground safety (fixes world-01 Y=48->11.8 drop AND Y=37 wandering out of safe staircase into skeleton cave for Y=40 water!):
-        # Never run 2D XZ pathfinding underground toward water >1.5 blocks above/below or >6.0 blocks away!
-        if cur_y < 56.0 and ((tgt_y - cur_y) > 1.5 or abs(cur_y - tgt_y) > 2.0 or _dist3d(cur, target_pos) > 6.0):
+        # Underground & hillside staircase safety (fixes w01 Y=48->11.8 drop, Y=37 cave detour, AND w02 Y=61->49.9 staircase backtrack!):
+        # Below sea level Y=63 (unless right beside sea-level water Y>=62 within 8m), never run long 2D XZ pathfinding through hills!
+        start_dist = _dist3d(cur, target_pos)
+        if cur_y < 56.0 and ((tgt_y - cur_y) > 1.5 or abs(cur_y - tgt_y) > 2.0 or start_dist > 6.0):
+            return False
+        if cur_y < 63.0 and tgt_y < 62.0 and (abs(cur_y - tgt_y) > 2.5 or start_dist > 8.0):
             return False
         bank_pos = await self._find_dry_bank_beside(ctx, target_pos)
         nav_goal = bank_pos or {'x': int(target_pos['x']), 'y': int(target_pos['y']), 'z': int(target_pos['z'])}
-        if _dist3d(cur, target_pos) > 7.0 or abs(cur_y - tgt_y) > 3.0:
+        if start_dist > 7.0 or abs(cur_y - tgt_y) > 3.0:
             await self._stepwise_move(ctx, {'x': int(nav_goal['x']), 'z': int(nav_goal['z'])}, max_hop=10.0, arrival_dist=2.2)
             await self._refresh_obs(ctx)
             cur = ctx.obs.get('position') or cur
             if _dist3d(cur, target_pos) <= 2.95:
                 return True
+            # Wave-28B: If pathfinder walked >=3.5 blocks DOWN a staircase without closing in, abort instead of spiraling to Y=49!
+            if float(cur.get('y', cur_y)) <= cur_y - 3.5 and _dist3d(cur, target_pos) >= start_dist - 1.5:
+                return False
         await self._substep(ctx, 'navigate_1321', {
             'position': {'x': int(nav_goal['x']), 'y': int(nav_goal['y']), 'z': int(nav_goal['z'])},
             'range': 1.6 if bank_pos else approach_range, 'allow_partial': True, 'timeout': 3500,

@@ -687,6 +687,8 @@ class NetherPortalBuilder:
         return climbed
 
     async def _ensure_flint_and_steel(self, *, max_ascend_segments: int = 10) -> tuple[bool, str | None]:
+        if hasattr(self.ex, '_drop_junk_if_full'):
+            await self.ex._drop_junk_if_full(self.ctx, min_empty_slots=4, max_drops=6)
         inv = self.ctx.inventory()
         if int(inv.get('flint_and_steel', 0)) > 0:
             return True, None
@@ -929,8 +931,8 @@ class NetherPortalBuilder:
                 int(math.floor(float(cur0['z']))),
             )
         init_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
-        init_rw = 10 if init_y_w < 58.0 else 48
-        init_ri = 8 if init_y_w < 58.0 else 36
+        init_rw = 10 if init_y_w < 63.0 else 48
+        init_ri = 8 if init_y_w < 63.0 else 36
         if await self._try_acquire_local_water(radius_water=init_rw, radius_ice=init_ri):
             await self._escape_surface_water_to_shore()
             return True
@@ -979,7 +981,7 @@ class NetherPortalBuilder:
         if int(inv.get('bucket', 0)) <= 0 and int(inv.get('lava_bucket', 0)) <= 0:
             return False
         pre_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
-        if await self._try_acquire_local_water(radius_water=(10 if pre_y_w < 58.0 else 48), radius_ice=(8 if pre_y_w < 58.0 else 36)):
+        if await self._try_acquire_local_water(radius_water=(10 if pre_y_w < 63.0 else 48), radius_ice=(8 if pre_y_w < 63.0 else 36)):
             return True
 
         # Ascend staircase bursts toward underground aquifers (Y=44 cap at night — NEVER expose to surface night!)
@@ -1010,8 +1012,8 @@ class NetherPortalBuilder:
             post_y_w = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
             # While underground (Y<58), only scoop water right next to the staircase (radius<=10)
             # so pathfinding NEVER chases surface water above solid rock and drags the bot 36 blocks back down!
-            rw_step = 10 if post_y_w < 58.0 else 48
-            ri_step = 8 if post_y_w < 58.0 else 36
+            rw_step = 10 if post_y_w < 63.0 else 48
+            ri_step = 8 if post_y_w < 63.0 else 36
             if await self._try_acquire_local_water(radius_water=rw_step, radius_ice=ri_step):
                 if (
                     float((self.ctx.obs.get('position') or {}).get('y', 64)) < 58.0
@@ -1054,7 +1056,7 @@ class NetherPortalBuilder:
                         else:
                             dawn_zero = 0
                         post_yd = float((self.ctx.obs.get('position') or {}).get('y', cur_yd))
-                        if await self._try_acquire_local_water(radius_water=(10 if post_yd < 58.0 else 64), radius_ice=(8 if post_yd < 58.0 else 36)):
+                        if await self._try_acquire_local_water(radius_water=(10 if post_yd < 63.0 else 64), radius_ice=(8 if post_yd < 63.0 else 36)):
                             await self._escape_surface_water_to_shore()
                             return True
                     break
@@ -1570,6 +1572,9 @@ class NetherPortalBuilder:
         active_water_pos: tuple[int, int, int] | None = None,
         stand_pos: tuple[int, int, int] | None = None,
     ) -> int:
+        # Wave-28A: NEVER mine obsidian with 36/36 full inventory (fixes w01 digging 27 obsidian & picking up 0!)
+        if hasattr(self.ex, '_drop_junk_if_full'):
+            await self.ex._drop_junk_if_full(self.ctx, min_empty_slots=5, max_drops=8)
         """Mine reachable obsidian blocks up to `target_obsidian`, protecting drops from lava underneath."""
         mined = 0
         pending_drops: list[tuple[int, int, int]] = []
@@ -2133,6 +2138,8 @@ class NetherPortalBuilder:
 
             # Wait briefly for flowing water to recede, then do ONE dry sweep to pick up all dropped obsidian!
             await self.ex.game.wait_action(1.2)
+            if hasattr(self.ex, '_drop_junk_if_full'):
+                await self.ex._drop_junk_if_full(self.ctx, min_empty_slots=5, max_drops=8)
             before_sweep = int(self.ctx.inventory().get('obsidian', 0))
             await self.ex._pickup_valuable_drops(self.ctx, max_dist=6.5, targets=frozenset(('obsidian',)))
             await self.ex._refresh_obs(self.ctx)
