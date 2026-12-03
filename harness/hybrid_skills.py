@@ -1710,11 +1710,24 @@ class HybridSkillExecutor:
         # Trace 1-2 grid steps along line from player eye (px, py+1, pz) to water (wx, wy, wz)
         non_dig = {'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'bedrock', 'barrier', 'obsidian'}
         checked = set()
-        for frac in (0.4, 0.65):
-            mx = int(round(px + (wx - px) * frac))
-            my = int(round((py + 1) + (wy - (py + 1)) * frac))
-            mz = int(round(pz + (wz - pz) * frac))
-            key = (mx, my, mz)
+        cand_keys = []
+        dx_s = 1 if wx > px else (-1 if wx < px else 0)
+        dz_s = 1 if wz > pz else (-1 if wz < pz else 0)
+        # Check direct 1-block wall in front of water along dominant cardinal axis first (e.g. [-96, 51, -438] between -95 and -97)
+        if abs(wx - px) >= abs(wz - pz) and dx_s != 0:
+            cand_keys.append((wx - dx_s, wy, wz))
+            cand_keys.append((px + dx_s, wy, pz))
+        elif dz_s != 0:
+            cand_keys.append((wx, wy, wz - dz_s))
+            cand_keys.append((px, wy, pz + dz_s))
+        for frac in (0.35, 0.5, 0.65):
+            cand_keys.append((
+                int(round(px + (wx - px) * frac)),
+                int(round((py + 1) + (wy - (py + 1)) * frac)),
+                int(round(pz + (wz - pz) * frac)),
+            ))
+        for key in cand_keys:
+            mx, my, mz = key
             if key in checked or key in ((px, py, pz), (px, py + 1, pz), (wx, wy, wz)) or my < py:
                 continue
             checked.add(key)
@@ -1742,7 +1755,7 @@ class HybridSkillExecutor:
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
-        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'lava', 'radius': radius, 'limit': 12}, record_step=False)
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'lava', 'radius': radius, 'limit': 12, 'properties': {'level': 0}}, record_step=False)
         if not (ok and isinstance(found, list)):
             return False
         candidates = []
@@ -1788,7 +1801,7 @@ class HybridSkillExecutor:
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
-        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 40}, record_step=False)
+        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 40, 'properties': {'level': 0}}, record_step=False)
         if not (ok and isinstance(found, list)):
             return False
         candidates = []
@@ -1840,8 +1853,10 @@ class HybridSkillExecutor:
             await self._refresh_obs(ctx)
             if int(ctx.inventory().get('water_bucket', 0)) > 0:
                 return True
-            # Walled-off water (w04/w07/w08): changed=False means a solid block blocked line-of-sight; breach 1 block safely and retry once!
-            if isinstance(i_res, dict) and i_res.get('changed') is False:
+            # Walled-off water (w04/w07/w08/w02): changed=False OR close unsafe_route means a 1-block wall blocked line-of-sight; breach 1 block safely and retry once!
+            cur_i = ctx.obs.get('position') or cur
+            is_close_unsafe = (not i_ok and isinstance(i_res, dict) and i_res.get('code') == 'unsafe_route' and _dist3d(cur_i, tpos) <= 4.5)
+            if (isinstance(i_res, dict) and i_res.get('changed') is False) or is_close_unsafe:
                 if await self._try_breach_1block_wall_to_water(ctx, tpos):
                     await self._substep(ctx, 'interact_with_item', {'position': tpos, 'item': 'bucket'})
                     await self._refresh_obs(ctx)

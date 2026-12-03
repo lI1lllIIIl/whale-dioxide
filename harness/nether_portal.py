@@ -786,42 +786,57 @@ class NetherPortalBuilder:
                         if await self._try_acquire_local_water(radius_water=64, radius_ice=36):
                             return True
                     break
-                # Steer tunnel toward any underground water within 64 blocks (dy <= 14), else probe 4 headings
+                # Steer tunnel toward any underground water SOURCE (level=0) within 64 blocks (dy <= 14), else probe 4 headings
                 t_dir = CARDINAL_HEADINGS[tun_idx % 4]
-                ok_uw, found_uw, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'water', 'radius': 64, 'limit': 16}, record_step=False)
+                ascended_to_aquifer = False
+                ok_uw, found_uw, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'water', 'radius': 64, 'limit': 16, 'properties': {'level': 0}}, record_step=False)
                 if ok_uw and isinstance(found_uw, list):
                     cp_u = self.ctx.obs.get('position') or {'x': 0, 'y': cur_y_after, 'z': 0}
                     uw_cands = [
                         e['position'] for e in found_uw
                         if isinstance(e, dict) and isinstance(e.get('position'), dict)
                         and abs(float(e['position'].get('y', cur_y_after)) - float(cp_u.get('y', cur_y_after))) <= 14.0
-                        and float(e['position'].get('y', 64)) <= 52.0
+                        and float(e['position'].get('y', 64)) <= 48.0
                     ]
                     if uw_cands:
                         uw_cands.sort(key=lambda p: _dist3(cp_u, p))
                         dx_w = float(uw_cands[0]['x']) - float(cp_u.get('x', 0))
                         dz_w = float(uw_cands[0]['z']) - float(cp_u.get('z', 0))
+                        dy_w = float(uw_cands[0].get('y', cp_u.get('y', cur_y_after))) - float(cp_u.get('y', cur_y_after))
                         t_dir = ('east' if dx_w > 0 else 'west') if abs(dx_w) >= abs(dz_w) else ('south' if dz_w > 0 else 'north')
-                t_ok, t_err, _ = await self.ex._substep(
-                    self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
-                )
-                await self.ex._refresh_obs(self.ctx)
-                if not t_ok:
-                    # Struck an underground water aquifer right at the tunnel face! Scoop it immediately!
-                    if (
-                        isinstance(t_err, dict)
-                        and t_err.get('code') in ('liquid_at_cut', 'blocked_cut')
-                        and (t_err.get('details') or {}).get('block') == 'water'
-                        and isinstance((t_err.get('details') or {}).get('position'), dict)
-                        and int(self.ctx.inventory().get('bucket', 0)) > 0
-                    ):
-                        wpos = t_err['details']['position']
-                        await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
-                        await self.ex._refresh_obs(self.ctx)
-                        if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
-                            await self._relocate_for_descent(last_err_msg='water aquifer direct scoop', attempt=0)
-                            return True
-                    tun_idx += 1
+                        # If directly underneath an underground aquifer (strictly Y<=46 at night), ascend up to meet it instead of tunneling below it!
+                        if math.hypot(dx_w, dz_w) <= 6.0 and 2.0 <= dy_w <= 10.0 and float(uw_cands[0].get('y', 64)) <= 46.0:
+                            climbed_aq = await self._ascend_staircase_steps(t_dir, steps=min(4, int(round(dy_w))))
+                            if climbed_aq > 0:
+                                ascended_to_aquifer = True
+                if not ascended_to_aquifer:
+                    t_ok, t_err, _ = await self.ex._substep(
+                        self.ctx, 'dig_tunnel', self._with_dig_tool({'direction': t_dir, 'steps': 4}, tunnel=True, protected=True), record_step=False
+                    )
+                    await self.ex._refresh_obs(self.ctx)
+                    if not t_ok:
+                        # Struck an underground water aquifer right at the tunnel face! Scoop it immediately (breaching 1-block wall if blocked)!
+                        if (
+                            isinstance(t_err, dict)
+                            and t_err.get('code') in ('liquid_at_cut', 'blocked_cut')
+                            and (t_err.get('details') or {}).get('block') == 'water'
+                            and isinstance((t_err.get('details') or {}).get('position'), dict)
+                            and int(self.ctx.inventory().get('bucket', 0)) > 0
+                        ):
+                            wpos = t_err['details']['position']
+                            i_ok, i_res, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
+                            await self.ex._refresh_obs(self.ctx)
+                            if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 and (
+                                (i_ok and isinstance(i_res, dict) and i_res.get('changed') is False)
+                                or (not i_ok and isinstance(i_res, dict) and i_res.get('code') == 'unsafe_route')
+                            ):
+                                if hasattr(self.ex, '_try_breach_1block_wall_to_water') and await self.ex._try_breach_1block_wall_to_water(self.ctx, wpos):
+                                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
+                                    await self.ex._refresh_obs(self.ctx)
+                            if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                                await self._relocate_for_descent(last_err_msg='water aquifer direct scoop', attempt=0)
+                                return True
+                        tun_idx += 1
                 if await self._try_acquire_local_water(radius_water=10, radius_ice=8):
                     await self._relocate_for_descent(last_err_msg='water aquifer after night tunnel scoop', attempt=0)
                     return True
@@ -1252,10 +1267,11 @@ class NetherPortalBuilder:
         mined = 0
         pending_drops: list[tuple[int, int, int]] = []
         tried: set[tuple[int, int, int]] = set()
-        for _ in range(16):
-            if int(self.ctx.inventory().get('obsidian', 0)) + len(pending_drops) >= target_obsidian:
+        for _ in range(24):
+            counted_pending = len(pending_drops) if active_water_pos is not None else 0
+            if int(self.ctx.inventory().get('obsidian', 0)) + counted_pending >= target_obsidian:
                 break
-            ok, found, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'obsidian', 'radius': 10, 'limit': 20}, record_step=False)
+            ok, found, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'obsidian', 'radius': 10, 'limit': 32}, record_step=False)
             if not (ok and isinstance(found, list) and found):
                 break
             ref_pos = _pt(*stand_pos) if stand_pos is not None else (self.ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0})
@@ -1273,8 +1289,9 @@ class NetherPortalBuilder:
             cands.sort(key=lambda x: x[0])
 
             progressed = False
-            for dist, opos in cands[:6]:
-                if int(self.ctx.inventory().get('obsidian', 0)) + len(pending_drops) >= target_obsidian:
+            for dist, opos in cands[:12]:
+                counted_pending = len(pending_drops) if active_water_pos is not None else 0
+                if int(self.ctx.inventory().get('obsidian', 0)) + counted_pending >= target_obsidian:
                     break
                 # When water is actively flowing over lava, ONLY mine obsidian directly within arm's reach (<=3.6) of dry bank
                 # so /dig breaks it IN PLACE without walking onto the lava lake or into flowing water (fixes w02 Y=22 lava death!).
@@ -1320,15 +1337,24 @@ class NetherPortalBuilder:
                     if isinstance(cur_chk, dict) and 'x' in cur_chk and _dist3(cur_chk, opos) > 3.75:
                         continue
                 before_cnt = int(self.ctx.inventory().get('obsidian', 0))
-                # CRITICAL LAVA SAFETY: when water is flowing over lava, dig with collect=False so we stay dry
-                # and never step into the hole before water cools the lava below; collect all drops in one dry
-                # sweep right after scooping water_bucket back!
-                defer_collect = (below == 'lava') or (active_water_pos is not None)
-                d_ok, _, _ = await self.ex._substep(
+                # CRITICAL LAVA/WATER SAFETY: when water sits on top (natural waterfall over lava) OR lava is below/beside
+                # OR active_water_pos is set, dig with collect=False so /dig breaks IN PLACE and never fails with
+                # unsafe_route: lava and deep water while walking to pick up drops (fixes NATCKPT obsidian_ready stopping at 7/10!).
+                defer_collect = (below == 'lava') or (active_water_pos is not None) or (above == 'water') or side_lava
+                if defer_collect and active_water_pos is None and dist > 4.0:
+                    continue
+                d_ok, d_res, _ = await self.ex._substep(
                     self.ctx,
                     'dig_block',
                     self._with_dig_tool({'position': _pt(*opos), 'collect': not defer_collect}, 'obsidian'),
                 )
+                if not d_ok and not defer_collect and dist <= 4.0 and isinstance(d_res, dict) and d_res.get('code') == 'unsafe_route':
+                    defer_collect = True
+                    d_ok, d_res, _ = await self.ex._substep(
+                        self.ctx,
+                        'dig_block',
+                        self._with_dig_tool({'position': _pt(*opos), 'collect': False}, 'obsidian'),
+                    )
                 if defer_collect and d_ok:
                     await self.ex.game.wait_action(0.45)
                 await self.ex._refresh_obs(self.ctx)
@@ -1336,7 +1362,7 @@ class NetherPortalBuilder:
                 gained_now = max(0, after_cnt - before_cnt)
                 if d_ok or gained_now > 0:
                     mined += gained_now
-                    if defer_collect and d_ok and gained_now == 0:
+                    if active_water_pos is not None and defer_collect and d_ok and gained_now == 0:
                         pending_drops.append(opos)
                     progressed = True
                     break

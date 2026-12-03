@@ -170,6 +170,7 @@ async def execute(game, name, args):
         from .game_skills import execute_game_skill
         return await execute_game_skill(game, name, args)
     tool_override = None
+    find_properties = None
     if isinstance(args, dict):
         args = {k: v.removeprefix('minecraft:') if k in ('item', 'weapon', 'fuel', 'tool') and isinstance(v, str) else v
                 for k, v in args.items()}
@@ -178,6 +179,10 @@ async def execute(game, name, args):
             if raw_tool is not None:
                 validate(ITEM, raw_tool, 'arguments.tool')
                 tool_override = raw_tool
+        if name == 'find_blocks' and 'properties' in args:
+            raw_props = args.pop('properties')
+            if isinstance(raw_props, dict) and raw_props:
+                find_properties = raw_props
     validate(BY_NAME[name]['parameters'], args)
     post = game._post
     if name == 'observe':
@@ -191,7 +196,10 @@ async def execute(game, name, args):
         result = await post('/get_block', pos=coords(args['position']))
         return {**result, 'position': point(result['pos'])}
     if name == 'find_blocks':
-        found = await post('/find_blocks', types=[args['block']], radius=args['radius'], limit=args['limit'])
+        payload = {'types': [args['block']], 'radius': args['radius'], 'limit': args['limit']}
+        if find_properties is not None:
+            payload['properties'] = find_properties
+        found = await post('/find_blocks', **payload)
         return [{**block, 'position': point(block['pos'])} for block in found['blocks']]
     if name == 'navigate':
         options = {key: value for key, value in args.items() if key != 'position'}
