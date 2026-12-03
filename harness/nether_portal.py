@@ -1275,6 +1275,7 @@ class NetherPortalBuilder:
             if not (ok and isinstance(found, list) and found):
                 break
             ref_pos = _pt(*stand_pos) if stand_pos is not None else (self.ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0})
+            ref_y = int(math.floor(float(ref_pos.get('y', -54))))
             cands = []
             for e in found:
                 p = e.get('position') if isinstance(e, dict) else None
@@ -1286,7 +1287,8 @@ class NetherPortalBuilder:
                 cands.append((_dist3(ref_pos, tup), tup))
             if not cands:
                 break
-            cands.sort(key=lambda x: x[0])
+            # Prefer flat/top obsidian layer (y >= ref_y - 1) before digging 2-3 block deep wet pits!
+            cands.sort(key=lambda x: (0 if x[1][1] >= ref_y - 1 else 1, x[0]))
 
             progressed = False
             for dist, opos in cands[:12]:
@@ -1362,12 +1364,23 @@ class NetherPortalBuilder:
                 gained_now = max(0, after_cnt - before_cnt)
                 if d_ok or gained_now > 0:
                     mined += gained_now
-                    if active_water_pos is not None and defer_collect and d_ok and gained_now == 0:
+                    if defer_collect and d_ok and gained_now == 0:
                         pending_drops.append(opos)
+                        if active_water_pos is None and len(pending_drops) >= 3 and hasattr(self.ex, '_pickup_valuable_drops'):
+                            b_sw = int(self.ctx.inventory().get('obsidian', 0))
+                            await self.ex._pickup_valuable_drops(self.ctx, max_dist=5.5, targets=frozenset(('obsidian',)))
+                            await self.ex._refresh_obs(self.ctx)
+                            mined += max(0, int(self.ctx.inventory().get('obsidian', 0)) - b_sw)
+                            pending_drops.clear()
                     progressed = True
                     break
             if not progressed:
                 break
+        if active_water_pos is None and int(self.ctx.inventory().get('obsidian', 0)) < target_obsidian and hasattr(self.ex, '_pickup_valuable_drops'):
+            b_end = int(self.ctx.inventory().get('obsidian', 0))
+            await self.ex._pickup_valuable_drops(self.ctx, max_dist=6.0, targets=frozenset(('obsidian',)))
+            await self.ex._refresh_obs(self.ctx)
+            mined += max(0, int(self.ctx.inventory().get('obsidian', 0)) - b_end)
         self._last_pending_obsidian = pending_drops
         return mined
 

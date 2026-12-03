@@ -1,6 +1,7 @@
 """Composite survival tools built on AIMC game actions."""
 import asyncio
 import math
+import re
 import time
 from .game_tools import stamped, validate
 from .surface_explorer import (
@@ -991,22 +992,53 @@ class HybridSkillExecutor:
         pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         drops = []
         for e in _iter_entities(ctx.obs.get('nearby_entities')):
-            if e.get('type') not in ('item', 'object', 'drop'):
+            is_item_ent = (
+                e.get('type') in ('item', 'object', 'drop')
+                or e.get('name') == 'item'
+                or bool(e.get('item') or e.get('item_name'))
+            )
+            if not is_item_ent:
                 continue
-            item_name = str(e.get('item') or e.get('item_name') or e.get('name') or '').removeprefix('minecraft:')
+            raw_item = str(e.get('item') or e.get('item_name') or e.get('name') or '').removeprefix('minecraft:')
+            # mc-agent-api encodes dropped stacks as 'obsidianx7' or 'diamondx1'
+            m_cnt = re.match(r'^(.+?)x(\d+)$', raw_item)
+            item_name = m_cnt.group(1) if m_cnt else raw_item
+            stack_cnt = int(m_cnt.group(2)) if m_cnt else 1
             if targets and item_name not in targets:
                 continue
-            d = _dist3d(pos, e.get('position') or e.get('pos'))
+            epos = e.get('position') or e.get('pos')
+            d = _dist3d(pos, epos)
             if d <= max_dist and e.get('id') is not None:
-                drops.append((d, e['id']))
+                drops.append((d, -stack_cnt, e['id'], epos))
         picked = 0
-        for _, eid in sorted(drops)[:4]:
+        for _, _, eid, epos in sorted(drops)[:6]:
             if self._nearest_hostile_dist(ctx) <= 5.5:
                 break
-            ok, _, _ = await self._substep(ctx, 'navigate_1321', {'entity_id': int(eid), 'range': 0.5, 'timeout': 2500}, record_step=False)
+            ok, err_r, _ = await self._substep(ctx, 'navigate_1321', {'entity_id': int(eid), 'range': 0.5, 'timeout': 2500}, record_step=False)
             if ok:
                 picked += 1
                 await self._refresh_obs(ctx)
+            elif (
+                not ok
+                and isinstance(err_r, dict)
+                and err_r.get('code') == 'unsafe_route'
+                and isinstance(epos, dict)
+                and {'x', 'y', 'z'} <= set(epos)
+            ):
+                # If drop rests in a shallow wet pit (e.g. obsidianx7 at Y=-56..57), approach safe dry rim (range=1.3) to magnet-collect without entering deep water/lava!
+                tx, ty, tz = int(math.floor(float(epos['x']))), int(math.floor(float(epos['y']))), int(math.floor(float(epos['z'])))
+                rim_y = max(ty, int(math.floor(float(pos.get('y', ty)))) - 1)
+                ok_b, b_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': rim_y - 1, 'z': tz}}, record_step=False)
+                b_below = str((b_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_b and isinstance(b_res, dict)) else ''
+                if b_below not in ('lava', 'flowing_lava'):
+                    ok2, _, _ = await self._substep(
+                        ctx, 'navigate_1321',
+                        {'position': {'x': tx, 'y': rim_y, 'z': tz}, 'range': 1.3, 'allow_partial': True, 'timeout': 2500},
+                        record_step=False,
+                    )
+                    if ok2:
+                        picked += 1
+                        await self._refresh_obs(ctx)
         return picked
 
     async def _drop_junk_if_full(self, ctx, *, min_empty_slots=4, max_drops=3):
