@@ -815,11 +815,31 @@ class NetherPortalBuilder:
                 zero_climb_streak += 1
                 heading_idx += 1
                 if zero_climb_streak >= 4:
-                    # Overhead gravel/water ceiling blocked all 4 ascent headings: punch a protected horizontal tunnel to clear it!
-                    for t_off in range(4):
+                    # Overhead gravel/water/mob-cavern blocked all 4 ascent headings: punch a protected horizontal tunnel AWAY from any nearby hostile mob!
+                    cur_b = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+                    bx_b, bz_b = float(cur_b.get('x', 0)), float(cur_b.get('z', 0))
+                    h_vec = None
+                    best_hd = 16.0
+                    for ent in (self.ctx.obs.get('nearby_entities') or ()):
+                        if not isinstance(ent, dict):
+                            continue
+                        en = str(ent.get('name') or '').lower()
+                        et = str(ent.get('type') or '').lower()
+                        if et != 'hostile' and en not in ('creeper', 'skeleton', 'zombie', 'spider', 'cave_spider', 'witch', 'bogged', 'stray', 'drowned', 'enderman'):
+                            continue
+                        ep = ent.get('position') or ent.get('pos')
+                        if isinstance(ep, dict) and 'x' in ep and 'z' in ep:
+                            hd = _dist3(cur_b, ep)
+                            if hd < best_hd:
+                                best_hd = hd
+                                h_vec = (float(ep['x']) - bx_b, float(ep['z']) - bz_b)
+                    t_dirs = [CARDINAL_HEADINGS[(heading_idx + t_off) % 4] for t_off in range(4)]
+                    if h_vec is not None:
+                        t_dirs.sort(key=lambda d: HEADING_DELTA[d][0] * h_vec[0] + HEADING_DELTA[d][1] * h_vec[1])
+                    for td_try in t_dirs:
                         t_ok, _, _ = await self.ex._substep(
                             self.ctx, 'dig_tunnel',
-                            self._with_dig_tool({'direction': CARDINAL_HEADINGS[(heading_idx + t_off) % 4], 'steps': 4}, tunnel=True, protected=True),
+                            self._with_dig_tool({'direction': td_try, 'steps': 4}, tunnel=True, protected=True),
                             record_step=False,
                         )
                         await self.ex._refresh_obs(self.ctx)

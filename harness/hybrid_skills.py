@@ -1896,7 +1896,8 @@ class HybridSkillExecutor:
         if int(inv.get('bucket', 0)) <= 0 or int(inv.get('water_bucket', 0)) > 0:
             return False
         await self._safe_auto_eat(ctx)
-        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 4.0:
+        h_dist_w = self._nearest_hostile_dist(ctx)
+        if h_dist_w <= 6.5 or (h_dist_w <= 14.0 and float(ctx.obs.get('health', 20)) < 4.0):
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
@@ -2128,7 +2129,8 @@ class HybridSkillExecutor:
         if int(inv.get('bucket', 0)) <= 0 or int(inv.get('water_bucket', 0)) > 0:
             return False
         await self._safe_auto_eat(ctx)
-        if self._nearest_hostile_dist(ctx) <= 6.5 or float(ctx.obs.get('health', 20)) < 4.0:
+        h_dist_w = self._nearest_hostile_dist(ctx)
+        if h_dist_w <= 6.5 or (h_dist_w <= 14.0 and float(ctx.obs.get('health', 20)) < 4.0):
             return False
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
