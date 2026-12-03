@@ -159,6 +159,26 @@ def extract_world_examples(world_dir: Path) -> tuple[dict, list[dict], list[dict
         except Exception:
             continue
 
+    # Also verify entered_nether / formed_obsidian directly from events.jsonl (covers early-stopped winning runs!)
+    if not meta['entered_nether'] or not meta['formed_obsidian']:
+        for ev in events:
+            et = ev.get('type') or ev.get('kind')
+            ed = ev.get('data') or {}
+            if et == 'game_tool_result' and ed.get('tool') == 'observe':
+                obs_r = (ed.get('data') or {}).get('result')
+                if isinstance(obs_r, dict):
+                    dim = str(obs_r.get('dimension') or '')
+                    if 'nether' in dim.lower():
+                        meta['entered_nether'] = True
+                    inv_r = obs_r.get('inventory') or {}
+                    if isinstance(inv_r, dict) and int(inv_r.get('obsidian', 0) or 0) > 0:
+                        meta['formed_obsidian'] = True
+            elif et == 'harness_tool_result':
+                hr = ed.get('result') or {}
+                if hr.get('tool') == 'skill_build_nether_portal' and hr.get('status') == 'succeeded':
+                    meta['entered_nether'] = True
+                    meta['formed_obsidian'] = True
+
     sha = hashlib.sha256(ev_path.read_bytes()).hexdigest()[:16]
     thinking_rows: list[dict] = []
     task_rows: list[dict] = []
