@@ -3457,7 +3457,21 @@ class HybridSkillExecutor:
             if _cover_block_count(ctx.inventory()) < cover_goal or _stone_material_count(ctx.inventory()) < want_stone:
                 await self._ensure_cover_blocks(ctx, min_blocks=cover_goal, min_stone=want_stone)
         # v8 high-win-rate habit: carry 2x stone_pickaxe before descending so pick #1 never breaks halfway down!
-        if need_more_iron and not has_iron_pick and _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') < 2 and _stone_material_count(ctx.inventory()) >= 3:
+        # Wave-32B: Reserve 2 sticks for diamond_pickaxe when holding >=3 diamonds without diamond_pickaxe (fixes 9301_iron w03!).
+        _inv_sp0 = ctx.inventory()
+        _se_sp0 = int(_inv_sp0.get('stick', 0)) + _count_matching(_inv_sp0, PLANK_TYPES) * 2 + _count_matching(_inv_sp0, WOOD_LOGS) * 8
+        _need_dp_res = (
+            int(_inv_sp0.get('diamond', 0)) >= 3
+            and not _has_equipped_or_inv(ctx.obs, _inv_sp0, 'diamond_pickaxe')
+            and _count_item_owned(ctx.obs, _inv_sp0, 'stone_pickaxe') >= 1
+        )
+        if (
+            need_more_iron
+            and not has_iron_pick
+            and _count_item_owned(ctx.obs, ctx.inventory(), 'stone_pickaxe') < 2
+            and _stone_material_count(ctx.inventory()) >= 3
+            and (not _need_dp_res or _se_sp0 >= 4)
+        ):
             if int(ctx.inventory().get('stick', 0)) < 2:
                 await self._ensure_planks(ctx, 2)
                 if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -3713,57 +3727,84 @@ class HybridSkillExecutor:
             )
 
         # Smelt all carried raw_iron up to max(target_ingots, ingots + raw_iron) so extra raw iron is turned into progressive gear.
+        # Wave-32A: Define _pick_fuel and _ensure_local_furnace unconditionally outside `if raw_iron > 0` so post-craft bucket top-up
+        # smelting never raises UnboundLocalError when entering skill_smelt_iron_gear with raw_iron==0 (fixes 9302_iron world-04!).
+        def _pick_fuel(need_raw):
+            inv_cur = ctx.inventory()
+            for cf in ('coal', 'charcoal'):
+                cnt = int(inv_cur.get(cf, 0))
+                if cnt > 0:
+                    # Official mc-agent-api smelt schema strictly enforces count in [1, 8]; outer while loop smelts multi-batch totals cleanly!
+                    b = min(8, need_raw, cnt * 8)
+                    return cf, b, max(1, (b + 7) // 8)
+            if int(inv_cur.get('lava_bucket', 0)) > 0:
+                return 'lava_bucket', min(8, need_raw), 1
+            reserve_planks = 8 if int(inv_cur.get('crafting_table', 0)) <= 0 else 4
+            wood_equiv = _count_matching(inv_cur, PLANK_TYPES) + _count_matching(inv_cur, WOOD_LOGS) * 4
+            surplus_planks = max(0, wood_equiv - reserve_planks)
+            if surplus_planks > 0:
+                for pf in PLANK_TYPES:
+                    cnt = int(inv_cur.get(pf, 0))
+                    if cnt > 0:
+                        avail_planks = min(cnt, surplus_planks)
+                        # 1 plank smelts 1.5 items -> exact fuel_cnt = ceil(b * 2 / 3), strictly capped at count <= 8!
+                        b = min(8, need_raw, max(1, (avail_planks * 3) // 2))
+                        f_cnt = max(1, min(avail_planks, (b * 2 + 2) // 3))
+                        if b > 0:
+                            return pf, b, f_cnt
+                surplus_logs = surplus_planks // 4
+                if surplus_logs > 0:
+                    for lf in WOOD_LOGS:
+                        cnt = int(inv_cur.get(lf, 0))
+                        if cnt > 0:
+                            avail_logs = min(cnt, surplus_logs)
+                            b = min(8, need_raw, max(1, (avail_logs * 3) // 2))
+                            f_cnt = max(1, min(avail_logs, (b * 2 + 2) // 3))
+                            if b > 0:
+                                return lf, b, f_cnt
+            has_stone_pick = _has_any(inv_cur, ctx.obs.get('held_item'), PICKAXES[:4])
+            for wt in ('wooden_hoe', 'wooden_shovel', 'wooden_axe', 'wooden_sword', 'wooden_pickaxe'):
+                if int(inv_cur.get(wt, 0)) > 0 and (wt != 'wooden_pickaxe' or has_stone_pick):
+                    return wt, 1, 1
+            stick_keep = 2 if not _has_any(inv_cur, ctx.obs.get('held_item'), DIAMOND_PICKAXES) else 6
+            surplus_sticks = max(0, int(inv_cur.get('stick', 0)) - stick_keep)
+            if surplus_sticks >= 2:
+                b = min(4, need_raw, surplus_sticks // 2)
+                return 'stick', b, b * 2
+            for wf in ('white_wool', 'brown_wool', 'gray_wool', 'light_gray_wool', 'black_wool', 'pink_wool'):
+                cnt = int(inv_cur.get(wf, 0))
+                if cnt >= 2:
+                    b = min(4, need_raw, cnt // 2)
+                    return wf, b, b * 2
+            return None, 0, 0
+
+        async def _ensure_local_furnace(allow_existing=True):
+            if allow_existing:
+                ok_f, found_f, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 12, 'limit': 6}, record_step=False)
+                if ok_f and isinstance(found_f, list):
+                    cpos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+                    cy = float(cpos.get('y', 64))
+                    for ent in found_f:
+                        fp = ent.get('position') if isinstance(ent, dict) else None
+                        if isinstance(fp, dict) and abs(float(fp.get('y', cy)) - cy) <= 2.5 and _dist3d(cpos, fp) <= 6.5:
+                            return fp
+            if int(ctx.inventory().get('furnace', 0)) <= 0:
+                if _stone_material_count(ctx.inventory()) < 8:
+                    await self._mine_local_stone_for_furnace(ctx, target=8)
+                if _stone_material_count(ctx.inventory()) >= 8:
+                    await self._safe_craft(ctx, 'furnace', 1)
+                    await self._refresh_obs(ctx)
+            if int(ctx.inventory().get('furnace', 0)) > 0:
+                p_ok, placed = await self._place_station_nearby(ctx, 'furnace')
+                if p_ok and isinstance(placed, dict) and isinstance(placed.get('position'), dict):
+                    return placed.get('position')
+                ok_f2, found_f2, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 6, 'limit': 1}, record_step=False)
+                if ok_f2 and isinstance(found_f2, list) and found_f2:
+                    return found_f2[0].get('position')
+            return None
+
         smelt_goal = max(target_ingots, ingots + raw_iron)
         if raw_iron > 0 and ingots < smelt_goal:
-            def _pick_fuel(need_raw):
-                inv_cur = ctx.inventory()
-                for cf in ('coal', 'charcoal'):
-                    cnt = int(inv_cur.get(cf, 0))
-                    if cnt > 0:
-                        # Official mc-agent-api smelt schema strictly enforces count in [1, 8]; outer while loop smelts multi-batch totals cleanly!
-                        b = min(8, need_raw, cnt * 8)
-                        return cf, b, max(1, (b + 7) // 8)
-                if int(inv_cur.get('lava_bucket', 0)) > 0:
-                    return 'lava_bucket', min(8, need_raw), 1
-                reserve_planks = 8 if int(inv_cur.get('crafting_table', 0)) <= 0 else 4
-                wood_equiv = _count_matching(inv_cur, PLANK_TYPES) + _count_matching(inv_cur, WOOD_LOGS) * 4
-                surplus_planks = max(0, wood_equiv - reserve_planks)
-                if surplus_planks > 0:
-                    for pf in PLANK_TYPES:
-                        cnt = int(inv_cur.get(pf, 0))
-                        if cnt > 0:
-                            avail_planks = min(cnt, surplus_planks)
-                            # 1 plank smelts 1.5 items -> exact fuel_cnt = ceil(b * 2 / 3), strictly capped at count <= 8!
-                            b = min(8, need_raw, max(1, (avail_planks * 3) // 2))
-                            f_cnt = max(1, min(avail_planks, (b * 2 + 2) // 3))
-                            if b > 0:
-                                return pf, b, f_cnt
-                    surplus_logs = surplus_planks // 4
-                    if surplus_logs > 0:
-                        for lf in WOOD_LOGS:
-                            cnt = int(inv_cur.get(lf, 0))
-                            if cnt > 0:
-                                avail_logs = min(cnt, surplus_logs)
-                                b = min(8, need_raw, max(1, (avail_logs * 3) // 2))
-                                f_cnt = max(1, min(avail_logs, (b * 2 + 2) // 3))
-                                if b > 0:
-                                    return lf, b, f_cnt
-                has_stone_pick = _has_any(inv_cur, ctx.obs.get('held_item'), PICKAXES[:4])
-                for wt in ('wooden_hoe', 'wooden_shovel', 'wooden_axe', 'wooden_sword', 'wooden_pickaxe'):
-                    if int(inv_cur.get(wt, 0)) > 0 and (wt != 'wooden_pickaxe' or has_stone_pick):
-                        return wt, 1, 1
-                stick_keep = 2 if not _has_any(inv_cur, ctx.obs.get('held_item'), DIAMOND_PICKAXES) else 6
-                surplus_sticks = max(0, int(inv_cur.get('stick', 0)) - stick_keep)
-                if surplus_sticks >= 2:
-                    b = min(4, need_raw, surplus_sticks // 2)
-                    return 'stick', b, b * 2
-                for wf in ('white_wool', 'brown_wool', 'gray_wool', 'light_gray_wool', 'black_wool', 'pink_wool'):
-                    cnt = int(inv_cur.get(wf, 0))
-                    if cnt >= 2:
-                        b = min(4, need_raw, cnt // 2)
-                        return wf, b, b * 2
-                return None, 0, 0
-
             fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, smelt_goal - ingots))
             if not fuel:
                 await self._substep(ctx, 'collect_blocks', {'block': 'coal_ore', 'count': 4, 'radius': 40})
@@ -3772,31 +3813,6 @@ class HybridSkillExecutor:
                     await self._harvest_nearby_log(ctx)
                 await self._ensure_planks(ctx, 4)
                 fuel, batch, fuel_cnt = _pick_fuel(min(raw_iron, smelt_goal - ingots))
-            async def _ensure_local_furnace(allow_existing=True):
-                if allow_existing:
-                    ok_f, found_f, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 12, 'limit': 6}, record_step=False)
-                    if ok_f and isinstance(found_f, list):
-                        cpos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
-                        cy = float(cpos.get('y', 64))
-                        for ent in found_f:
-                            fp = ent.get('position') if isinstance(ent, dict) else None
-                            if isinstance(fp, dict) and abs(float(fp.get('y', cy)) - cy) <= 2.5 and _dist3d(cpos, fp) <= 6.5:
-                                return fp
-                if int(ctx.inventory().get('furnace', 0)) <= 0:
-                    if _stone_material_count(ctx.inventory()) < 8:
-                        await self._mine_local_stone_for_furnace(ctx, target=8)
-                    if _stone_material_count(ctx.inventory()) >= 8:
-                        await self._safe_craft(ctx, 'furnace', 1)
-                        await self._refresh_obs(ctx)
-                if int(ctx.inventory().get('furnace', 0)) > 0:
-                    p_ok, placed = await self._place_station_nearby(ctx, 'furnace')
-                    if p_ok and isinstance(placed, dict) and isinstance(placed.get('position'), dict):
-                        return placed.get('position')
-                    ok_f2, found_f2, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 6, 'limit': 1}, record_step=False)
-                    if ok_f2 and isinstance(found_f2, list) and found_f2:
-                        return found_f2[0].get('position')
-                return None
-
             await self._escape_water_to_dry_ground(ctx)
             furnace_pos = await _ensure_local_furnace(allow_existing=True)
             tried_fresh_furnace = False
@@ -4229,12 +4245,13 @@ class HybridSkillExecutor:
             },
         )
 
-    async def _craft_surplus_diamond_gear(self, ctx):
+    async def _craft_surplus_diamond_gear(self, ctx, *, allow_pickaxe_without_boots: bool = False):
         """Optional post-boots bridge: spend ONLY surplus diamonds already in inventory
         in priority order: diamond_pickaxe (3) -> diamond_sword (2) -> remaining diamond armor.
-        Never delays or fails diamond_boots completion."""
+        When allow_pickaxe_without_boots=True (Wave-32B iron_pickaxe exhaustion rescue), crafts ONLY diamond_pickaxe."""
         crafted_extra = []
-        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
+        has_boots_sg = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
+        if not has_boots_sg and not allow_pickaxe_without_boots:
             return crafted_extra
         if int(ctx.inventory().get('diamond', 0)) < 2:
             return crafted_extra
@@ -4262,6 +4279,9 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
                 if ok or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
                     crafted_extra.append('diamond_pickaxe')
+
+        if not has_boots_sg:
+            return crafted_extra
 
         # 2) diamond_sword (2 diamonds + 1 stick)
         if int(ctx.inventory().get('diamond', 0)) >= 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
@@ -4523,7 +4543,12 @@ class HybridSkillExecutor:
                             'hint': 'Already have >=4 diamonds for diamond_boots but 0 crafting_table and <4 planks/logs; recover crafting_table or surface wood first.',
                         }
 
-        # 2) Strictly require iron_pickaxe (or better); if holding raw_iron >= 3 on-site, smelt & craft a fresh iron_pickaxe!
+        # 2) Strictly require iron_pickaxe (or better); if holding >=3 diamonds & diamond_pickaxe is wanted, craft diamond_pickaxe first!
+        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
+            if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
+                await self._craft_surplus_diamond_gear(ctx, allow_pickaxe_without_boots=True)
+                await self._reclaim_nearby_crafting_table(ctx)
+                await self._refresh_obs(ctx)
         if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
             if int(ctx.inventory().get('iron_ingot', 0)) < 3 and int(ctx.inventory().get('raw_iron', 0)) >= 3:
                 await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
@@ -4670,8 +4695,15 @@ class HybridSkillExecutor:
                 await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
                 await self._refresh_obs(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
-                stop_reason = 'pickaxe_exhausted'
-                break
+                # Wave-32B: If last iron_pickaxe broke while holding >=3 diamonds and diamond_pickaxe is wanted,
+                # immediately craft diamond_pickaxe (1,561 durability) directly via _craft_surplus_diamond_gear instead of failing!
+                if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
+                    await self._craft_surplus_diamond_gear(ctx, allow_pickaxe_without_boots=True)
+                    await self._reclaim_nearby_crafting_table(ctx)
+                    await self._refresh_obs(ctx)
+                if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
+                    stop_reason = 'pickaxe_exhausted'
+                    break
             # With /dig {"tool": "stone_pickaxe"}, deepslate tunneling consumes ONLY stone_pickaxe while iron_pickaxe stays
             # 100% reserved for diamond_ore! Keep 2x stone_pickaxe when wood/sticks are plentiful, else 1.
             can_craft_table = (
@@ -5027,14 +5059,18 @@ class HybridSkillExecutor:
                     'reason': stop_reason,
                     'position': ctx.obs.get('position'),
                 }
-            # Last-chance craft check before reporting pickaxe_exhausted (fixes w08 breaking last iron_pickaxe on 3rd diamond!)
+            # Last-chance craft check before reporting pickaxe_exhausted (fixes w08 & Wave-31 9301_iron w03 breaking last iron_pickaxe on 3rd diamond!)
             if (want_pick and not has_dpick_now and diamonds_now >= 3) or (not has_boots_now and diamonds_now >= 4):
                 await self._craft_and_equip_diamond_boots(ctx)
                 await self._refresh_obs(ctx)
+                if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
+                    await self._craft_surplus_diamond_gear(ctx, allow_pickaxe_without_boots=True)
+                    await self._reclaim_nearby_crafting_table(ctx)
+                    await self._refresh_obs(ctx)
                 has_boots_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
                 has_dpick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
                 diamonds_now = int(ctx.inventory().get('diamond', 0))
-                if _goal_met():
+                if _goal_met() or (want_pick and has_dpick_now and not already_has_dpick):
                     return True, {
                         'diamond_boots': has_boots_now,
                         'diamond_pickaxe': has_dpick_now,
@@ -5044,6 +5080,16 @@ class HybridSkillExecutor:
                         'reason': 'crafted_on_final_pickaxe',
                         'position': ctx.obs.get('position'),
                     }
+            if want_pick and has_dpick_now and not already_has_dpick:
+                return True, {
+                    'diamond_boots': has_boots_now,
+                    'diamond_pickaxe': has_dpick_now,
+                    'diamonds': diamonds_now,
+                    'segments': segments_done,
+                    'lava_scooped': lava_scooped,
+                    'reason': 'crafted_on_final_pickaxe',
+                    'position': ctx.obs.get('position'),
+                }
             return False, {
                 'diamond_boots': has_boots_now,
                 'diamond_pickaxe': has_dpick_now,
@@ -5068,6 +5114,7 @@ class HybridSkillExecutor:
             diamonds_now > initial_diamonds
             or lava_scooped
             or (has_boots_now and not already_has_boots and not want_pick)
+            or (want_pick and has_dpick_now and not already_has_dpick)
             or (not hard_stop and (descended_far or (cur_y <= target_y + 2 and net_horiz >= 12.0)))
         )
         if _goal_met():

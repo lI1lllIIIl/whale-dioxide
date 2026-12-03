@@ -930,6 +930,72 @@ class NetherPortalBuilder:
                 return True
         return int(self.ctx.inventory().get('water_bucket', 0)) > 0
 
+    async def _rescue_submerged_in_water(self) -> bool:
+        """Wave-32C: Prevent drowning under overhead underground water pockets (e.g. w01 Y=30 sub=True oxy=14->0!).
+        1) If carrying empty bucket, directly scoop any nearby water source (level=0, dist<=4.5) ignoring stale blacklist.
+        2) If still submerged or oxygen<=14, plug overhead/adjacent water cells and relocate onto dry ground."""
+        obs = self.ctx.obs or {}
+        sub = bool(obs.get('submerged'))
+        oxy_val = obs.get('oxygen')
+        low_oxy = oxy_val is not None and float(oxy_val) <= 14.0
+        if not (sub or low_oxy):
+            return False
+        cur = obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        inv = self.ctx.inventory()
+        if int(inv.get('bucket', 0)) > 0 and int(inv.get('water_bucket', 0)) <= 0:
+            ok_s, found_s, _ = await self.ex._substep(
+                self.ctx, 'find_blocks',
+                {'block': 'water', 'radius': 4, 'limit': 12, 'properties': {'level': 0}},
+                record_step=False,
+            )
+            if ok_s and isinstance(found_s, list):
+                cands_s = []
+                for ent in found_s:
+                    ep = ent.get('position') if isinstance(ent, dict) else None
+                    if not isinstance(ep, dict):
+                        continue
+                    lvl = (ent.get('properties') or {}).get('level')
+                    if lvl is not None and str(lvl) != '0':
+                        continue
+                    d3 = _dist3(cur, ep)
+                    if d3 <= 4.5:
+                        cands_s.append((d3, {'x': int(ep['x']), 'y': int(ep['y']), 'z': int(ep['z'])}))
+                cands_s.sort(key=lambda item: item[0])
+                for _, wpos in cands_s[:4]:
+                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
+                    await self.ex._refresh_obs(self.ctx)
+                    if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                        break
+        obs = self.ctx.obs or {}
+        still_sub = bool(obs.get('submerged')) or (obs.get('oxygen') is not None and float(obs.get('oxygen')) <= 14.0)
+        if still_sub:
+            cur = obs.get('position') or cur
+            fx, fy, fz = int(math.floor(float(cur.get('x', 0)))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur.get('z', 0))))
+            # Try plugging overhead water cell (fy+2) or adjacent water-inflow cells (never feet/head!)
+            if hasattr(self.ex, '_plug_water_breach_hole'):
+                for dx, dy, dz in ((0, 2, 0), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1), (1, 2, 0), (-1, 2, 0), (0, 2, 1), (0, 2, -1)):
+                    cand = (fx + dx, fy + dy, fz + dz)
+                    bname = await self._inspect(cand)
+                    if bname in ('water', 'flowing_water'):
+                        if await self.ex._plug_water_breach_hole(self.ctx, hole_pos=cand):
+                            if not bool((self.ctx.obs or {}).get('submerged')):
+                                break
+            obs = self.ctx.obs or {}
+            if bool(obs.get('submerged')) or (obs.get('oxygen') is not None and float(obs.get('oxygen')) <= 14.0):
+                dry_orig = getattr(self, '_dry_origin_before_water', None)
+                if isinstance(dry_orig, tuple) and len(dry_orig) == 3:
+                    d_orig = _dist3(obs.get('position') or cur, {'x': dry_orig[0], 'y': dry_orig[1], 'z': dry_orig[2]})
+                    if 1.0 <= d_orig <= 16.0:
+                        await self.ex._substep(
+                            self.ctx, 'navigate_1321',
+                            {'position': {'x': dry_orig[0], 'y': dry_orig[1], 'z': dry_orig[2]}, 'allow_partial': True, 'timeout': 4000},
+                            record_step=False,
+                        )
+                        await self.ex._refresh_obs(self.ctx)
+                if bool((self.ctx.obs or {}).get('submerged')) and hasattr(self.ex, '_escape_water_to_dry_ground'):
+                    await self.ex._escape_water_to_dry_ground(self.ctx)
+        return int(self.ctx.inventory().get('water_bucket', 0)) > 0
+
     async def _ensure_water_bucket(self) -> bool:
         inv = self.ctx.inventory()
         if int(inv.get('water_bucket', 0)) > 0:
@@ -1026,6 +1092,9 @@ class NetherPortalBuilder:
                 heading_idx += 1
             else:
                 zero_climb_streak = 0
+            if await self._rescue_submerged_in_water():
+                await self._relocate_for_descent(last_err_msg='submerged water direct scoop', attempt=0)
+                return True
             post_y_w = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
             # While underground (Y<58), only scoop water right next to the staircase (radius<=10)
             # so pathfinding NEVER chases surface water above solid rock and drags the bot 36 blocks back down!
@@ -1077,6 +1146,9 @@ class NetherPortalBuilder:
                             await self._escape_surface_water_to_shore()
                             return True
                     break
+                if await self._rescue_submerged_in_water():
+                    await self._relocate_for_descent(last_err_msg='submerged night water scoop', attempt=0)
+                    return True
                 # Steer tunnel toward any underground water SOURCE (level=0) within 64 blocks (dy <= 14), else probe 4 headings
                 t_dir = CARDINAL_HEADINGS[tun_idx % 4]
                 ascended_to_aquifer = False
@@ -1142,9 +1214,34 @@ class NetherPortalBuilder:
                                     await self.ex._refresh_obs(self.ctx)
                                     if hasattr(self.ex, '_plug_water_breach_hole'):
                                         await self.ex._plug_water_breach_hole(self.ctx)
+                            if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 and int(self.ctx.inventory().get('bucket', 0)) > 0:
+                                # Flowing water at cut face (e.g. w01 [62,31,-37]): directly scoop nearby level=0 source (e.g. [62,32,-37])!
+                                ok_ls, found_ls, _ = await self.ex._substep(
+                                    self.ctx, 'find_blocks',
+                                    {'block': 'water', 'radius': 4, 'limit': 8, 'properties': {'level': 0}},
+                                    record_step=False,
+                                )
+                                if ok_ls and isinstance(found_ls, list):
+                                    cp_ls = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+                                    for ent_ls in sorted(
+                                        (e for e in found_ls if isinstance(e, dict) and isinstance(e.get('position'), dict)),
+                                        key=lambda e: _dist3(cp_ls, e['position']),
+                                    )[:3]:
+                                        ep_ls = ent_ls['position']
+                                        if _dist3(cp_ls, ep_ls) <= 4.5:
+                                            await self.ex._substep(
+                                                self.ctx, 'interact_with_item',
+                                                {'position': {'x': int(ep_ls['x']), 'y': int(ep_ls['y']), 'z': int(ep_ls['z'])}, 'item': 'bucket'},
+                                            )
+                                            await self.ex._refresh_obs(self.ctx)
+                                            if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                                                break
                             if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                                 await self._relocate_for_descent(last_err_msg='water aquifer direct scoop', attempt=0)
                                 return True
+                        if await self._rescue_submerged_in_water():
+                            await self._relocate_for_descent(last_err_msg='submerged water tunnel rescue', attempt=0)
+                            return True
                         tun_idx += 1
                 if await self._try_acquire_local_water(radius_water=10, radius_ice=8):
                     await self._relocate_for_descent(last_err_msg='water aquifer after night tunnel scoop', attempt=0)
