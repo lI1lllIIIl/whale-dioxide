@@ -13,17 +13,19 @@ class FakeCtx:
 
 
 class TestWave16FastTunnelAndFullAscent(unittest.TestCase):
-    def test_tunnel_dig_tool_prefers_diamond_over_stone_for_deepslate_speed(self):
+    def test_tunnel_dig_tool_prefers_iron_to_preserve_diamond_durability(self):
         ctx = FakeCtx({
             'held_item': 'stone_pickaxe',
             'inventory': {'stone_pickaxe': 2, 'iron_pickaxe': 1, 'diamond_pickaxe': 1},
         })
         builder = NetherPortalBuilder(object(), ctx)
-        self.assertEqual(builder._tunnel_dig_tool(), 'diamond_pickaxe')
+        self.assertEqual(builder._tunnel_dig_tool(), 'iron_pickaxe')
 
-        ctx2 = FakeCtx({'inventory': {'stone_pickaxe': 1, 'iron_pickaxe': 1}})
-        builder2 = NetherPortalBuilder(object(), ctx2)
-        self.assertEqual(builder2._tunnel_dig_tool(), 'iron_pickaxe')
+        # If no iron pickaxe left, still protect diamond_pickaxe with stone_pickaxe; only use diamond when alone
+        ctx2 = FakeCtx({'inventory': {'stone_pickaxe': 1, 'diamond_pickaxe': 1}})
+        self.assertEqual(NetherPortalBuilder(object(), ctx2)._tunnel_dig_tool(), 'stone_pickaxe')
+        ctx3 = FakeCtx({'inventory': {'diamond_pickaxe': 1}})
+        self.assertEqual(NetherPortalBuilder(object(), ctx3)._tunnel_dig_tool(), 'diamond_pickaxe')
 
     def test_ensure_water_bucket_reaches_surface_from_y_minus_54_in_one_call(self):
         ctx = FakeCtx({

@@ -169,7 +169,7 @@ class NetherPortalBuilder:
     def _tunnel_dig_tool(self) -> str | None:
         inv = self.ctx.inventory()
         held = self.ctx.obs.get('held_item')
-        for pick in ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'):
+        for pick in ('iron_pickaxe', 'stone_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'):
             if int(inv.get(pick, 0)) > 0 or held == pick:
                 return pick
         return None
