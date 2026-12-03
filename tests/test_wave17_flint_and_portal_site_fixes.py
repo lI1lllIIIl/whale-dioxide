@@ -1,6 +1,7 @@
 import asyncio
 import unittest
 
+from harness import game_tools
 from harness.nether_portal import NetherPortalBuilder
 
 
@@ -66,9 +67,14 @@ class TestWave17FlintAndPortalSiteFixes(unittest.TestCase):
                     c.obs['inventory']['flint_and_steel'] = 1
                 return True
             async def _place_station_nearby(self, c, station):
-                return {'x': 1, 'y': -54, 'z': 0}
+                # Exact real return tuple of HybridSkillExecutor._place_station_nearby!
+                return True, {'placed': station, 'pos': [1, -54, 0], 'position': {'x': 1, 'y': -54, 'z': 0}}
             async def _substep(self, c, tool, args, record_step=True):
+                if tool == 'find_blocks':
+                    return True, [], {}
                 if tool == 'smelt':
+                    # Strictly validate against real frozen game_tools smelt schema!
+                    game_tools.validate(game_tools.BY_NAME['smelt']['parameters'], args)
                     smelted.append(args)
                     c.obs['inventory']['raw_iron'] -= 1
                     c.obs['inventory']['iron_ingot'] = c.obs['inventory'].get('iron_ingot', 0) + 1
@@ -213,6 +219,48 @@ class TestWave17FlintAndPortalSiteFixes(unittest.TestCase):
         self.assertTrue(meta.get('entered_nether'))
         self.assertEqual(len(tunnel_calls), 1)
         self.assertEqual(tunnel_calls[0].get('tool'), 'iron_pickaxe')
+
+
+    def test_flint_crafts_furnace_and_reclaims_portable_crafting_table(self):
+        ctx = FakeCtx({
+            'position': {'x': 0.5, 'y': -54.0, 'z': 0.5},
+            'inventory': {'raw_iron': 2, 'cobbled_deepslate': 16, 'coal': 2, 'flint': 1, 'crafting_table': 1},
+        })
+        events = []
+
+        class FakeEx:
+            async def _refresh_obs(self, c): return True
+            async def _ensure_crafting_table(self, c):
+                events.append('place_table')
+                return True
+            async def _reclaim_nearby_crafting_table(self, c):
+                events.append('reclaim_table')
+                return True
+            async def _safe_craft(self, c, item, count):
+                events.append(f'craft:{item}')
+                if item == 'furnace':
+                    c.obs['inventory']['furnace'] = 1
+                elif item == 'flint_and_steel':
+                    c.obs['inventory']['flint_and_steel'] = 1
+                return True
+            async def _place_station_nearby(self, c, station):
+                events.append(f'place:{station}')
+                return True, {'placed': station, 'pos': [2, -54, 0], 'position': {'x': 2, 'y': -54, 'z': 0}}
+            async def _substep(self, c, tool, args, record_step=True):
+                if tool == 'find_blocks':
+                    return True, [], {}
+                if tool == 'smelt':
+                    game_tools.validate(game_tools.BY_NAME['smelt']['parameters'], args)
+                    events.append('smelt')
+                    c.obs['inventory']['iron_ingot'] = 1
+                    return True, {}, {}
+                return False, {}, {}
+
+        builder = NetherPortalBuilder(FakeEx(), ctx)
+        ok, err = asyncio.run(builder._ensure_flint_and_steel())
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(events, ['place_table', 'craft:furnace', 'reclaim_table', 'place:furnace', 'smelt', 'craft:flint_and_steel'])
 
 
 if __name__ == '__main__':

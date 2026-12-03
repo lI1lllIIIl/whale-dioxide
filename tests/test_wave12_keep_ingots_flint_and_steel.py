@@ -60,7 +60,7 @@ class Wave12KeepIngotsTests(unittest.TestCase):
             'position': {'x': -22.0, 'y': -15.0, 'z': -318.0},
             'health': 20.0,
             'food': 20,
-            'inventory': {'diamond_pickaxe': 1, 'obsidian': 10, 'raw_iron': 1, 'stick': 6, 'flint': 1},
+            'inventory': {'diamond_pickaxe': 1, 'obsidian': 10, 'raw_iron': 1, 'furnace': 1, 'stick': 6, 'flint': 1},
             'nearby_entities': [],
         })
         smelt_args = []
@@ -81,7 +81,7 @@ class Wave12KeepIngotsTests(unittest.TestCase):
         b = NetherPortalBuilder(ex, ctx)
 
         async def run():
-            with patch.object(ex, '_drop_junk_if_full', new=AsyncMock()),                  patch.object(ex, '_place_station_nearby', new=AsyncMock(return_value={'x': -21, 'y': -15, 'z': -318})),                  patch.object(ex, '_substep', side_effect=fake_substep),                  patch.object(ex, '_refresh_obs', new=AsyncMock()),                  patch.object(ex, '_safe_craft', side_effect=fake_safe_craft):
+            with patch.object(ex, '_drop_junk_if_full', new=AsyncMock()),                  patch.object(ex, '_place_station_nearby', new=AsyncMock(return_value=(True, {'placed': 'furnace', 'pos': [-21, -15, -318], 'position': {'x': -21, 'y': -15, 'z': -318}}))),                  patch.object(ex, '_substep', side_effect=fake_substep),                  patch.object(ex, '_refresh_obs', new=AsyncMock()),                  patch.object(ex, '_safe_craft', side_effect=fake_safe_craft):
                 ok, err = await b._ensure_flint_and_steel()
                 self.assertTrue(ok)
                 self.assertIsNone(err)

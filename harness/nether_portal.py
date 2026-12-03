@@ -486,13 +486,6 @@ class NetherPortalBuilder:
             inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0 and int(inv.get('raw_iron', 0)) > 0:
             # Craft furnace in place if carrying >=8 cobblestone/cobbled_deepslate so we don't climb 60 blocks unnecessarily
-            if int(inv.get('furnace', 0)) <= 0 and (int(inv.get('cobblestone', 0)) + int(inv.get('cobbled_deepslate', 0))) >= 8:
-                if hasattr(self.ex, '_ensure_crafting_table'):
-                    await self.ex._ensure_crafting_table(self.ctx)
-                if hasattr(self.ex, '_safe_craft'):
-                    await self.ex._safe_craft(self.ctx, 'furnace', 1)
-                    await self.ex._refresh_obs(self.ctx)
-                    inv = self.ctx.inventory()
             # Convert 1 raw log into planks if no coal/planks/sticks ready yet for fuel
             fuel_opts = ('coal', 'charcoal', 'oak_planks', 'spruce_planks', 'birch_planks', 'dark_oak_planks', 'jungle_planks', 'acacia_planks', 'mangrove_planks', 'cherry_planks', 'stick')
             fuel = next((f for f in fuel_opts if int(inv.get(f, 0)) >= (2 if f == 'stick' else 1)), None)
@@ -508,12 +501,39 @@ class NetherPortalBuilder:
                         inv = self.ctx.inventory()
                         fuel = next((f for f in fuel_opts if int(inv.get(f, 0)) >= (2 if f == 'stick' else 1)), None)
                         break
-            fpos = await self.ex._place_station_nearby(self.ctx, 'furnace') if fuel else None
-            if fpos and fuel:
-                f_cnt = 2 if fuel == 'stick' else 1
-                await self.ex._substep(self.ctx, 'smelt', {'furnace_position': fpos, 'item': 'raw_iron', 'fuel': fuel, 'count': 1, 'fuel_count': f_cnt})
-                await self.ex._refresh_obs(self.ctx)
-                inv = self.ctx.inventory()
+            if fuel:
+                fpos = None
+                # Reuse an already-placed furnace within 6 blocks if present, else craft/place our own!
+                ok_fn, found_fn, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'furnace', 'radius': 6, 'limit': 2}, record_step=False)
+                if ok_fn and isinstance(found_fn, list):
+                    for ent in found_fn:
+                        fp0 = ent.get('position') if isinstance(ent, dict) else None
+                        if isinstance(fp0, dict) and {'x', 'y', 'z'} <= set(fp0):
+                            fpos = {'x': int(fp0['x']), 'y': int(fp0['y']), 'z': int(fp0['z'])}
+                            break
+                if fpos is None:
+                    if int(inv.get('furnace', 0)) <= 0 and (int(inv.get('cobblestone', 0)) + int(inv.get('cobbled_deepslate', 0))) >= 8:
+                        if hasattr(self.ex, '_ensure_crafting_table'):
+                            await self.ex._ensure_crafting_table(self.ctx)
+                        if hasattr(self.ex, '_safe_craft'):
+                            await self.ex._safe_craft(self.ctx, 'furnace', 1)
+                            await self.ex._refresh_obs(self.ctx)
+                            inv = self.ctx.inventory()
+                        if hasattr(self.ex, '_reclaim_nearby_crafting_table'):
+                            await self.ex._reclaim_nearby_crafting_table(self.ctx)
+                    if int(inv.get('furnace', 0)) > 0:
+                        p_ok, p_res = await self.ex._place_station_nearby(self.ctx, 'furnace')
+                        if p_ok and isinstance(p_res, dict):
+                            raw_fp = p_res.get('position')
+                            if isinstance(raw_fp, dict) and {'x', 'y', 'z'} <= set(raw_fp):
+                                fpos = {'x': int(raw_fp['x']), 'y': int(raw_fp['y']), 'z': int(raw_fp['z'])}
+                            elif isinstance(p_res.get('pos'), (list, tuple)) and len(p_res['pos']) >= 3:
+                                fpos = {'x': int(p_res['pos'][0]), 'y': int(p_res['pos'][1]), 'z': int(p_res['pos'][2])}
+                if fpos is not None:
+                    f_cnt = 2 if fuel == 'stick' else 1
+                    await self.ex._substep(self.ctx, 'smelt', {'furnace_position': fpos, 'item': 'raw_iron', 'fuel': fuel, 'count': 1, 'fuel_count': f_cnt})
+                    await self.ex._refresh_obs(self.ctx)
+                    inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0:
             has_pick = any(int(inv.get(p, 0)) > 0 for p in ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'))
             if has_pick and hasattr(self.ex, '_run_smelt_iron_gear'):
@@ -2756,6 +2776,8 @@ class NetherPortalBuilder:
             return True, {'already_in_nether': True, 'entered_nether': True, 'dimension': self.ctx.obs.get('dimension')}
         if hasattr(self.ex, '_safe_auto_eat'):
             await self.ex._safe_auto_eat(self.ctx)
+        if int(self.ctx.inventory().get('crafting_table', 0)) <= 0 and hasattr(self.ex, '_reclaim_nearby_crafting_table'):
+            await self.ex._reclaim_nearby_crafting_table(self.ctx, max_dist=16.0, max_dy=6.0)
 
         ok_np, found_np, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'nether_portal', 'radius': 24, 'limit': 4}, record_step=False)
         if ok_np and isinstance(found_np, list) and found_np:

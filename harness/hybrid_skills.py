@@ -45,7 +45,7 @@ COVER_BLOCK_ITEMS = (
     'andesite', 'granite', 'diorite', 'tuff',
 )
 COVER_BLOCK_RESERVE = 24
-BASIC_2X2_ITEMS = frozenset((*PLANK_TYPES, 'stick', 'crafting_table', 'torch', 'wheat'))
+BASIC_2X2_ITEMS = frozenset((*PLANK_TYPES, 'stick', 'crafting_table', 'torch', 'wheat', 'flint_and_steel'))
 COAL_TARGET_SURFACE = 10
 COAL_TARGET_UNDERGROUND = 12
 SURFACE_FOOD_PATROL_MIN_Y = 56.0
