@@ -936,6 +936,8 @@ class NetherPortalBuilder:
                                 if hasattr(self.ex, '_try_breach_1block_wall_to_water') and await self.ex._try_breach_1block_wall_to_water(self.ctx, wpos):
                                     await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
                                     await self.ex._refresh_obs(self.ctx)
+                                    if hasattr(self.ex, '_plug_water_breach_hole'):
+                                        await self.ex._plug_water_breach_hole(self.ctx)
                             if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                                 await self._relocate_for_descent(last_err_msg='water aquifer direct scoop', attempt=0)
                                 return True
@@ -1057,6 +1059,20 @@ class NetherPortalBuilder:
             return False
 
         # Case C: Underground water aquifer (Y<58)
+        # C0) If water spilled from an overhead/side breach into our own head/ceiling cell (Wave-20 w01 [-195,38,-325]!), plug it first!
+        if 'lava' not in msg_l and hasattr(self.ex, '_plug_water_breach_hole'):
+            fx_r, fy_r, fz_r = int(math.floor(cx)), int(math.floor(cy)), int(math.floor(cz))
+            plugged_any = False
+            if getattr(self.ex, '_last_water_breach_pos', None) is not None:
+                if await self.ex._plug_water_breach_hole(self.ctx):
+                    plugged_any = True
+            for p_cand in ((fx_r, fy_r + 2, fz_r), (fx_r + 1, fy_r + 2, fz_r), (fx_r - 1, fy_r + 2, fz_r), (fx_r, fy_r + 2, fz_r + 1), (fx_r, fy_r + 2, fz_r - 1)):
+                if (await self._inspect(p_cand)) == 'water':
+                    if await self.ex._plug_water_breach_hole(self.ctx, p_cand):
+                        plugged_any = True
+            if plugged_any:
+                await self.ex.game.wait_action(0.45)
+                await self.ex._refresh_obs(self.ctx)
         # C1) Fast /get_section dry-rock landing scan (<5ms): walk straight out of water onto confirmed dry rock!
         # NEVER run blind navigate_1321 near lava (fixes w01 @04:59:24 walking into lava fall on blocked_cut:lava!).
         section_cache = getattr(self.ex, '_section_cache', None)

@@ -1786,6 +1786,7 @@ class HybridSkillExecutor:
                 dig_args['tool'] = breach_pick
             d_ok, _, _ = await self._substep(ctx, 'dig_block', dig_args)
             if d_ok:
+                self._last_water_breach_pos = (mx, my, mz)
                 await self._refresh_obs(ctx)
                 # If water is still >2.95 blocks away (session.js goNear(p, 3)!), clear the companion 1x2 tunnel block and step into the dry breach!
                 cur_b = ctx.obs.get('position') or cur
@@ -1809,6 +1810,39 @@ class HybridSkillExecutor:
                             await self._substep(ctx, 'navigate_1321', {'position': {'x': mx, 'y': py, 'z': mz}, 'range': 0.5, 'timeout': 2500}, record_step=False)
                             await self._refresh_obs(ctx)
                 return True
+        return False
+
+    async def _plug_water_breach_hole(self, ctx, hole_pos=None):
+        """Plug a 1-block underground aquifer breach right after scooping water so water never floods our tunnel/staircase!"""
+        hpos = hole_pos if hole_pos is not None else getattr(self, '_last_water_breach_pos', None)
+        if hpos is None:
+            return False
+        self._last_water_breach_pos = None
+        if isinstance(hpos, dict):
+            hx, hy, hz = int(hpos['x']), int(hpos['y']), int(hpos['z'])
+        else:
+            hx, hy, hz = int(hpos[0]), int(hpos[1]), int(hpos[2])
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        px, py, pz = int(math.floor(float(cur.get('x', 0)))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur.get('z', 0))))
+        if (hx, hy, hz) in ((px, py, pz), (px, py + 1, pz)):
+            return False
+        plug_item = _best_item(ctx.inventory(), COVER_BLOCK_ITEMS)
+        if not plug_item:
+            return False
+        non_solid = {'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava'}
+        for face, (dx, dy, dz) in (('up', (0, -1, 0)), ('down', (0, 1, 0)), ('north', (0, 0, 1)), ('south', (0, 0, -1)), ('east', (-1, 0, 0)), ('west', (1, 0, 0))):
+            rx, ry, rz = hx + dx, hy + dy, hz + dz
+            ok_r, r_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': rx, 'y': ry, 'z': rz}}, record_step=False)
+            rname = str((r_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_r and isinstance(r_res, dict)) else ''
+            if rname and rname not in non_solid:
+                p_ok, _, _ = await self._substep(
+                    ctx, 'place_block',
+                    {'item': plug_item, 'reference_position': {'x': rx, 'y': ry, 'z': rz}, 'face': face},
+                    record_step=False,
+                )
+                if p_ok:
+                    await self._refresh_obs(ctx)
+                    return True
         return False
 
     async def _try_scoop_lava_bucket(self, ctx, *, radius=16):
@@ -1925,6 +1959,8 @@ class HybridSkillExecutor:
                 if await self._try_breach_1block_wall_to_water(ctx, tpos):
                     await self._substep(ctx, 'interact_with_item', {'position': tpos, 'item': 'bucket'})
                     await self._refresh_obs(ctx)
+                    # Always plug the 1-block aquifer breach right back up so water never floods our staircase/tunnel (fixes Wave-20 w01 Y=37!)
+                    await self._plug_water_breach_hole(ctx)
                     if int(ctx.inventory().get('water_bucket', 0)) > 0:
                         return True
             self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
