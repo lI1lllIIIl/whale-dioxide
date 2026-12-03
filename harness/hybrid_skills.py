@@ -1050,6 +1050,20 @@ class HybridSkillExecutor:
         if int(empty) >= min_empty_slots:
             return 0
         dropped = 0
+        # Wave-29C: Trim multi-stack bulk stone (>64) FIRST so a single drop frees 5-6 slots immediately
+        # instead of burning max_drops on 1-slot items that bounce off tunnel walls!
+        for item in ('cobbled_deepslate', 'cobblestone', 'tuff', 'deepslate', 'dirt', 'andesite', 'diorite', 'granite'):
+            if dropped >= max_drops or int(empty) >= min_empty_slots:
+                break
+            inv_now = ctx.inventory()
+            cnt = int(inv_now.get(item, 0))
+            if cnt > 64:
+                excess = cnt - 64
+                ok, _, _ = await self._substep(ctx, 'drop_item', {'item': item, 'count': excess}, record_step=False)
+                if ok:
+                    dropped += 1
+                    empty += max(1, excess // 64)
+                    await self._refresh_obs(ctx)
         for item in JUNK_DROP_PRIORITY:
             if dropped >= max_drops or int(empty) >= min_empty_slots:
                 break

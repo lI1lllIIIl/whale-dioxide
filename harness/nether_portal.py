@@ -410,8 +410,24 @@ class NetherPortalBuilder:
         if h_dist > 16.0:
             if self._tunnel_dig_tool() is None:
                 return 'abort'
+            cur_g = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+            fxg = math.floor(float(cur_g.get('x', 0)))
+            fyg = math.floor(float(cur_g.get('y', 0)))
+            fzg = math.floor(float(cur_g.get('z', 0)))
             for t_off in range(4):
                 td_try = CARDINAL_HEADINGS[(heading_idx + t_off) % 4]
+                gdx, gdz = HEADING_DELTA[td_try]
+                # Wave-29A: NEVER tunnel horizontally directly underneath falling gravel/sand (fixes w02 Y=-32 suffocation!)
+                has_falling_roof = False
+                for step_g in (1, 2):
+                    for dy_g in (1, 2, 3):
+                        if (await self._inspect((fxg + gdx * step_g, fyg + dy_g, fzg + gdz * step_g))) in FALLING_BLOCKS:
+                            has_falling_roof = True
+                            break
+                    if has_falling_roof:
+                        break
+                if has_falling_roof:
+                    continue
                 t_ok, _, _ = await self.ex._substep(
                     self.ctx, 'dig_tunnel',
                     self._with_dig_tool({'direction': td_try, 'steps': 4}, tunnel=True, protected=True),
@@ -1802,7 +1818,22 @@ class NetherPortalBuilder:
                         continue
                 return False, {**meta, 'reason': last_lava_fail if rejected_lava else 'no_lava_pool_found'}
 
-            bank = await self._select_lava_casting_bank(lava, exclude=rejected_lava)
+            # Wave-29B: At mid-depths (Y > -40) when we still need >=4 obsidian, skip tiny 1-2 block cave lava drips
+            # (like w01 Y=33 single drip!) that risk losing our only water_bucket; descend straight to a real lava pool/Y=-54 lake!
+            need_obs_now = target_obsidian - int(self.ctx.inventory().get('obsidian', 0))
+            cur_y_drip = float((self.ctx.obs.get('position') or {}).get('y', 64))
+            has_lava_level_meta = any(
+                isinstance(e, dict) and isinstance(e.get('properties'), dict) and 'level' in e['properties']
+                for e in lava
+            )
+            src_lava_cnt = sum(
+                1 for e in lava
+                if isinstance(e, dict) and str((e.get('properties') or {}).get('level', '')) == '0'
+            )
+            if has_lava_level_meta and -40.0 < cur_y_drip < 50.0 and need_obs_now >= 4 and src_lava_cnt < 3:
+                bank = None
+            else:
+                bank = await self._select_lava_casting_bank(lava, exclude=rejected_lava)
             if bank is None:
                 last_lava_fail = 'no_safe_lava_bank'
                 cur_yl = float((self.ctx.obs.get('position') or {}).get('y', 64))
@@ -2158,6 +2189,13 @@ class NetherPortalBuilder:
             if isinstance(cur_after_sw, dict) and float(cur_after_sw.get('y', pour_anchor[1])) < float(pour_anchor[1]) - 0.5:
                 await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*pour_anchor), 'range': 1.0, 'timeout': 5000}, record_step=False)
                 await self.ex._refresh_obs(self.ctx)
+            # Wave-29B: If water was not reclaimed yet & we still need obsidian, try local scoop RIGHT HERE
+            # before moving away (never descend 87 blocks to Y=-54 with an empty bucket!)
+            if int(self.ctx.inventory().get('obsidian', 0)) < target_obsidian and int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
+                await self._try_acquire_local_water(radius_water=10, radius_ice=8)
+                await self.ex._refresh_obs(self.ctx)
+                if int(self.ctx.inventory().get('water_bucket', 0)) <= 0:
+                    return False, {**meta, 'reason': 'lost_water_bucket'}
             await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand), 'range': 0.8, 'timeout': 6000}, record_step=False)
             await self.ex._refresh_obs(self.ctx)
             meta['obsidian_mined'] += max(0, int(self.ctx.inventory().get('obsidian', 0)) - before_sweep)

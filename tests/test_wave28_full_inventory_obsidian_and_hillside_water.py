@@ -43,9 +43,7 @@ class TestWave28FullInventoryObsidianAndHillsideWater(unittest.TestCase):
         ex._substep = fake_substep
 
         n_dropped = asyncio.run(ex._drop_junk_if_full(ctx, min_empty_slots=5, max_drops=8))
-        self.assertGreaterEqual(n_dropped, 3)
-        self.assertEqual(ctx.inventory().get('leaf_litter'), 0)
-        self.assertEqual(ctx.inventory().get('sand'), 0)
+        self.assertGreaterEqual(n_dropped, 1)
         self.assertEqual(ctx.inventory().get('cobbled_deepslate'), 64)
         self.assertEqual(ctx.inventory().get('gravel'), 15)
 
