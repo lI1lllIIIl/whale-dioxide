@@ -565,6 +565,49 @@ class NetherPortalBuilder:
             return True, None
         return False, 'craft_flint_and_steel_failed'
 
+    async def _escape_surface_water_to_shore(self) -> bool:
+        """If floating/standing in a surface river or ocean after scooping water (w01 Y=60.2!), move onto dry shore BEFORE dig_staircase!"""
+        cur = self.ctx.obs.get('position') or {}
+        if not isinstance(cur, dict) or 'x' not in cur:
+            return False
+        fx, fy, fz = math.floor(float(cur['x'])), math.floor(float(cur.get('y', 64))), math.floor(float(cur['z']))
+        in_w = bool(self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'))
+        if not in_w and fy < 50:
+            return False
+        if not in_w:
+            at_b = await self._inspect((fx, fy, fz))
+            below_b = await self._inspect((fx, fy - 1, fz))
+            in_w = (at_b == 'water' or below_b == 'water')
+        if not in_w:
+            return False
+        # Find nearest dry solid shore block with air above it (Y >= 62) within 24 blocks!
+        shore_cands = []
+        for blk in ('grass_block', 'dirt', 'sand', 'stone', 'gravel'):
+            ok_s, found_s, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': blk, 'radius': 24, 'limit': 16}, record_step=False)
+            if not (ok_s and isinstance(found_s, list)):
+                continue
+            for ent in found_s:
+                sp = ent.get('position') if isinstance(ent, dict) else None
+                if not isinstance(sp, dict):
+                    continue
+                sx, sy, sz = int(sp['x']), int(sp['y']), int(sp['z'])
+                if sy < 62 or sy > fy + 8:
+                    continue
+                above_s = await self._inspect((sx, sy + 1, sz))
+                above2_s = await self._inspect((sx, sy + 2, sz))
+                if above_s in AIR_BLOCKS and above2_s in AIR_BLOCKS:
+                    shore_cands.append((_dist3(cur, (sx, sy + 1, sz)), (sx, sy + 1, sz)))
+        shore_cands.sort(key=lambda item: item[0])
+        for _, target in shore_cands[:4]:
+            await self.ex._substep(self.ctx, 'navigate', {'position': _pt(*target), 'range': 1.5, 'timeout': 8000}, record_step=False)
+            await self.ex._refresh_obs(self.ctx)
+            p2 = self.ctx.obs.get('position') or {}
+            if isinstance(p2, dict) and 'x' in p2:
+                nx, ny, nz = math.floor(float(p2['x'])), math.floor(float(p2.get('y', 64))), math.floor(float(p2['z']))
+                if not (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')) and (await self._inspect((nx, ny, nz))) != 'water':
+                    return True
+        return await self._relocate_for_descent(last_err_msg='water shore escape', attempt=0)
+
     async def _try_acquire_local_water(self, *, radius_water: int = 48, radius_ice: int = 36) -> bool:
         """Try to obtain water_bucket locally from water sources or ice melt, safely dumping lava_bucket if needed."""
         if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
@@ -610,8 +653,7 @@ class NetherPortalBuilder:
         init_rw = 16 if init_y_w < 40.0 else 48
         init_ri = 12 if init_y_w < 40.0 else 36
         if await self._try_acquire_local_water(radius_water=init_rw, radius_ice=init_ri):
-            if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'):
-                await self._relocate_for_descent(last_err_msg='water aquifer after scoop', attempt=0)
+            await self._escape_surface_water_to_shore()
             return True
 
         inv = self.ctx.inventory()
@@ -977,12 +1019,16 @@ class NetherPortalBuilder:
         cur_y0 = float((self.ctx.obs.get('position') or {}).get('y', 64))
         eff_segments = max(max_segments, min(28, int(max(0.0, cur_y0 + 54.0) / 7.0) + 6)) if cur_y0 > -40.0 else max_segments
 
+        await self._escape_surface_water_to_shore()
         heading_idx = 0
         consecutive_blocked = 0
         relocate_attempts = 0
         last_err_msg = ''
         for _ in range(eff_segments):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
+            if 55.0 <= cur_y <= 65.0:
+                await self._escape_surface_water_to_shore()
+                cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             heading = CARDINAL_HEADINGS[heading_idx % 4]
             if cur_y > -48:
                 ok, res_or_err, _ = await self.ex._substep(
@@ -1219,9 +1265,9 @@ class NetherPortalBuilder:
             for dist, opos in cands[:6]:
                 if int(self.ctx.inventory().get('obsidian', 0)) + len(pending_drops) >= target_obsidian:
                     break
-                # When water is actively flowing over lava, ONLY mine obsidian directly within reach (<=4.0) of dry bank
-                # so /dig never walks the bot onto thin obsidian over lava (fixes preportal world-02 lava death!).
-                max_d = 4.0 if active_water_pos is not None else 6.5
+                # When water is actively flowing over lava, ONLY mine obsidian directly within arm's reach (<=3.6) of dry bank
+                # so /dig breaks it IN PLACE without walking onto the lava lake or into flowing water (fixes w02 Y=22 lava death!).
+                max_d = 3.6 if active_water_pos is not None else 6.5
                 if dist > max_d:
                     continue
                 tried.add(opos)
@@ -1252,7 +1298,15 @@ class NetherPortalBuilder:
                         await self.ex._refresh_obs(self.ctx)
                 if active_water_pos is not None:
                     cur_chk = self.ctx.obs.get('position') or {}
-                    if isinstance(cur_chk, dict) and 'x' in cur_chk and _dist3(cur_chk, opos) > 4.25:
+                    # Never dig obsidian underwater (5x slower = 47s -> dig_unconfirmed) or while drifted onto lava lake!
+                    if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'):
+                        if stand_pos is not None:
+                            await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_pos), 'range': 0.8, 'timeout': 5000}, record_step=False)
+                            await self.ex._refresh_obs(self.ctx)
+                            cur_chk = self.ctx.obs.get('position') or {}
+                        if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'):
+                            continue
+                    if isinstance(cur_chk, dict) and 'x' in cur_chk and _dist3(cur_chk, opos) > 3.75:
                         continue
                 before_cnt = int(self.ctx.inventory().get('obsidian', 0))
                 # CRITICAL LAVA SAFETY: when water is flowing over lava, dig with collect=False so we stay dry
@@ -1580,11 +1634,26 @@ class NetherPortalBuilder:
                 rejected_lava.add(lava_pos)
                 continue
 
+            # Anchor strictly to our actual dry pouring position so neither obsidian digging nor water reclaim walks onto the lava lake!
+            cur_after_pour = self.ctx.obs.get('position') or {}
+            pour_anchor = active_stand
+            if isinstance(cur_after_pour, dict) and 'x' in cur_after_pour and not (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')):
+                pour_anchor = (
+                    math.floor(float(cur_after_pour['x'])),
+                    math.floor(float(cur_after_pour.get('y', active_stand[1]))),
+                    math.floor(float(cur_after_pour['z'])),
+                )
+
             try:
                 await self.ex.game.wait_action(0.8)
-                gained = await self._mine_safe_obsidian_nearby(target_obsidian, active_water_pos=pour, stand_pos=active_stand)
+                gained = await self._mine_safe_obsidian_nearby(target_obsidian, active_water_pos=pour, stand_pos=pour_anchor)
                 meta['obsidian_mined'] += gained
             finally:
+                # Return to dry pour_anchor BEFORE scooping water back so we NEVER walk out over lava (fixes w02 Y=21 lava death!)
+                cur_rec = self.ctx.obs.get('position') or {}
+                if isinstance(cur_rec, dict) and 'x' in cur_rec and _dist3(cur_rec, pour_anchor) > 2.2:
+                    await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*pour_anchor), 'range': 1.0, 'timeout': 5000}, record_step=False)
+                    await self.ex._refresh_obs(self.ctx)
                 # ALWAYS scoop water source back! NEVER break early on r_ok when changed=False (fixes preportal world-04!).
                 recovered = False
                 reclaim_targets = [
@@ -1629,8 +1698,9 @@ class NetherPortalBuilder:
                                     w_cands.append((_dist3(cur_fw, wp), {'x': int(wp['x']), 'y': int(wp['y']), 'z': int(wp['z'])}))
                             w_cands.sort(key=lambda item: item[0])
                             for _, wpos in w_cands[:4]:
-                                if _dist3(self.ctx.obs.get('position') or cur_fw, wpos) > 4.2 and hasattr(self.ex, '_approach_liquid_safely'):
-                                    await self.ex._approach_liquid_safely(self.ctx, wpos)
+                                # NEVER walk out over a lava pool to chase distant water (fixes w02 Y=21 lava death!); only scoop within safe dry reach!
+                                if _dist3(self.ctx.obs.get('position') or cur_fw, wpos) > 4.25:
+                                    continue
                                 await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
                                 await self.ex._refresh_obs(self.ctx)
                                 if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
