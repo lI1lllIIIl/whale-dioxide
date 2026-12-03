@@ -480,13 +480,20 @@ class NetherPortalBuilder:
         if int(inv.get('flint_and_steel', 0)) > 0:
             return True, None
 
-        # Step 1: Ensure at least 1 iron_ingot (smelt 1 raw_iron if needed)
+        # Step 1: Ensure at least 1 iron_ingot (drop excess deepslate first so inventory_full never blocks crafting/smelting!)
+        if hasattr(self.ex, '_drop_junk_if_full'):
+            await self.ex._drop_junk_if_full(self.ctx, min_empty_slots=4, max_drops=6)
+            inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0 and int(inv.get('raw_iron', 0)) > 0:
             fpos = await self.ex._place_station_nearby(self.ctx, 'furnace')
             if fpos:
-                fuel = next((f for f in ('coal', 'charcoal', 'oak_planks', 'spruce_planks', 'birch_planks', 'stick') if int(self.ctx.inventory().get(f, 0)) > 0), None)
+                fuel = next((
+                    f for f in ('coal', 'charcoal', 'oak_planks', 'spruce_planks', 'birch_planks', 'dark_oak_planks', 'jungle_planks', 'acacia_planks', 'mangrove_planks', 'stick')
+                    if int(self.ctx.inventory().get(f, 0)) >= (2 if f == 'stick' else 1)
+                ), None)
                 if fuel:
-                    await self.ex._substep(self.ctx, 'smelt', {'furnace_position': fpos, 'item': 'raw_iron', 'fuel': fuel, 'count': 1})
+                    f_cnt = 2 if fuel == 'stick' else 1
+                    await self.ex._substep(self.ctx, 'smelt', {'furnace_position': fpos, 'item': 'raw_iron', 'fuel': fuel, 'count': 1, 'fuel_count': f_cnt})
                     await self.ex._refresh_obs(self.ctx)
                     inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0:
@@ -502,7 +509,8 @@ class NetherPortalBuilder:
                         if climbed_i < 3:
                             hi += 1
                         await self.ex._refresh_obs(self.ctx)
-                await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 1})
+                # CRITICAL (Wave-12): pass keep_ingots=1 so _run_smelt_iron_gear NEVER spends our freshly smelted iron on shield/iron_sword!
+                await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 1, 'keep_ingots': 1})
                 await self.ex._refresh_obs(self.ctx)
                 inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0:
@@ -691,12 +699,14 @@ class NetherPortalBuilder:
                             else:
                                 z0 = 0
                             await self.ex._refresh_obs(self.ctx)
-                    await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 3})
+                    await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 3, 'keep_ingots': 3})
                     await self.ex._refresh_obs(self.ctx)
                     inv = self.ctx.inventory()
             if int(inv.get('water_bucket', 0)) > 0:
                 return True
             if int(inv.get('bucket', 0)) <= 0 and int(inv.get('lava_bucket', 0)) <= 0 and int(inv.get('iron_ingot', 0)) >= 3:
+                if int(inv.get('crafting_table', 0)) <= 0 and hasattr(self.ex, '_reclaim_nearby_crafting_table'):
+                    await self.ex._reclaim_nearby_crafting_table(self.ctx, max_dist=32.0, max_dy=12.0)
                 await self.ex._ensure_crafting_table(self.ctx)
                 await self.ex._safe_craft(self.ctx, 'bucket', 1)
                 await self.ex._refresh_obs(self.ctx)

@@ -3238,6 +3238,9 @@ class HybridSkillExecutor:
 
     async def _run_smelt_iron_gear(self, ctx, args):
         target_ingots = int(args.get('target_ingots', 8))
+        keep_ingots = max(0, int(args.get('keep_ingots', 0)))
+        def _spendable_iron():
+            return max(0, int(ctx.inventory().get('iron_ingot', 0)) - keep_ingots)
         await self._escape_water_to_dry_ground(ctx)
         raw_iron = int(ctx.inventory().get('raw_iron', 0))
         ingots = int(ctx.inventory().get('iron_ingot', 0))
@@ -3879,7 +3882,7 @@ class HybridSkillExecutor:
             await self._refresh_obs(ctx)
 
         # 3) shield (1 iron + 6 planks) -> equip off-hand
-        if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and int(ctx.inventory().get('iron_ingot', 0)) >= 1:
+        if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield') and _spendable_iron() >= 1:
             await self._ensure_planks(ctx, 6)
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 6:
                 c_ok, _ = await self._safe_craft(ctx, 'shield', 1)
@@ -3899,7 +3902,7 @@ class HybridSkillExecutor:
             for piece, need_iron, slot in IRON_ARMOR_PLAN:
                 if piece == 'iron_boots' and has_diamond_boots:
                     continue
-                if int(ctx.inventory().get('iron_ingot', 0)) >= need_iron:
+                if _spendable_iron() >= need_iron:
                     c_ok, _ = await self._safe_craft(ctx, piece, 1)
                     if c_ok:
                         crafted.append(piece)
@@ -3932,7 +3935,7 @@ class HybridSkillExecutor:
         # 4.7) Craft 2nd iron bucket (3 iron) to unlock AltoClef Per-Block Bucket-Cast Portal (zero diamond pickaxe!)
         inv_b2 = ctx.inventory()
         total_buckets_now = int(inv_b2.get('bucket', 0)) + int(inv_b2.get('water_bucket', 0)) + int(inv_b2.get('lava_bucket', 0))
-        if has_iron_pick_now and total_buckets_now < 2 and int(inv_b2.get('iron_ingot', 0)) >= 3:
+        if has_iron_pick_now and total_buckets_now < 2 and _spendable_iron() >= 3:
             c_ok_b2, _ = await self._safe_craft(ctx, 'bucket', 1)
             if c_ok_b2:
                 crafted.append('bucket')
@@ -3944,7 +3947,7 @@ class HybridSkillExecutor:
         for piece, need_iron, slot in IRON_ARMOR_PLAN:
             if piece == 'iron_boots' and has_diamond_boots:
                 continue
-            if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), piece) and int(ctx.inventory().get('iron_ingot', 0)) >= need_iron:
+            if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), piece) and _spendable_iron() >= need_iron:
                 c_ok, _ = await self._safe_craft(ctx, piece, 1)
                 if c_ok:
                     crafted.append(piece)
@@ -3956,7 +3959,7 @@ class HybridSkillExecutor:
                     await self._refresh_obs(ctx)
 
         if has_iron_pick_now and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_sword') and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
-            if int(ctx.inventory().get('iron_ingot', 0)) >= 2:
+            if _spendable_iron() >= 2:
                 if int(ctx.inventory().get('stick', 0)) < 1:
                     await self._ensure_planks(ctx, 2)
                     if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
@@ -3968,7 +3971,7 @@ class HybridSkillExecutor:
                         await self._refresh_obs(ctx)
 
         total_buckets = sum(int(ctx.inventory().get(b, 0)) for b in ('bucket', 'lava_bucket', 'water_bucket'))
-        if has_iron_pick_now and total_buckets < 2 and int(ctx.inventory().get('iron_ingot', 0)) >= 3:
+        if has_iron_pick_now and total_buckets < 2 and _spendable_iron() >= 3:
             c_ok, _ = await self._safe_craft(ctx, 'bucket', 1)
             if c_ok:
                 crafted.append('bucket')
