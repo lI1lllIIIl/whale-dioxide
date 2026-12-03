@@ -940,8 +940,9 @@ class NetherPortalBuilder:
 
         # Case C: Underground water aquifer (Y<58)
         # C1) Fast /get_section dry-rock landing scan (<5ms): walk straight out of water onto confirmed dry rock!
+        # NEVER run blind navigate_1321 near lava (fixes w01 @04:59:24 walking into lava fall on blocked_cut:lava!).
         section_cache = getattr(self.ex, '_section_cache', None)
-        if section_cache is not None:
+        if section_cache is not None and 'lava' not in msg_l:
             dry_landings = await section_cache.find_dry_rock_landing(
                 int(math.floor(cx)), int(math.floor(cy)), int(math.floor(cz)), radius=12,
             )
@@ -1058,7 +1059,7 @@ class NetherPortalBuilder:
                 code = res_or_err.get('code') or ''
                 last_err_msg = str(res_or_err.get('message') or code)
                 details = res_or_err.get('details') if isinstance(res_or_err.get('details'), dict) else {}
-                if code == 'liquid_at_cut' and details.get('block') == 'lava':
+                if code in ('liquid_at_cut', 'blocked_cut') and (details.get('block') == 'lava' or 'lava' in last_err_msg.lower()):
                     lava = await _scan()
                     if lava:
                         return lava
@@ -1438,7 +1439,7 @@ class NetherPortalBuilder:
                         if not d_ok:
                             if isinstance(d_err, dict):
                                 last_desc_err = f"{d_err.get('code', '')} {d_err.get('message', '')} {(d_err.get('details') or {}).get('block', '')}"
-                                if d_err.get('code') == 'liquid_at_cut' and (d_err.get('details') or {}).get('block') == 'lava':
+                                if d_err.get('code') in ('liquid_at_cut', 'blocked_cut') and ((d_err.get('details') or {}).get('block') == 'lava' or 'lava' in last_desc_err.lower()):
                                     hit_lava_desc = True
                                     break
                             heading_l = CARDINAL_HEADINGS[(CARDINAL_HEADINGS.index(heading_l) + 1) % 4]
@@ -1575,7 +1576,7 @@ class NetherPortalBuilder:
                             e_ok, e_err, _ = await self.ex._substep(self.ctx, 'dig_staircase', self._with_dig_tool({'direction': CARDINAL_HEADINGS[h_esc % 4], 'steps': 8}, tunnel=True, protected=True))
                             await self.ex._refresh_obs(self.ctx)
                             if not e_ok:
-                                if isinstance(e_err, dict) and e_err.get('code') == 'liquid_at_cut' and (e_err.get('details') or {}).get('block') == 'lava':
+                                if isinstance(e_err, dict) and e_err.get('code') in ('liquid_at_cut', 'blocked_cut') and ((e_err.get('details') or {}).get('block') == 'lava' or 'lava' in str(e_err.get('message', '')).lower()):
                                     break
                                 last_esc_msg = str((e_err or {}).get('message') or (e_err or {}).get('code') or '') if isinstance(e_err, dict) else ''
                                 h_esc += 1
