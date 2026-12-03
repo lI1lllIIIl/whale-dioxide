@@ -4198,7 +4198,8 @@ class HybridSkillExecutor:
                         from .nether_portal import NetherPortalBuilder
                         climber_st = NetherPortalBuilder(self, ctx)
                         st_dirs = ('north', 'east', 'south', 'west')
-                        for _ in range(16):
+                        tun_rot = 0
+                        for _ in range(18):
                             if not _is_daylight_for_sticks() or float(ctx.obs.get('health', 20)) < 10.0:
                                 break
                             cy_now = float((ctx.obs.get('position') or {}).get('y', -54))
@@ -4211,7 +4212,18 @@ class HybridSkillExecutor:
                                     break
                             await self._refresh_obs(ctx)
                             if step_cl == 0:
-                                break
+                                # Overhead gravel/water/cavern blocked all 4 ascent headings (w03 Y=-42!): punch horizontal tunnel to clear it!
+                                moved_h = False
+                                for h_off in range(4):
+                                    td = st_dirs[(tun_rot + h_off) % 4]
+                                    ok_h, _, _ = await self._substep(ctx, 'dig_tunnel', {'direction': td, 'steps': 4, 'protected': True}, record_step=False)
+                                    await self._refresh_obs(ctx)
+                                    if ok_h:
+                                        moved_h = True
+                                        tun_rot = (tun_rot + h_off + 1) % 4
+                                        break
+                                if not moved_h:
+                                    break
                         if float((ctx.obs.get('position') or {}).get('y', -54)) >= 52.0 and _is_daylight_for_sticks():
                             for _ in range(2):
                                 if (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) >= 8:

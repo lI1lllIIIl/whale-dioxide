@@ -364,9 +364,47 @@ class NetherPortalBuilder:
             x = math.floor(float(pos['x']))
             y = math.floor(float(pos['y']))
             z = math.floor(float(pos['z']))
+            # Wave-10A: Never blindly dig upward into a creeper (w02 dist=5.9m) or skeleton cave (w01 dist=9.9m)!
+            near_creeper = float('inf')
+            near_hostile = float('inf')
+            for ent in (self.ctx.obs.get('nearby_entities') or ()):
+                if not isinstance(ent, dict):
+                    continue
+                ename = str(ent.get('name') or '').lower()
+                etype = str(ent.get('type') or '').lower()
+                if etype != 'hostile' and ename not in ('creeper', 'skeleton', 'zombie', 'spider', 'cave_spider', 'witch', 'bogged', 'stray', 'drowned', 'enderman'):
+                    continue
+                ep = ent.get('position') or ent.get('pos')
+                if isinstance(ep, dict) and 'y' in ep:
+                    ey = float(ep['y'])
+                    edist = _dist3(pos, ep)
+                elif isinstance(ep, (list, tuple)) and len(ep) >= 3:
+                    ey = float(ep[1])
+                    edist = _dist3(pos, ep)
+                else:
+                    ey = float(y)
+                    edist = float(ent.get('dist') or ent.get('distance') or 99.0)
+                if abs(ey - float(y)) <= 6.0:
+                    near_hostile = min(near_hostile, edist)
+                    if 'creeper' in ename:
+                        near_creeper = min(near_creeper, edist)
+            if near_creeper <= 10.0 or near_hostile <= 8.0:
+                break
+
             nx, ny, nz = x + dx, y + 1, z + dz
             overhead = (x, y + 2, z)
             need_clear = (overhead, (nx, ny, nz), (nx, ny + 1, nz))
+
+            # If a hostile mob is within 16 blocks and this heading opens into cave air, turn 90 deg into solid rock instead of breaching the mob cavern!
+            if near_hostile <= 16.0:
+                ahead_cells = ((nx, ny, nz), (nx, ny + 1, nz), (nx + dx, ny, nz + dz), (nx + dx, ny + 1, nz + dz))
+                opens_to_cave = False
+                for ac in ahead_cells:
+                    if (await self._inspect(ac)) in AIR_BLOCKS:
+                        opens_to_cave = True
+                        break
+                if opens_to_cave:
+                    break
 
             blocked = False
             for cpos in need_clear:
@@ -586,12 +624,30 @@ class NetherPortalBuilder:
                     cur_y0 = float((self.ctx.obs.get('position') or {}).get('y', 64))
                     if cur_y0 < -16.0 and int(inv.get('raw_iron', 0)) + int(inv.get('iron_ingot', 0)) < 3:
                         h0 = 0
-                        for _ in range(12):
+                        z0 = 0
+                        for _ in range(14):
                             if float((self.ctx.obs.get('position') or {}).get('y', 64)) >= 4.0:
                                 break
                             climbed0 = await self._ascend_staircase_steps(CARDINAL_HEADINGS[h0 % 4], steps=8)
-                            if climbed0 < 3:
+                            if climbed0 == 0:
+                                z0 += 1
                                 h0 += 1
+                                if z0 >= 4:
+                                    for t_off in range(4):
+                                        t_ok, _, _ = await self.ex._substep(
+                                            self.ctx, 'dig_tunnel',
+                                            self._with_dig_tool({'direction': CARDINAL_HEADINGS[(h0 + t_off) % 4], 'steps': 4}, tunnel=True, protected=True),
+                                            record_step=False,
+                                        )
+                                        await self.ex._refresh_obs(self.ctx)
+                                        if t_ok:
+                                            break
+                                    z0 = 0
+                            elif climbed0 < 3:
+                                z0 = 0
+                                h0 += 1
+                            else:
+                                z0 = 0
                             await self.ex._refresh_obs(self.ctx)
                     await self.ex._run_smelt_iron_gear(self.ctx, {'target_ingots': 3})
                     await self.ex._refresh_obs(self.ctx)
