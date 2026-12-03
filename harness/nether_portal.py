@@ -169,7 +169,14 @@ class NetherPortalBuilder:
     def _tunnel_dig_tool(self) -> str | None:
         inv = self.ctx.inventory()
         held = self.ctx.obs.get('held_item')
-        for pick in ('iron_pickaxe', 'stone_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'):
+        has_dpick = any(int(inv.get(p, 0)) > 0 or held == p for p in ('diamond_pickaxe', 'netherite_pickaxe'))
+        # ONLY use iron_pickaxe for tunneling AFTER owning diamond_pickaxe; before that, preserve iron_pickaxe for diamond ore!
+        order = (
+            ('iron_pickaxe', 'stone_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
+            if has_dpick
+            else ('stone_pickaxe', 'iron_pickaxe')
+        )
+        for pick in order:
             if int(inv.get(pick, 0)) > 0 or held == pick:
                 return pick
         return None
@@ -406,6 +413,19 @@ class NetherPortalBuilder:
                 if opens_to_cave:
                     break
 
+            # Never spend 7.5s/block punching stone with a sword/fist if all pickaxes broke!
+            if self._tunnel_dig_tool() is None:
+                inv_pk = self.ctx.inventory()
+                stone_mat = int(inv_pk.get('cobblestone', 0)) + int(inv_pk.get('cobbled_deepslate', 0)) + int(inv_pk.get('blackstone', 0))
+                if stone_mat >= 3 and int(inv_pk.get('stick', 0)) >= 2 and hasattr(self.ex, '_safe_craft'):
+                    if hasattr(self.ex, '_ensure_crafting_table'):
+                        await self.ex._ensure_crafting_table(self.ctx)
+                    await self.ex._safe_craft(self.ctx, 'stone_pickaxe', 1)
+                    await self.ex._refresh_obs(self.ctx)
+                    if hasattr(self.ex, '_reclaim_nearby_crafting_table'):
+                        await self.ex._reclaim_nearby_crafting_table(self.ctx)
+                if self._tunnel_dig_tool() is None:
+                    break
             blocked = False
             for cpos in need_clear:
                 name = await self._inspect(cpos)

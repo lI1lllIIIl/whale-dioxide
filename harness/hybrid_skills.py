@@ -1685,9 +1685,9 @@ class HybridSkillExecutor:
         tgt_y = float(target_pos.get('y', cur_y))
         if _dist3d(cur, target_pos) <= max_reach:
             return True
-        # Underground safety (fixes world-01 Y=48 -> Y=11.8 staircase drop & 6-min unsafe_route loop!):
-        # Never run 2D XZ pathfinding underground toward surface/upper-cave water >3.5 blocks above our stone ceiling!
-        if cur_y < 56.0 and (tgt_y - cur_y) > 3.5:
+        # Underground safety (fixes world-01 Y=48->11.8 drop AND Y=37 wandering out of safe staircase into skeleton cave for Y=40 water!):
+        # Never run 2D XZ pathfinding underground toward water >1.5 blocks above/below or >6.0 blocks away!
+        if cur_y < 56.0 and ((tgt_y - cur_y) > 1.5 or abs(cur_y - tgt_y) > 2.0 or _dist3d(cur, target_pos) > 6.0):
             return False
         bank_pos = await self._find_dry_bank_beside(ctx, target_pos)
         nav_goal = bank_pos or {'x': int(target_pos['x']), 'y': int(target_pos['y']), 'z': int(target_pos['z'])}
@@ -1778,7 +1778,9 @@ class HybridSkillExecutor:
             ab_name = str((ab_res or {}).get('name') or '').removeprefix('minecraft:') if (ok_ab and isinstance(ab_res, dict)) else ''
             if ab_name in ('lava', 'flowing_lava'):
                 continue
-            breach_pick = next((p for p in ('iron_pickaxe', 'stone_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe') if int(ctx.inventory().get(p, 0)) > 0 or ctx.obs.get('held_item') == p), None)
+            has_dpick_b = any(int(ctx.inventory().get(p, 0)) > 0 or ctx.obs.get('held_item') == p for p in ('diamond_pickaxe', 'netherite_pickaxe'))
+            breach_order = ('iron_pickaxe', 'stone_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe') if has_dpick_b else ('stone_pickaxe', 'iron_pickaxe')
+            breach_pick = next((p for p in breach_order if int(ctx.inventory().get(p, 0)) > 0 or ctx.obs.get('held_item') == p), None)
             dig_args = {'position': {'x': mx, 'y': my, 'z': mz}, 'collect': False}
             if breach_pick:
                 dig_args['tool'] = breach_pick
