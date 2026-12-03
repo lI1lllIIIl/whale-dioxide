@@ -502,10 +502,11 @@ class NetherPortalBuilder:
           immediately seal any open 2-block doorway toward the hostile, rotate into SOLID rock away
           from the hostile (steps<=4), or abort cleanly if exposed within 8.5m (creeper 10.5m).
         """
-        h_dist, is_creeper, h_pos = self._nearest_same_level_hostile(max_dist=15.0)
+        # Wave-31A: Extend cave skeleton awareness to 22m so dig_staircase never walks down open cave air into skeleton@19.5m!
+        h_dist, is_creeper, h_pos = self._nearest_same_level_hostile(max_dist=22.0)
         use_heading = heading
         use_steps = steps
-        if h_dist <= 15.0:
+        if h_dist <= 22.0:
             cur = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
             fx = math.floor(float(cur.get('x', 0)))
             fy = math.floor(float(cur.get('y', 0)))

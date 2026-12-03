@@ -4715,10 +4715,36 @@ class HybridSkillExecutor:
 
             if _cover_block_count(ctx.inventory()) < 16:
                 await self._ensure_cover_blocks(ctx, min_blocks=COVER_BLOCK_RESERVE)
+            seg_max_steps = 12
+            # Wave-31B: If same-level hostile (e.g. skeleton@9.3 + creeper@10.2) is within 12.5m,
+            # NEVER launch a 12-step mine_diamonds_step straight toward it! Steer away into solid rock (max_steps=4) or stop safely.
+            if same_lvl_dist <= 12.5:
+                from .nether_portal import CARDINAL_HEADINGS, HEADING_DELTA, NetherPortalBuilder, AIR_BLOCKS, NON_SOLID_BLOCKS
+                nb_d = NetherPortalBuilder(self, ctx)
+                _, _, h_pos_m = nb_d._nearest_same_level_hostile(max_dist=13.5)
+                cur_m = ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
+                fxm, fym, fzm = math.floor(float(cur_m.get('x', 0))), math.floor(float(cur_m.get('y', -54))), math.floor(float(cur_m.get('z', 0)))
+                cand_m = list(CARDINAL_HEADINGS)
+                if h_pos_m is not None:
+                    vxm = float(h_pos_m['x']) - float(cur_m.get('x', 0))
+                    vzm = float(h_pos_m['z']) - float(cur_m.get('z', 0))
+                    cand_m.sort(key=lambda d: HEADING_DELTA[d][0] * vxm + HEADING_DELTA[d][1] * vzm)
+                open_m = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
+                solid_dir_m = None
+                for dm_try in cand_m:
+                    ddx_m, ddz_m = HEADING_DELTA[dm_try]
+                    if (await nb_d._inspect((fxm + ddx_m, fym, fzm + ddz_m))) not in open_m and (await nb_d._inspect((fxm + ddx_m, fym + 1, fzm + ddz_m))) not in open_m:
+                        solid_dir_m = dm_try
+                        break
+                if solid_dir_m is None:
+                    stop_reason = 'hostile_or_low_health'
+                    break
+                cur_dir = solid_dir_m
+                seg_max_steps = 4
             ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
                 'target_y': target_y,
                 'target_diamonds': 3 if (_has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots') and want_pick) else 4,
-                'max_steps': 12,
+                'max_steps': seg_max_steps,
                 'direction': cur_dir,
                 'segment': seg,
                 '_avoid_cells': [list(c) for c in sorted(self._visited_diamond_cells)][-400:],
