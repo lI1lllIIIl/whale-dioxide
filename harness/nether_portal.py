@@ -485,17 +485,35 @@ class NetherPortalBuilder:
             await self.ex._drop_junk_if_full(self.ctx, min_empty_slots=4, max_drops=6)
             inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0 and int(inv.get('raw_iron', 0)) > 0:
-            fpos = await self.ex._place_station_nearby(self.ctx, 'furnace')
-            if fpos:
-                fuel = next((
-                    f for f in ('coal', 'charcoal', 'oak_planks', 'spruce_planks', 'birch_planks', 'dark_oak_planks', 'jungle_planks', 'acacia_planks', 'mangrove_planks', 'stick')
-                    if int(self.ctx.inventory().get(f, 0)) >= (2 if f == 'stick' else 1)
-                ), None)
-                if fuel:
-                    f_cnt = 2 if fuel == 'stick' else 1
-                    await self.ex._substep(self.ctx, 'smelt', {'furnace_position': fpos, 'item': 'raw_iron', 'fuel': fuel, 'count': 1, 'fuel_count': f_cnt})
+            # Craft furnace in place if carrying >=8 cobblestone/cobbled_deepslate so we don't climb 60 blocks unnecessarily
+            if int(inv.get('furnace', 0)) <= 0 and (int(inv.get('cobblestone', 0)) + int(inv.get('cobbled_deepslate', 0))) >= 8:
+                if hasattr(self.ex, '_ensure_crafting_table'):
+                    await self.ex._ensure_crafting_table(self.ctx)
+                if hasattr(self.ex, '_safe_craft'):
+                    await self.ex._safe_craft(self.ctx, 'furnace', 1)
                     await self.ex._refresh_obs(self.ctx)
                     inv = self.ctx.inventory()
+            # Convert 1 raw log into planks if no coal/planks/sticks ready yet for fuel
+            fuel_opts = ('coal', 'charcoal', 'oak_planks', 'spruce_planks', 'birch_planks', 'dark_oak_planks', 'jungle_planks', 'acacia_planks', 'mangrove_planks', 'cherry_planks', 'stick')
+            fuel = next((f for f in fuel_opts if int(inv.get(f, 0)) >= (2 if f == 'stick' else 1)), None)
+            if fuel is None and hasattr(self.ex, '_safe_craft'):
+                for log_n, plank_n in (
+                    ('oak_log', 'oak_planks'), ('birch_log', 'birch_planks'), ('spruce_log', 'spruce_planks'),
+                    ('dark_oak_log', 'dark_oak_planks'), ('jungle_log', 'jungle_planks'), ('acacia_log', 'acacia_planks'),
+                    ('mangrove_log', 'mangrove_planks'), ('cherry_log', 'cherry_planks'),
+                ):
+                    if int(inv.get(log_n, 0)) > 0:
+                        await self.ex._safe_craft(self.ctx, plank_n, 1)
+                        await self.ex._refresh_obs(self.ctx)
+                        inv = self.ctx.inventory()
+                        fuel = next((f for f in fuel_opts if int(inv.get(f, 0)) >= (2 if f == 'stick' else 1)), None)
+                        break
+            fpos = await self.ex._place_station_nearby(self.ctx, 'furnace') if fuel else None
+            if fpos and fuel:
+                f_cnt = 2 if fuel == 'stick' else 1
+                await self.ex._substep(self.ctx, 'smelt', {'furnace_position': fpos, 'item': 'raw_iron', 'fuel': fuel, 'count': 1, 'fuel_count': f_cnt})
+                await self.ex._refresh_obs(self.ctx)
+                inv = self.ctx.inventory()
         if int(inv.get('iron_ingot', 0)) <= 0:
             has_pick = any(int(inv.get(p, 0)) > 0 for p in ('netherite_pickaxe', 'diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'))
             if has_pick and hasattr(self.ex, '_run_smelt_iron_gear'):
@@ -524,9 +542,13 @@ class NetherPortalBuilder:
                     heading_idx = 0
                     for _ in range(max_ascend_segments):
                         cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                        is_day_fl = (self.ctx.obs.get('time') or {}).get('is_day')
+                        if is_day_fl is None:
+                            is_day_fl = self.ctx.obs.get('is_day', False)
+                        gravel_ceil_y = 60.0 if bool(is_day_fl) else 44.0
                         heading = CARDINAL_HEADINGS[heading_idx % 4]
-                        if cur_y < 60:
-                            climbed = await self._ascend_staircase_steps(heading, steps=8, stop_on_gravel=True)
+                        if cur_y < gravel_ceil_y:
+                            climbed = await self._ascend_staircase_steps(heading, steps=min(8, max(1, int(gravel_ceil_y - cur_y))), stop_on_gravel=True)
                             if climbed < 3:
                                 heading_idx += 1
                         else:
@@ -552,6 +574,21 @@ class NetherPortalBuilder:
                     if below not in NON_SOLID_BLOCKS and at in AIR_BLOCKS:
                         spot = cand
                         break
+                if spot is None:
+                    # In a tight 1x2 tunnel or near water, safely carve 1 adjacent dry rock cell for gravel farming
+                    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        cand = (fx + dx, fy, fz + dz)
+                        below = await self._inspect((cand[0], cand[1] - 1, cand[2]))
+                        if below not in NON_SOLID_BLOCKS and await self._is_safe_to_dig(cand):
+                            d_ok, _, _ = await self.ex._substep(
+                                self.ctx, 'dig_block',
+                                self._with_dig_tool({'position': _pt(*cand), 'collect': False}, tunnel=True),
+                                record_step=False,
+                            )
+                            await self.ex._refresh_obs(self.ctx)
+                            if d_ok and (await self._inspect(cand)) in AIR_BLOCKS:
+                                spot = cand
+                                break
                 if spot is not None:
                     stand_back = (fx, fy, fz) if (fx, fy, fz) != spot else None
                     for _ in range(36):
@@ -562,6 +599,9 @@ class NetherPortalBuilder:
                             break
                         await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*spot), 'collect': True, 'tool': 'hand'})
                         await self.ex._refresh_obs(self.ctx)
+                        if int(self.ctx.inventory().get('flint', 0)) <= 0 and hasattr(self.ex, '_pickup_valuable_drops'):
+                            await self.ex._pickup_valuable_drops(self.ctx, max_dist=3.5, targets=frozenset(('flint', 'gravel')))
+                            await self.ex._refresh_obs(self.ctx)
 
         if int(self.ctx.inventory().get('flint', 0)) <= 0:
             return False, 'need_flint'
@@ -991,9 +1031,16 @@ class NetherPortalBuilder:
             if t_ok or math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 3.0:
                 return True
 
-        # C3) Try ascending 4 steps out of flooded pocket across ALL 4 headings (not just 1!), then tunnel horizontally
+        # C3) Try ascending 4 steps out of flooded pocket across ALL 4 headings (strictly Y<=46 at night!), then tunnel horizontally
+        is_day_rel = (self.ctx.obs.get('time') or {}).get('is_day')
+        if is_day_rel is None:
+            is_day_rel = self.ctx.obs.get('is_day', False)
         for a_rot in range(4):
-            climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[(attempt + a_rot) % 4], steps=4)
+            cur_y_rel = float((self.ctx.obs.get('position') or {}).get('y', cy))
+            if not bool(is_day_rel) and cur_y_rel >= 44.0:
+                break
+            step_cap = 4 if bool(is_day_rel) else max(1, min(4, int(46.0 - cur_y_rel)))
+            climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[(attempt + a_rot) % 4], steps=step_cap)
             if climbed >= 2:
                 for k in range(4):
                     t_dir = CARDINAL_HEADINGS[(attempt + a_rot + k + 1) % 4]
@@ -2805,6 +2852,29 @@ class NetherPortalBuilder:
             return False, {**obs_meta, 'reason': 'need_scaffold_block'}
 
         layout = await self._select_portal_site()
+        if layout is None:
+            # When standing directly beside a lava lake or waterfall, tunnel 4-8 blocks into dry solid rock to find a clean 4x5 portal site!
+            for h_site in CARDINAL_HEADINGS:
+                t_ok, _, _ = await self.ex._substep(
+                    self.ctx, 'dig_tunnel',
+                    self._with_dig_tool({'direction': h_site, 'steps': 4}, tunnel=True, protected=True),
+                    record_step=False,
+                )
+                await self.ex._refresh_obs(self.ctx)
+                if t_ok:
+                    layout = await self._select_portal_site()
+                    if layout is not None:
+                        break
+                    t_ok2, _, _ = await self.ex._substep(
+                        self.ctx, 'dig_tunnel',
+                        self._with_dig_tool({'direction': h_site, 'steps': 4}, tunnel=True, protected=True),
+                        record_step=False,
+                    )
+                    await self.ex._refresh_obs(self.ctx)
+                    if t_ok2:
+                        layout = await self._select_portal_site()
+                        if layout is not None:
+                            break
         if layout is None:
             return False, {**obs_meta, 'reason': 'no_safe_portal_site'}
 
