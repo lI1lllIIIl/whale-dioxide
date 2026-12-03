@@ -1673,11 +1673,43 @@ class NetherPortalBuilder:
                 self.ex._rejected_portal_lava_y = cur_y_cyc
             lava = await self._find_lava_pool(max_segments=max_segments if cycle == 0 else 4, exclude=rejected_lava)
             if not lava:
+                cur_y_empty = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                if cur_y_empty <= -55.0 and rejected_lava and cycle < max_cycles - 1:
+                    # Wave-24B: Trapped in a deep obsidian/lava pit (Y=-59) with blacklisted lava above -> climb up 3 blocks & unblacklist!
+                    climbed_pit = 0
+                    for h_off in range(4):
+                        c_now = await self._ascend_staircase_steps(CARDINAL_HEADINGS[(cycle + h_off) % 4], steps=4)
+                        await self.ex._refresh_obs(self.ctx)
+                        climbed_pit += c_now
+                        if float((self.ctx.obs.get('position') or {}).get('y', cur_y_empty)) >= cur_y_empty + 2.0:
+                            break
+                    if climbed_pit > 0 or float((self.ctx.obs.get('position') or {}).get('y', cur_y_empty)) >= cur_y_empty + 1.5:
+                        rejected_lava.difference_update({pos for pos in list(rejected_lava) if pos[1] <= -48})
+                        continue
                 return False, {**meta, 'reason': last_lava_fail if rejected_lava else 'no_lava_pool_found'}
 
             bank = await self._select_lava_casting_bank(lava, exclude=rejected_lava)
             if bank is None:
                 last_lava_fail = 'no_safe_lava_bank'
+                cur_yl = float((self.ctx.obs.get('position') or {}).get('y', 64))
+                lava_ys = [
+                    int(entry['position']['y']) for entry in lava
+                    if isinstance(entry, dict) and isinstance(entry.get('position'), dict) and 'y' in entry['position']
+                ]
+                min_lava_y = min(lava_ys) if lava_ys else -54
+                if (cur_yl <= -55.0 or cur_yl < float(min_lava_y)) and cycle < max_cycles - 1:
+                    # Wave-24B: Standing inside a deep pit BELOW the lava surface (e.g. Y=-59 vs lava Y=-58)!
+                    # Climb back UP onto dry rock above lava FIRST instead of tunneling horizontally into lava & blacklisting the lake!
+                    climbed_up = 0
+                    for h_off in range(4):
+                        c_now = await self._ascend_staircase_steps(CARDINAL_HEADINGS[(cycle + h_off) % 4], steps=4)
+                        await self.ex._refresh_obs(self.ctx)
+                        climbed_up += c_now
+                        if float((self.ctx.obs.get('position') or {}).get('y', cur_yl)) >= max(cur_yl + 2.0, float(min_lava_y) + 1.0):
+                            break
+                    if climbed_up > 0 or float((self.ctx.obs.get('position') or {}).get('y', cur_yl)) >= cur_yl + 1.5:
+                        rejected_lava.difference_update({pos for pos in list(rejected_lava) if pos[1] <= -48})
+                        continue
                 for entry in lava:
                     lp = entry.get('position') if isinstance(entry, dict) else None
                     if isinstance(lp, dict):
@@ -1687,7 +1719,6 @@ class NetherPortalBuilder:
                 # Enclosed mid-level lava has no safe bank: descend rapidly toward Y=-54 lava sea (up to 3 bursts = -24 blocks/cycle)!
                 # If surrounded by water aquifer / leaves / cliff (0 descent), relocate onto dry rock FIRST!
                 heading_l = CARDINAL_HEADINGS[cycle % 4]
-                cur_yl = float((self.ctx.obs.get('position') or {}).get('y', 64))
                 if cur_yl > -48:
                     hit_lava_desc = False
                     last_desc_err = ''
@@ -1959,8 +1990,13 @@ class NetherPortalBuilder:
                         if recovered:
                             break
                     else:
-                        # Last-resort scan: find ANY water source block (level 0) within radius 8, approach if needed, and scoop!
-                        ok_fw, found_fw, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'water', 'radius': 8, 'limit': 16}, record_step=False)
+                        # Wave-24A: Server-side properties={'level': 0} so flowing water never blinds water-source reclaim,
+                        # plus 1-block cobble wall breach fallback when water source shifted behind our bank block!
+                        ok_fw, found_fw, _ = await self.ex._substep(
+                            self.ctx, 'find_blocks',
+                            {'block': 'water', 'radius': 8, 'limit': 16, 'properties': {'level': 0}},
+                            record_step=False,
+                        )
                         if ok_fw and isinstance(found_fw, list):
                             cur_fw = self.ctx.obs.get('position') or {'x': pour[0], 'y': pour[1], 'z': pour[2]}
                             w_cands = []
@@ -1974,8 +2010,17 @@ class NetherPortalBuilder:
                                 # NEVER walk out over a lava pool to chase distant water (fixes w02 Y=21 lava death!); only scoop within safe dry reach!
                                 if _dist3(self.ctx.obs.get('position') or cur_fw, wpos) > 4.25:
                                     continue
-                                await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
+                                r_ok, r_res, _ = await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
                                 await self.ex._refresh_obs(self.ctx)
+                                if int(self.ctx.inventory().get('water_bucket', 0)) <= 0 and (
+                                    (r_ok and isinstance(r_res, dict) and r_res.get('changed') is False)
+                                    or (not r_ok and isinstance(r_res, dict) and r_res.get('code') == 'unsafe_route')
+                                ):
+                                    if hasattr(self.ex, '_try_breach_1block_wall_to_water') and await self.ex._try_breach_1block_wall_to_water(self.ctx, wpos):
+                                        await self.ex._substep(self.ctx, 'interact_with_item', {'position': wpos, 'item': 'bucket'})
+                                        await self.ex._refresh_obs(self.ctx)
+                                        if hasattr(self.ex, '_plug_water_breach_hole'):
+                                            await self.ex._plug_water_breach_hole(self.ctx)
                                 if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                                     recovered = True
                                     break
@@ -1987,12 +2032,20 @@ class NetherPortalBuilder:
             await self.ex._pickup_valuable_drops(self.ctx, max_dist=6.5, targets=frozenset(('obsidian',)))
             await self.ex._refresh_obs(self.ctx)
             if int(self.ctx.inventory().get('obsidian', 0)) < target_obsidian:
+                min_safe_sweep_y = max(pour_anchor[1] - 1, lava_pos[1])
                 for dpos in getattr(self, '_last_pending_obsidian', ()):
                     if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
                         break
+                    # Wave-24A: NEVER drop down into an obsidian pit below the lava surface (fixes Y=-59 trap!)
+                    if dpos[1] < min_safe_sweep_y:
+                        continue
                     if await self._inspect(dpos) != 'lava' and await self._inspect((dpos[0], dpos[1] - 1, dpos[2])) != 'lava':
                         await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*dpos), 'range': 1.0, 'timeout': 5000}, record_step=False)
                         await self.ex._refresh_obs(self.ctx)
+            cur_after_sw = self.ctx.obs.get('position') or {}
+            if isinstance(cur_after_sw, dict) and float(cur_after_sw.get('y', pour_anchor[1])) < float(pour_anchor[1]) - 0.5:
+                await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*pour_anchor), 'range': 1.0, 'timeout': 5000}, record_step=False)
+                await self.ex._refresh_obs(self.ctx)
             await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand), 'range': 0.8, 'timeout': 6000}, record_step=False)
             await self.ex._refresh_obs(self.ctx)
             meta['obsidian_mined'] += max(0, int(self.ctx.inventory().get('obsidian', 0)) - before_sweep)

@@ -69,6 +69,7 @@ async def mine_diamonds_step(game, args):
     pos = await feet(game)
     avoid_cells.add(pos)
     bypass_streak = 0
+    revisit_turnarounds = 0
     start_pos = pos
     await equip_pick(game, iron=True, diamond=True)
 
@@ -149,8 +150,11 @@ async def mine_diamonds_step(game, args):
                     ores=DIAMOND_ORES, avoid_cells=avoid_cells, allow_revisit=False, dig_tool=tunnel_pick,
                 )
             except HarnessError as error:
-                if error.code == 'route_blocked' and not descending and avoid_cells:
-                    # Dead-end cavern turnaround (prevents v13.9 w07 stagnant_descent while keeping primary allow_revisit=False!)
+                if lead is not None:
+                    unreachable_ores.add(tuple(lead))
+                if error.code == 'route_blocked' and not descending and avoid_cells and revisit_turnarounds < 1:
+                    # Wave-24C: Allow at most ONE dead-end turnaround per segment (never ping-pong back and forth!)
+                    revisit_turnarounds += 1
                     try:
                         active_dir, receipt = await cut_section(
                             game, active_dir, False, n,

@@ -3357,6 +3357,13 @@ class HybridSkillExecutor:
     async def _run_smelt_iron_gear(self, ctx, args):
         target_ingots = int(args.get('target_ingots', 8))
         keep_ingots = max(0, int(args.get('keep_ingots', 0)))
+        # Wave-24D: Once diamond_pickaxe is owned, automatically reserve iron for flint_and_steel (+ bucket if missing)
+        # so optional shield/iron_sword crafting never consumes the last ingot needed to light the Nether portal!
+        if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+            if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'flint_and_steel'):
+                keep_ingots = max(keep_ingots, 1)
+            if not any(_has_equipped_or_inv(ctx.obs, ctx.inventory(), b) for b in ('bucket', 'water_bucket', 'lava_bucket')):
+                keep_ingots = max(keep_ingots, 3 if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'flint_and_steel') else 4)
         def _spendable_iron():
             return max(0, int(ctx.inventory().get('iron_ingot', 0)) - keep_ingots)
         await self._escape_water_to_dry_ground(ctx)
@@ -4522,7 +4529,8 @@ class HybridSkillExecutor:
         await self._refresh_obs(ctx)
 
         headings = ('north', 'east', 'south', 'west')
-        cur_dir = 'north'
+        h_start = int(getattr(self, '_diamond_heading_idx', 0)) % len(headings)
+        cur_dir = headings[h_start]
         segments_done = 0
         consecutive_blocked = 0
         lava_scooped = False
@@ -4693,20 +4701,65 @@ class HybridSkillExecutor:
                         span_z = max(p[2] for p in win) - min(p[2] for p in win)
                         if span_x <= 6.0 and span_z <= 6.0 and int(ctx.inventory().get('diamond', 0)) <= initial_diamonds:
                             stagnant_windows += 1
-                            cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]
-                            # If trapped below Y=-55 global lava sea (eval-081afa1 w02!), climb 3 blocks above lava sea FIRST!
+                            next_h_idx = (headings.index(cur_dir) + 1) % len(headings)
+                            cur_dir = headings[next_h_idx]
+                            self._diamond_heading_idx = next_h_idx
+                            # Wave-24C: Break out of ping-pong / dead-end chambers via fresh rock tunneling (up to 8 blocks)
+                            # or stepping UP 2 blocks to an untouched diamond layer (Y=-52..-48) instead of repeating 4-block loops!
+                            from .nether_portal import NetherPortalBuilder
+                            climber_d = NetherPortalBuilder(self, ctx)
                             if py_after <= -55.0:
-                                from .nether_portal import NetherPortalBuilder
-                                climber_d = NetherPortalBuilder(self, ctx)
                                 climbed_d = await climber_d._ascend_staircase_steps(cur_dir, steps=3)
                                 await self._refresh_obs(ctx)
                                 if climbed_d >= 2:
                                     stagnant_windows = 0
                                     recent_seg_positions.clear()
                                     continue
-                            await self._substep(ctx, 'dig_tunnel', {'direction': cur_dir, 'steps': 4, 'protected': True}, record_step=False)
-                            await self._refresh_obs(ctx)
+                            p_esc0 = dict(ctx.obs.get('position') or p_after)
+                            broke_out = False
+                            for esc_off in range(4):
+                                try_dir = headings[(next_h_idx + esc_off) % len(headings)]
+                                dug_fresh = 0
+                                for _ in range(2):
+                                    t_ok, t_res, _ = await self._substep(
+                                        ctx, 'dig_tunnel',
+                                        climber_d._with_dig_tool({'direction': try_dir, 'steps': 4}, tunnel=True, protected=True),
+                                        record_step=False,
+                                    )
+                                    await self._refresh_obs(ctx)
+                                    if not t_ok:
+                                        break
+                                    if isinstance(t_res, dict):
+                                        dug_fresh += int(t_res.get('blocks_dug', 0) or 0)
+                                p_esc1 = ctx.obs.get('position') or p_esc0
+                                moved_esc = math.hypot(
+                                    float(p_esc1.get('x', 0)) - float(p_esc0.get('x', 0)),
+                                    float(p_esc1.get('z', 0)) - float(p_esc0.get('z', 0)),
+                                )
+                                if moved_esc >= 5.5 and dug_fresh >= 6:
+                                    cur_dir = try_dir
+                                    self._diamond_heading_idx = headings.index(try_dir)
+                                    broke_out = True
+                                    break
+                            if not broke_out and py_after <= -50.0:
+                                # Surrounded by old tunnels/lava at Y=-54: ascend 2 blocks to fresh untouched diamond layer!
+                                for asc_off in range(4):
+                                    asc_dir = headings[(next_h_idx + asc_off) % len(headings)]
+                                    climbed_u = await climber_d._ascend_staircase_steps(asc_dir, steps=2)
+                                    await self._refresh_obs(ctx)
+                                    if climbed_u >= 2:
+                                        new_y_u = float((ctx.obs.get('position') or {}).get('y', py_after))
+                                        target_y = max(-54, min(-48, int(math.floor(new_y_u))))
+                                        cur_dir = asc_dir
+                                        self._diamond_heading_idx = headings.index(asc_dir)
+                                        broke_out = True
+                                        break
+                            if broke_out:
+                                stagnant_windows = 0
+                                recent_seg_positions.clear()
+                                continue
                             if stagnant_windows >= 2:
+                                self._diamond_heading_idx = (next_h_idx + 1) % len(headings)
                                 stop_reason = 'stagnant_mining'
                                 break
                         else:
