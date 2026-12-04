@@ -238,6 +238,70 @@ class ChatModel:
                 return prompt, trim
             if dropped < len(turns):
                 end += turns[dropped]
+        # Wave-35A (FB world-03 36m context_budget kill): before failing, slim bulky observation.memory / local_map / interrupt_return
+        # inside the history-free prompt so oversized transient payloads never terminate a live run early.
+        def _slim_last_resort(msgs):
+            slimmed = []
+            for m in msgs:
+                mc = copy.deepcopy(m)
+                c = mc.get('content')
+                if isinstance(c, str) and len(c) > 2000 and mc.get('role') != 'system':
+                    try:
+                        obj = json.loads(c)
+                    except (ValueError, TypeError):
+                        obj = None
+                    if isinstance(obj, dict):
+                        if obj.get('kind') == 'observation':
+                            st = obj.get('state')
+                            if isinstance(st, dict):
+                                st.pop('local_map', None)
+                                st.pop('nearby_blocks', None)
+                                if isinstance(st.get('nearby_entities'), list):
+                                    st['nearby_entities'] = st['nearby_entities'][:6]
+                            mem = obj.get('memory')
+                            if mem is not None and len(json.dumps(mem, ensure_ascii=False)) > 1800:
+                                if isinstance(mem, dict):
+                                    for mk, mv in list(mem.items()):
+                                        if isinstance(mv, list) and len(mv) > 4:
+                                            mem[mk] = mv[-4:]
+                                    if len(json.dumps(mem, ensure_ascii=False)) > 2200:
+                                        obj.pop('memory', None)
+                                else:
+                                    obj.pop('memory', None)
+                        if isinstance(obj.get('payload'), str) and len(obj['payload']) > 2000:
+                            try:
+                                inner = json.loads(obj['payload'])
+                            except (ValueError, TypeError):
+                                inner = None
+                            if isinstance(inner, dict) and inner.get('kind') == 'interrupt_return':
+                                inner.pop('observation', None)
+                                rep = inner.get('report')
+                                if isinstance(rep, dict) and len(json.dumps(rep, ensure_ascii=False)) > 800:
+                                    inner['report'] = {k: rep[k] for k in ('ticks', 'dispatched', 'reason', 'status') if k in rep}
+                                obj['payload'] = json.dumps(inner, ensure_ascii=False, separators=(',', ':'))
+                        mc['content'] = json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+                slimmed.append(mc)
+            return slimmed
+
+        base_prompt = messages[:start] + messages[end:]
+        slim_prompt = _slim_last_resort(base_prompt)
+        try:
+            response = await self._client().post(
+                endpoint, json=self._openai_context(slim_prompt, tools, enabled),
+                headers=self._headers(), timeout=self.options['timeout_ms']/1000,
+            )
+            response.raise_for_status()
+            size2 = response.json()
+            c2, lim2 = size2['count'], size2['max_model_len']
+            if c2 + reserved <= lim2:
+                return slim_prompt, dict(
+                    dropped_turns=len(turns), original_prompt_tokens=original,
+                    prompt_tokens=c2, completion_tokens=reserved, max_model_len=lim2,
+                    slimmed_last_resort=True,
+                )
+            count, limit = c2, lim2
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            pass
         raise HarnessError('context_budget', f'Prompt without history needs {count + reserved} tokens, limit is {limit}')
 
     async def complete(self, messages, tools):

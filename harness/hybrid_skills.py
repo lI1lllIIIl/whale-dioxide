@@ -3782,6 +3782,30 @@ class HybridSkillExecutor:
                     if await self._step_into_solid_rock_fallback(ctx, max_steps=7):
                         _mine_attempt += 1
                         continue
+                    # Wave-35D (R3 world-01 Y=17 aquifer route_blocked): prune stale local visited cells and climb 3-5 blocks
+                    # underground (strictly capped at Y<=42 during night!) to escape over flooded/blocked pockets!
+                    if cur_y < 48.0:
+                        cx_i, cy_i, cz_i = float(cur.get('x', 0)), cur_y, float(cur.get('z', 0))
+                        self._visited_iron_cells = {
+                            pt for pt in self._visited_iron_cells
+                            if abs(pt[0] - cx_i) > 6 or abs(pt[1] - cy_i) > 4 or abs(pt[2] - cz_i) > 6
+                        }
+                        ceil_i = 42.0 if self._is_dangerous_surface_night(ctx) else 56.0
+                        if cy_i < ceil_i - 1.5:
+                            from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
+                            climber_i = NetherPortalBuilder(self, ctx)
+                            max_up_i = max(2, min(5, int(ceil_i - cy_i)))
+                            climbed_any = False
+                            for h_off in range(4):
+                                h_dir = CARDINAL_HEADINGS[(_mine_attempt + h_off) % 4]
+                                cl_i = await climber_i._ascend_staircase_steps(h_dir, steps=max_up_i)
+                                await self._refresh_obs(ctx)
+                                if cl_i >= 2:
+                                    climbed_any = True
+                                    break
+                            if climbed_any:
+                                _mine_attempt += 1
+                                continue
                 break
 
         if not (raw_iron or ingots):
@@ -4064,18 +4088,25 @@ class HybridSkillExecutor:
                         break
             has_iron_pick_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'iron_pickaxe') or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
 
-        # 2) ALWAYS craft 2nd backup iron_pickaxe (500 total durability) BEFORE bucket so Y=-54 descent never breaks pickaxe!
+        def _stick_equiv_iron():
+            inv_si = ctx.inventory()
+            return int(inv_si.get('stick', 0)) + _count_matching(inv_si, PLANK_TYPES) * 2 + _count_matching(inv_si, WOOD_LOGS) * 8
+
+        # 2) Craft 2nd backup iron_pickaxe BEFORE bucket; once diamond_boots is already owned, strictly reserve >=2 sticks for diamond_pickaxe!
+        need_dpick_stick_res_2 = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
         if (
             has_iron_pick_now
             and _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 2
             and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
             and int(ctx.inventory().get('iron_ingot', 0)) >= 3
+            and (not need_dpick_stick_res_2 or _stick_equiv_iron() >= 4)
         ):
-            if int(ctx.inventory().get('stick', 0)) < 2:
+            if int(ctx.inventory().get('stick', 0)) < (4 if need_dpick_stick_res_2 else 2):
                 await self._ensure_planks(ctx, 2)
                 if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                     await self._safe_craft(ctx, 'stick', 4)
-            if int(ctx.inventory().get('stick', 0)) >= 2:
+                    await self._refresh_obs(ctx)
+            if int(ctx.inventory().get('stick', 0)) >= 2 and (not need_dpick_stick_res_2 or _stick_equiv_iron() >= 4):
                 c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
                 if c_ok:
                     crafted.append('iron_pickaxe')
@@ -4222,19 +4253,20 @@ class HybridSkillExecutor:
                                 await self._refresh_obs(ctx)
                         break
 
-        # 4.5) Craft 3rd backup iron_pickaxe (750 total durability for Y=-54 deep mining on official /dig)
-        # before spending extra ingots on 2nd/3rd/4th iron armor pieces!
+        # 4.5) Craft 3rd backup iron_pickaxe (750 total durability) ONLY if >=4 stick-equivalents remain so >=2 sticks stay reserved for diamond_pickaxe!
         if (
             has_iron_pick_now
             and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
             and _count_item_owned(ctx.obs, ctx.inventory(), 'iron_pickaxe') < 3
             and int(ctx.inventory().get('iron_ingot', 0)) >= 3
+            and _stick_equiv_iron() >= 4
         ):
-            if int(ctx.inventory().get('stick', 0)) < 2:
+            if int(ctx.inventory().get('stick', 0)) < 4:
                 await self._ensure_planks(ctx, 2)
                 if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                     await self._safe_craft(ctx, 'stick', 4)
-            if int(ctx.inventory().get('stick', 0)) >= 2:
+                    await self._refresh_obs(ctx)
+            if int(ctx.inventory().get('stick', 0)) >= 2 and _stick_equiv_iron() >= 4:
                 c_ok, _ = await self._safe_craft(ctx, 'iron_pickaxe', 1)
                 if c_ok:
                     crafted.append('iron_pickaxe')
@@ -4396,6 +4428,10 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
                 if ok or _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
                     crafted_extra.append('diamond_pickaxe')
+
+        # Wave-35B (FB world-02): NEVER burn surplus diamonds or our last stick on diamond_sword / extra armor before diamond_pickaxe!
+        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'):
+            return crafted_extra
 
         # 2) diamond_sword (2 diamonds + 1 stick)
         if int(ctx.inventory().get('diamond', 0)) >= 2 and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_sword'):
@@ -5392,6 +5428,29 @@ class HybridSkillExecutor:
                     'elapsed_ms': elapsed}
         except _SkillCancelled as exc:
             raw_err = (exc.raw or {}).get('error') if isinstance(exc.raw, dict) else None
+            # Wave-35C (FB world-04 drowning + R3 world-01 gravel suffocation):
+            # When hurt cancels a skill, clear any suffocating block at head (feet+1) and rescue submerged water
+            # BEFORE returning to Thinking so the bot never sits idle underwater or buried in gravel!
+            err_cause = ((raw_err.get('details') or {}).get('cause') if isinstance(raw_err, dict) else None) or ''
+            err_msg = str((raw_err or {}).get('message') or '')
+            if skill_name not in ('skill_hunt_food', 'watch_blocks') and (err_cause == 'hurt' or 'stopped because of hurt' in err_msg):
+                try:
+                    obs_c = await self._refresh_obs(ctx)
+                    pos_c = (obs_c or {}).get('position') or {}
+                    if isinstance(pos_c, dict) and 'x' in pos_c and 'y' in pos_c and 'z' in pos_c:
+                        hx, hy, hz = int(math.floor(float(pos_c['x']))), int(math.floor(float(pos_c['y']))) + 1, int(math.floor(float(pos_c['z'])))
+                        i_ok, hinfo, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': hx, 'y': hy, 'z': hz}}, record_step=False)
+                        hname = str((hinfo or {}).get('name', '')) if (i_ok and isinstance(hinfo, dict)) else ''
+                        non_suff = {'', 'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'torch', 'wall_torch', 'short_grass', 'tall_grass', 'fern', 'snow', 'vine', 'bedrock'}
+                        if hname not in non_suff:
+                            await self._substep(ctx, 'dig_block', {'position': {'x': hx, 'y': hy, 'z': hz}, 'collect': False}, record_step=False)
+                            obs_c = await self._refresh_obs(ctx)
+                    oxy_c = (obs_c or {}).get('oxygen')
+                    if bool((obs_c or {}).get('in_water') or (obs_c or {}).get('submerged')) or (oxy_c is not None and float(oxy_c) < 16.0):
+                        await self._escape_water_to_dry_ground(ctx)
+                        await self._refresh_obs(ctx)
+                except Exception:
+                    pass
             partial = {
                 'skill': skill_name, 'cancelled': True, 'step_count': len(ctx.steps), 'steps': ctx.steps[-6:],
                 'gained': _inv_delta(ctx.initial_inv, ctx.inventory()),
