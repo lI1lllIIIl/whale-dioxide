@@ -94,7 +94,7 @@ async def execute_game_skill(game, name, args):
             body['range'] = float(args.get('range', 1))
         else:
             raise HarnessError('invalid_arguments', 'navigate_1321 requires entity_id or position')
-        for k in ('allow_partial', 'timeout', 'stop_on'):
+        for k in ('allow_partial', 'timeout', 'stop_on', 'allow_water'):
             if k in args:
                 body[k] = args[k]
         result = await game._post('/move_to', **body)

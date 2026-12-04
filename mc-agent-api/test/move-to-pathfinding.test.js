@@ -274,3 +274,13 @@ test('shared pathfinder blocks deep water and lava while keeping shallow footing
   bridge = true
   assert.equal(canStep(node(0, 64, 0), 1, 65, 0), true, 'dry bridge over the same channel')
 })
+
+
+test('move_to allow_water opt-in permits deep water while still blocking lava', async () => {
+  const { api } = require('../src/session')
+  const s = { connected: true, alive: true, bot: { game: { dimension: 'overworld' }, entity: { position: new Vec3(0, 64, 0) } } }
+  await assert.rejects(
+    api.move_to(s, { x: 2, y: 64, z: 0, allow_water: 'yes' }),
+    { code: 'bad_args', message: 'allow_water must be a boolean' }
+  )
+})

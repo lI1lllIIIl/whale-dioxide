@@ -801,7 +801,7 @@ async function withTimeout(promise, ms, what) {
 
 const EXTRA_AVOID_BLOCKS = ['sweet_berry_bush', 'cactus', 'magma_block', 'campfire', 'soul_campfire', 'powder_snow', 'wither_rose']
 
-function createMovements(bot, { parkour = true, sprint = true } = {}) {
+function createMovements(bot, { parkour = true, sprint = true, allowWater = false } = {}) {
   const m = new Movements(bot)
   m.canDig = false
   m.allow1by1towers = false
@@ -827,7 +827,7 @@ function createMovements(bot, { parkour = true, sprint = true } = {}) {
     const from = new Vec3(node.x, node.y, node.z)
     return getNeighbors(node).filter(next => {
       const hazard = stepHazard(bot, from, new Vec3(next.x, next.y, next.z))
-      if (!hazard) return true
+      if (!hazard || (allowWater && hazard === 'deep water')) return true
       m.routeHazards.add(hazard)
       return false
     })
@@ -986,7 +986,12 @@ async function alignToPoint(s, aimX, aimZ, { tol = 0.15, maxMs = 600, stopWhen =
 async function gotoWatched(s, goal, timeout, opts = 8000) {
   const stallMs = typeof opts === 'number' ? opts : (opts.stallMs ?? 8000)
   const allowPartial = typeof opts === 'object' && opts ? !!opts.allowPartial : false
+  const allowWater = typeof opts === 'object' && opts ? !!opts.allowWater : false
   const bot = requireConnected(s)
+  const prevMovements = allowWater && bot.pathfinder ? bot.pathfinder.movements : null
+  if (allowWater && bot.pathfinder && typeof bot.pathfinder.setMovements === 'function') {
+    bot.pathfinder.setMovements(createMovements(bot, { allowWater: true }))
+  }
   let last = bot.entity.position.clone()
   let lastMoveAt = Date.now()
   let stuckResets = 0
@@ -1044,6 +1049,9 @@ async function gotoWatched(s, goal, timeout, opts = 8000) {
     if (savedMovements && bot.pathfinder && bot.pathfinder.movements === savedMovements.m) {
       savedMovements.m.allowParkour = savedMovements.parkour
       savedMovements.m.allowSprinting = savedMovements.sprint
+    }
+    if (allowWater && prevMovements && bot.pathfinder && typeof bot.pathfinder.setMovements === 'function') {
+      bot.pathfinder.setMovements(prevMovements)
     }
   }
 }
@@ -3197,7 +3205,7 @@ const api = {
   },
 
   // ---------- actions ----------
-  async move_to(s, { x, y, z, range, entity_id, timeout = 60000, allow_partial = false }) {
+  async move_to(s, { x, y, z, range, entity_id, timeout = 60000, allow_partial = false, allow_water = false }) {
     const bot = requireConnected(s)
     const dimensionBefore = bot.game.dimension
     const hasRange = range !== undefined && range !== null
@@ -3208,6 +3216,7 @@ const api = {
     timeout = Number(timeout)
     if (!Number.isFinite(timeout) || timeout <= 0) fail('bad_args', 'timeout must be a positive number')
     if (typeof allow_partial !== 'boolean') fail('bad_args', 'allow_partial must be a boolean')
+    if (typeof allow_water !== 'boolean') fail('bad_args', 'allow_water must be a boolean')
     if (entity_id === undefined) {
       x = movementCoordinate(x, 'x')
       z = movementCoordinate(z, 'z')
@@ -3250,7 +3259,7 @@ const api = {
     const p0 = bot.entity.position
     if (entity_id === undefined && hasY && typeof bot.blockAt === 'function') {
       const hazard = footingHazard(bot, new Vec3(bx, by, bz))
-      if (hazard) throw unsafeRoute([hazard])
+      if (hazard && !(allow_water && hazard === 'deep water')) throw unsafeRoute([hazard])
     }
     const inTargetBlock = Math.floor(p0.x) === bx && Math.floor(p0.z) === bz && (!hasY || Math.abs(p0.y - by) <= 0.55)
     const alreadyAt = exact
@@ -3274,7 +3283,7 @@ const api = {
         const goal = hasY
           ? (exact ? new goals.GoalBlock(bx, by, bz) : new goals.GoalNear(bx, by, bz, effRange))
           : (exact ? new goals.GoalXZ(bx, bz) : new goals.GoalNearXZ(bx, bz, effRange))
-        pathRes = await gotoWatched(s, goal, timeout, { allowPartial: allow_partial })
+        pathRes = await gotoWatched(s, goal, timeout, { allowPartial: allow_partial, allowWater: allow_water })
       }
       if (exact && !(pathRes && pathRes.partial)) {
         await alignToPoint(s, aimX, aimZ, { tol: alignTol, stopWhen: isItem ? () => !bot.entities[entity_id] : null })

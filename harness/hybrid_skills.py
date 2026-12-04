@@ -1210,7 +1210,9 @@ class HybridSkillExecutor:
             await self._refresh_obs(ctx)
             if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
                 await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
-                await asyncio.sleep(0.3)
+                if pos_i['y'] > int(math.floor(cur_y)):
+                    await self._substep(ctx, 'navigate_1321', {'position': {'x': pos_i['x'], 'y': int(math.floor(cur_y)), 'z': pos_i['z']}, 'allow_partial': True, 'timeout': 2500}, record_step=False)
+                await asyncio.sleep(0.35)
                 await self._refresh_obs(ctx)
             if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
                 await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('crafting_table',)))
@@ -2750,10 +2752,15 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
             if self._is_dangerous_surface_night(ctx) and self._nearest_hostile_dist(ctx) <= (7.5 if has_any_pick_sn else 12.0):
                 return False, {'reason': 'night_hostile_danger', 'nearest_hostile_dist': round(self._nearest_hostile_dist(ctx), 2)}
-        existing_logs = _count_matching(ctx.inventory(), WOOD_LOGS)
+        inv_wood0 = ctx.inventory()
+        pre_logs = _count_matching(inv_wood0, WOOD_LOGS)
+        pre_planks = _count_matching(inv_wood0, PLANK_TYPES)
+        pre_sticks = int(inv_wood0.get('stick', 0))
+        pre_tables = int(inv_wood0.get('crafting_table', 0))
+        existing_logs = pre_logs
         cur_y_wood = float((ctx.obs.get('position') or {}).get('y', 64))
         skip_underground_wood = False
-        if cur_y_wood < 48.0 and existing_logs < target_logs and _count_matching(ctx.inventory(), PLANK_TYPES) < 12:
+        if cur_y_wood < 48.0 and existing_logs < target_logs and pre_planks < 12:
             # Never blindly wander 24 blocks in 4 directions inside dark caves looking for surface trees (world-02!).
             has_local_logs = False
             for log_type in ('oak_log', 'birch_log', 'spruce_log', 'dark_oak_log', 'acacia_log', 'jungle_log'):
@@ -2763,7 +2770,8 @@ class HybridSkillExecutor:
                     break
             if not has_local_logs:
                 skip_underground_wood = True
-                if existing_logs == 0 and _count_matching(ctx.inventory(), PLANK_TYPES) == 0:
+                # Wave-36B: 1 leftover plank cannot craft sticks (needs 2) or crafting_table (needs 4)!
+                if existing_logs == 0 and (pre_planks < 2 or (pre_tables <= 0 and pre_planks < 4)):
                     return False, {'reason': 'underground_no_trees', 'y': cur_y_wood}
         if not skip_underground_wood and existing_logs < target_logs and _count_matching(ctx.inventory(), PLANK_TYPES) < 12:
             nearby = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])
@@ -2871,9 +2879,10 @@ class HybridSkillExecutor:
                                 break
                     wp = explorer.propose_waypoint(sx, sz, step=18)
                     if wp.get('force_swim_out'):
+                        can_swim_day = (not self._is_dangerous_surface_night(ctx)) and float(ctx.obs.get('health', 20)) >= 14.0
                         await self._substep(ctx, 'navigate_1321', {
                             'position': {'x': wp['x'], 'z': wp['z']},
-                            'allow_partial': True, 'timeout': 8000,
+                            'allow_partial': True, 'timeout': 8000, 'allow_water': can_swim_day,
                         }, record_step=False)
                     else:
                         await self._stepwise_move(ctx, {'x': wp['x'], 'z': wp['z']}, max_hop=14.0)
@@ -2907,16 +2916,27 @@ class HybridSkillExecutor:
                                 await self._substep(ctx, 'dig_staircase', {'direction': explorer.current_cardinal(), 'steps': 6}, record_step=False)
                                 await self._refresh_obs(ctx)
                         elif trap == 'basin_climb_out':
-                            # Enclosed basin / steep pit: carve a 1x2 upward staircase along locked heading to escape!
-                            from .nether_portal import NetherPortalBuilder
-                            await NetherPortalBuilder(self, ctx)._ascend_staircase_steps(explorer.current_cardinal(), steps=6)
-                            await self._refresh_obs(ctx)
+                            # Wave-36C (world-03 bare-handed stone cliff + deep water): swim around water edge during daytime when bare-handed!
+                            has_pick_bc = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
+                            can_swim_bc = (not self._is_dangerous_surface_night(ctx)) and float(ctx.obs.get('health', 20)) >= 14.0
+                            if not has_pick_bc and can_swim_bc and ('water' in nearby or 'flowing_water' in nearby):
+                                swim_wp = explorer.propose_waypoint(ex, ez, step=24)
+                                await self._substep(ctx, 'navigate_1321', {
+                                    'position': {'x': swim_wp['x'], 'z': swim_wp['z']},
+                                    'allow_partial': True, 'timeout': 9000, 'allow_water': True,
+                                }, record_step=False)
+                                await self._refresh_obs(ctx)
+                            else:
+                                from .nether_portal import NetherPortalBuilder
+                                await NetherPortalBuilder(self, ctx)._ascend_staircase_steps(explorer.current_cardinal(), steps=6)
+                                await self._refresh_obs(ctx)
                         elif trap == 'island_swim':
-                            # Tiny island surrounded by water: commit to swimming across water along locked heading!
+                            # Tiny island surrounded by water: commit to daytime swimming across water along locked heading!
+                            can_swim_is = (not self._is_dangerous_surface_night(ctx)) and float(ctx.obs.get('health', 20)) >= 14.0
                             swim_wp = explorer.propose_waypoint(ex, ez, step=24)
                             await self._substep(ctx, 'navigate_1321', {
                                 'position': {'x': swim_wp['x'], 'z': swim_wp['z']},
-                                'allow_partial': True, 'timeout': 9000,
+                                'allow_partial': True, 'timeout': 9000, 'allow_water': can_swim_is,
                             }, record_step=False)
                             await self._refresh_obs(ctx)
                     elif not wp.get('force_swim_out') and in_w:
@@ -2974,7 +2994,13 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
                 await self._reclaim_nearby_crafting_table(ctx)
 
-        ok = bool(crafted or _count_matching(ctx.inventory(), WOOD_LOGS) > 0 or _count_matching(ctx.inventory(), PLANK_TYPES) > 0)
+        inv_wood_end = ctx.inventory()
+        logs_end = _count_matching(inv_wood_end, WOOD_LOGS)
+        planks_end = _count_matching(inv_wood_end, PLANK_TYPES)
+        sticks_end = int(inv_wood_end.get('stick', 0))
+        tables_end = int(inv_wood_end.get('crafting_table', 0))
+        gained_wood = (logs_end > pre_logs) or (planks_end > pre_planks) or (sticks_end > pre_sticks) or (tables_end > pre_tables)
+        ok = bool(crafted or gained_wood or logs_end > 0 or planks_end >= 4)
         if not ok and skip_underground_wood:
             return False, {'reason': 'underground_no_trees', 'y': cur_y_wood}
         return ok, {'crafted_tools': crafted, **({'food_patrol': food_patrol} if food_patrol else {})}
@@ -3530,7 +3556,7 @@ class HybridSkillExecutor:
         # v8 high-win-rate habit: carry 2x stone_pickaxe before descending so pick #1 never breaks halfway down!
         # Wave-32B: Reserve 2 sticks for diamond_pickaxe when holding >=3 diamonds without diamond_pickaxe (fixes 9301_iron w03!).
         _inv_sp0 = ctx.inventory()
-        _se_sp0 = int(_inv_sp0.get('stick', 0)) + _count_matching(_inv_sp0, PLANK_TYPES) * 2 + _count_matching(_inv_sp0, WOOD_LOGS) * 8
+        _se_sp0 = int(_inv_sp0.get('stick', 0)) + (_count_matching(_inv_sp0, PLANK_TYPES) // 2) * 4 + _count_matching(_inv_sp0, WOOD_LOGS) * 8
         _need_dp_res = (
             int(_inv_sp0.get('diamond', 0)) >= 3
             and not _has_equipped_or_inv(ctx.obs, _inv_sp0, 'diamond_pickaxe')
@@ -4090,7 +4116,7 @@ class HybridSkillExecutor:
 
         def _stick_equiv_iron():
             inv_si = ctx.inventory()
-            return int(inv_si.get('stick', 0)) + _count_matching(inv_si, PLANK_TYPES) * 2 + _count_matching(inv_si, WOOD_LOGS) * 8
+            return int(inv_si.get('stick', 0)) + (_count_matching(inv_si, PLANK_TYPES) // 2) * 4 + _count_matching(inv_si, WOOD_LOGS) * 8
 
         # 2) Craft 2nd backup iron_pickaxe BEFORE bucket; once diamond_boots is already owned, strictly reserve >=2 sticks for diamond_pickaxe!
         need_dpick_stick_res_2 = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
@@ -4143,7 +4169,7 @@ class HybridSkillExecutor:
                 fuel_b, batch_b, _ = _pick_fuel(need_smelt_b)
                 if fpos_b and fuel_b and batch_b > 0:
                     s_ok_b, _, _ = await self._substep(ctx, 'smelt', {
-                        'position': fpos_b, 'item': 'raw_iron', 'fuel': fuel_b, 'count': min(need_smelt_b, batch_b),
+                        'furnace_position': fpos_b, 'item': 'raw_iron', 'fuel': fuel_b, 'count': min(need_smelt_b, batch_b),
                     })
                     if s_ok_b:
                         smelted = True
@@ -4586,6 +4612,9 @@ class HybridSkillExecutor:
                                     break
                                 if not await self._harvest_nearby_log(ctx):
                                     break
+                            if int(ctx.inventory().get('stick', 0)) < 2 and (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) < 2:
+                                await self._run_gather_wood_and_tools(ctx, {'target_logs': 4})
+                                await self._refresh_obs(ctx)
                     if int(ctx.inventory().get('stick', 0)) >= 2 or (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) >= 2:
                         await self._craft_and_equip_diamond_boots(ctx)
                         if _goal_met():
@@ -4680,6 +4709,9 @@ class HybridSkillExecutor:
                                     break
                                 if not await self._harvest_nearby_log(ctx):
                                     break
+                            if int(ctx.inventory().get('crafting_table', 0)) <= 0 and (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) < 4:
+                                await self._run_gather_wood_and_tools(ctx, {'target_logs': 4})
+                                await self._refresh_obs(ctx)
                             await self._ensure_planks(ctx, 4)
                             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
                                 done = await self._craft_and_equip_diamond_boots(ctx)
@@ -4868,7 +4900,7 @@ class HybridSkillExecutor:
                 inv_se = ctx.inventory()
                 return (
                     int(inv_se.get('stick', 0))
-                    + _count_matching(inv_se, PLANK_TYPES) * 2
+                    + (_count_matching(inv_se, PLANK_TYPES) // 2) * 4
                     + _count_matching(inv_se, WOOD_LOGS) * 8
                 )
             se0 = _cur_stick_equiv()
