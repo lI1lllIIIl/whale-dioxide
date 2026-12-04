@@ -82,11 +82,13 @@ class InterruptManager:
             target.append(item)
         if not self.frame and self.replan_grace_breakable and self.clock() < self.replan_grace_until:
             ev_hp = normalized.get('health')
+            # Wave-39F: Break post-respawn grace on the 1st live combat hit (hp<=17 after 2.5s) instead of waiting until
+            # half HP (<=10) is already gone (fixes world-01 taking 3 spear hits 20->15->11.8->9.5 before interrupt entered!).
             if (
                 normalized.get('type') == 'hurt'
                 and isinstance(ev_hp, (int, float))
-                and 0 < float(ev_hp) <= 10.0
-                and (self.clock() - self.replan_grace_started) >= 3.5
+                and 0 < float(ev_hp) <= 17.0
+                and (self.clock() - self.replan_grace_started) >= 2.5
             ):
                 self.replan_grace_until = 0.0
         if not self.frame and self.clock() >= self.replan_grace_until: self.wake.set()

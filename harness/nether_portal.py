@@ -506,38 +506,85 @@ class NetherPortalBuilder:
                     away_order = [('west' if dx_h2 >= 0 else 'east'), 'north', 'south']
                 else:
                     away_order = [('north' if dz_h2 >= 0 else 'south'), 'east', 'west']
-                for td_away in away_order:
-                    adx, adz = HEADING_DELTA[td_away]
-                    # Require solid rock immediately ahead (never breach open cave air!) and no falling roof!
-                    open_chk = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
-                    a_lo = await self._inspect((fx + adx, fy, fz + adz))
-                    a_hi = await self._inspect((fx + adx, fy + 1, fz + adz))
-                    if a_lo in open_chk or a_hi in open_chk:
-                        continue
-                    has_fall = False
+                open_chk = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
+
+                async def _has_falling_ahead(ox: int, oy: int, oz: int, adx_i: int, adz_i: int) -> bool:
                     for sg in (1, 2):
                         for dyg in (1, 2, 3):
-                            if (await self._inspect((fx + adx * sg, fy + dyg, fz + adz * sg))) in FALLING_BLOCKS:
-                                has_fall = True
-                                break
-                        if has_fall:
-                            break
-                    if has_fall:
-                        continue
-                    t_ok_aw, _, _ = await self.ex._substep(
-                        self.ctx, 'dig_tunnel',
-                        self._with_dig_tool({'direction': td_away, 'steps': 6}, tunnel=True, protected=True),
-                        record_step=False,
-                    )
-                    await self.ex._refresh_obs(self.ctx)
-                    if t_ok_aw:
-                        self.ex._sealed_breakout_streak = 0
+                            if (await self._inspect((ox + adx_i * sg, oy + dyg, oz + adz_i * sg))) in FALLING_BLOCKS:
+                                return True
+                    return False
+
+                broke_dir = None
+                for require_solid in (True, False):
+                    if broke_dir is not None:
                         break
+                    for td_away in away_order:
+                        adx, adz = HEADING_DELTA[td_away]
+                        # Never dig toward the hostile!
+                        if (adx * dx_h2 + adz * dz_h2) > 0.1:
+                            continue
+                        if require_solid:
+                            a_lo = await self._inspect((fx + adx, fy, fz + adz))
+                            a_hi = await self._inspect((fx + adx, fy + 1, fz + adz))
+                            if a_lo in open_chk or a_hi in open_chk:
+                                continue
+                        if await _has_falling_ahead(fx, fy, fz, adx, adz):
+                            continue
+                        t_ok_aw, _, _ = await self.ex._substep(
+                            self.ctx, 'dig_tunnel',
+                            self._with_dig_tool({'direction': td_away, 'steps': 6}, tunnel=True, protected=True),
+                            record_step=False,
+                        )
+                        await self.ex._refresh_obs(self.ctx)
+                        if t_ok_aw:
+                            broke_dir = td_away
+                            break
+                # Wave-39A: If mob was close (4-5m) behind the wall so 6 blocks only reached 10-11m <= 12m,
+                # push ONE extra 6-block segment in the same safe direction so we actually clear the 12m threshold!
+                if broke_dir is not None:
+                    h_mid, _, _ = self._nearest_same_level_hostile(max_dist=16.0)
+                    if h_mid <= 12.0 and float(self.ctx.obs.get('health', 20)) >= 12.0:
+                        cur_m = self.ctx.obs.get('position') or cur
+                        mx, my, mz = math.floor(float(cur_m.get('x', fx))), math.floor(float(cur_m.get('y', fy))), math.floor(float(cur_m.get('z', fz)))
+                        madx, madz = HEADING_DELTA[broke_dir]
+                        if not await _has_falling_ahead(mx, my, mz, madx, madz):
+                            await self.ex._substep(
+                                self.ctx, 'dig_tunnel',
+                                self._with_dig_tool({'direction': broke_dir, 'steps': 6}, tunnel=True, protected=True),
+                                record_step=False,
+                            )
+                            await self.ex._refresh_obs(self.ctx)
 
         h_after, c_after, _ = self._nearest_same_level_hostile(max_dist=16.0)
         if h_after <= 12.0 or (c_after and h_after <= 10.0):
             return 'abort'
+        if hasattr(self.ex, '_sealed_breakout_streak'):
+            self.ex._sealed_breakout_streak = 0
         return 'continue'
+
+    async def _breakout_or_abort(self, heading_idx: int) -> bool:
+        """Wave-39A: Run _handle_zero_climb_breakout; if 1st pass safely sealed a corridor behind solid rock,
+        immediately invoke the 2nd-pass away-from-mob breakout inside the SAME skill call instead of
+        returning need_water_bucket and burning a 45s Thinking bounce! Returns True to continue, False to abort."""
+        res = await self._handle_zero_climb_breakout(heading_idx)
+        if res != 'abort':
+            return True
+        cur = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+        cur_cell = (
+            math.floor(float(cur.get('x', 0))),
+            math.floor(float(cur.get('y', 0))),
+            math.floor(float(cur.get('z', 0))),
+        )
+        if (
+            getattr(self.ex, '_sealed_breakout_cell', None) == cur_cell
+            and int(getattr(self.ex, '_sealed_breakout_streak', 0)) >= 1
+            and float(self.ctx.obs.get('health', 20)) >= 12.0
+        ):
+            res2 = await self._handle_zero_climb_breakout(heading_idx)
+            if res2 != 'abort':
+                return True
+        return False
 
     async def _safe_descend_staircase(self, heading: str, steps: int = 8):
         """Wave-27B: Hostile-aware descending staircase toward lava:
@@ -1115,7 +1162,7 @@ class NetherPortalBuilder:
                                 z0 += 1
                                 h0 += 1
                                 if z0 >= 4:
-                                    if await self._handle_zero_climb_breakout(h0) == 'abort':
+                                    if not await self._breakout_or_abort(h0):
                                         return False
                                     z0 = 0
                             elif climbed0 < 3:
@@ -1160,7 +1207,7 @@ class NetherPortalBuilder:
                 zero_climb_streak += 1
                 heading_idx += 1
                 if zero_climb_streak >= 4:
-                    if await self._handle_zero_climb_breakout(heading_idx) == 'abort':
+                    if not await self._breakout_or_abort(heading_idx):
                         return False
                     zero_climb_streak = 0
             elif climbed < 3:
@@ -1209,7 +1256,7 @@ class NetherPortalBuilder:
                             dawn_zero += 1
                             tun_idx += 1
                             if dawn_zero >= 4:
-                                if await self._handle_zero_climb_breakout(tun_idx) == 'abort':
+                                if not await self._breakout_or_abort(tun_idx):
                                     return False
                                 dawn_zero = 0
                         elif cl_d < 3:
@@ -1262,7 +1309,7 @@ class NetherPortalBuilder:
                 if not ascended_to_aquifer:
                     nh_night, _, _ = self._nearest_same_level_hostile(max_dist=12.0)
                     if nh_night <= 12.0:
-                        if await self._handle_zero_climb_breakout(tun_idx) == 'abort':
+                        if not await self._breakout_or_abort(tun_idx):
                             return False
                         continue
                     t_ok, t_err, _ = await self.ex._substep(

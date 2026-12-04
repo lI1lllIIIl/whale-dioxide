@@ -152,18 +152,19 @@ class SurfaceExplorer:
         waypoint: dict,
         *,
         in_water: bool = False,
+        water_blocked: bool = False,
     ) -> bool:
         """Record actual displacement; rotate right on stall and detect 360-degree traps."""
         moved = math.hypot(float(end_x) - float(start_x), float(end_z) - float(start_z))
         self.mark_visited(end_x, end_z)
         if moved >= 3.0:
             self.stuck_streak = 0
-            if not in_water:
+            if not in_water and not water_blocked:
                 self.water_blocked_streak = 0
             return True
 
         self.stuck_streak += 1
-        if in_water:
+        if in_water or water_blocked:
             self.water_blocked_streak += 1
         if self.trap_anchor is None:
             self.trap_anchor = (float(start_x), float(start_z))
@@ -173,11 +174,16 @@ class SurfaceExplorer:
         self.accumulated_turn += 90
         return False
 
-    def classify_trap(self, y: float, *, in_water: bool = False) -> str | None:
+    def classify_trap(self, y: float, *, in_water: bool = False, water_nearby: bool = False) -> str | None:
         """Classify enclosure trap once 360-degree loop or repeated stall is detected."""
+        # Wave-39E: On a dry island surrounded by deep water (in_water=False!), 2 water-blocked stalls trigger island_swim!
+        if (self.water_blocked_streak >= 2 or (water_nearby and self.stuck_streak >= 2)) and float(y) < 85.0:
+            self.force_swim_out = True
+            self.accumulated_turn = 0
+            return 'island_swim'
         if self.accumulated_turn < 360 and self.stuck_streak < 3:
             return None
-        if in_water or self.water_blocked_streak >= 2:
+        if in_water or self.water_blocked_streak >= 2 or water_nearby:
             self.force_swim_out = True
             self.accumulated_turn = 0
             return 'island_swim'

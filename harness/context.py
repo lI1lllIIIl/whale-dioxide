@@ -73,6 +73,13 @@ def compact_turn(turn, fresh_observation=True):
                     payload['data'] = {'result': payload['data']['result']}
                 if fresh_observation and payload.get('tool') in ('observe', 'inspect_inventory'):
                     payload['data'] = {'observation_in_current_state': True}
+            # Wave-39G: Strip stale full final_inventory & micro-steps from historical skill_* tool results
+            # (live state.inventory is always provided in the current observation!).
+            if fresh_observation and str(payload.get('tool') or '').startswith('skill_'):
+                for _res_blk in ((payload.get('data') or {}).get('result'), (payload.get('error') or {}).get('details')):
+                    if isinstance(_res_blk, dict):
+                        _res_blk.pop('final_inventory', None)
+                        _res_blk.pop('steps', None)
         message['content'] = json.dumps(clean(payload), ensure_ascii=False, separators=(',', ':'))
     return result
 
@@ -198,7 +205,10 @@ class ContextMemory:
         elif tool not in READ_ONLY:
             effect = {'tool': tool, 'arguments': args, 'observed_action': self.index, **dimension}
             if isinstance(value, dict):
-                detail = clean({k: v for k, v in value.items() if k != 'slots'})
+                # Wave-39G: Strip redundant 30-item final_inventory/steps/errors from confirmed_operations for skill_*
+                # (shrinks memory.confirmed_operations from ~8.3KB down to ~1KB -> eliminates 16K CONTEXT_TRIM!).
+                omit_keys = {'slots', 'final_inventory', 'steps', 'errors'} if str(tool).startswith('skill_') else {'slots'}
+                detail = clean({k: v for k, v in value.items() if k not in omit_keys})
                 effect['result'] = detail if len(json.dumps(detail)) <= 2048 else {'omitted_for_budget': True}
                 if tool == 'collect_blocks' and detail.get('warnings') and 'omitted_for_budget' in effect['result']:
                     effect['result'].update(collection_warning_facts(detail['warnings']))

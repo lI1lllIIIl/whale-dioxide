@@ -1,3 +1,4 @@
+import time
 """Collect raw iron along a player-excavated staircase and anti-backtrack fishbone gallery."""
 
 from .game_skills import ORES
@@ -88,7 +89,15 @@ async def mine_iron(game, args):
     picked = await equip_pick(game, iron=True, prefer_cheapest=True)
     tunnel_pick = picked if isinstance(picked, str) and picked else None
     try:
+        max_wall_seconds = float(args.get('max_wall_seconds', 150.0))
+        mine_started = time.monotonic()
         while sum(p['raw_iron'] for p in pickups) < count:
+            if (time.monotonic() - mine_started) >= max_wall_seconds:
+                if sum(p['raw_iron'] for p in pickups) > 0:
+                    break
+                raise HarnessError(
+                    'step_budget', 'Excavation wall-clock budget reached before the requested iron count.'
+                )
             _LAST_LEAD.pop(id(game), None)
             hits = await scan_face(game, pos, skip_positions=unreachable_ores)
             lead = _LAST_LEAD.pop(id(game), None)

@@ -90,6 +90,41 @@ function wallStuckDefense(requestedDir){
     return shield.raise(hostiles)
   }
 
+  // Helper: find an open or 1-block-step-up cardinal escape away from nearest hostile (Wave-39F)
+  const findEscapeDir=()=>{
+    if(!current?.origin || !nearest.position) return null
+    let bestFlat=null, bestFlatScore=-Infinity
+    let bestStep=null, bestStepScore=-Infinity
+    for(const [dName,[ddx,ddz]] of Object.entries(dirs)){
+      if(dName===requestedDir) continue
+      const foot=bot.blockAt(current.origin.offset(ddx,0,ddz))
+      const head=bot.blockAt(current.origin.offset(ddx,1,ddz))
+      const above=bot.blockAt(current.origin.offset(ddx,2,ddz))
+      const nx=mePos.x+ddx, nz=mePos.z+ddz
+      const score=Math.hypot(nx - nearest.position.x, nz - nearest.position.z)
+      if(foot?.boundingBox==='empty' && head?.boundingBox==='empty'){
+        if(score>bestFlatScore){ bestFlatScore=score; bestFlat={dir:dName, jump:false} }
+      } else if(foot?.boundingBox!=='empty' && head?.boundingBox==='empty' && above?.boundingBox==='empty'){
+        if(score>bestStepScore){ bestStepScore=score; bestStep={dir:dName, jump:true} }
+      }
+    }
+    return bestFlat ?? bestStep
+  }
+  const hasRealMeleeWeapon=(bot.inventory?.items?.() ?? []).some(it=>it && /(sword|_axe)$/.test(it.name || ''))
+  const unarmedSurface=(mePos.y >= 52 && !hasRealMeleeWeapon)
+
+  // Wave-39F: When unarmed on the surface (e.g. freshly respawned against a spear zombie), flee via open/step-up
+  // redirect BEFORE bare-hand boxing in melee!
+  if(unarmedSurface){
+    const esc=findEscapeDir()
+    if(esc){
+      if(shield?.state().raised){moveFacing(bot,...dirs[esc.dir]); if(esc.jump) bot.setControlState('jump',true); return 'wall_stuck_redirect'}
+      const key={东:'right',西:'left',南:'back',北:'forward'}[esc.dir]
+      bot.setControlState(key,true); bot.setControlState('sprint',true); if(esc.jump) bot.setControlState('jump',true)
+      return 'wall_stuck_redirect'
+    }
+  }
+
   // Priority 2: Counter-attack any non-creeper hostile in melee reach (world-05/06/08 tunnel zombie!)
   const meleeTarget=hostiles.find(m=>m.name!=='creeper' && canMelee(bot,bot.entities[m.id]))
   if(meleeTarget){
@@ -128,23 +163,12 @@ function wallStuckDefense(requestedDir){
     }
   }
 
-  // Priority 4: Redirect from blocked wall direction to an ACTUALLY OPEN cardinal direction away from nearest hostile!
-  if(current?.origin && nearest.position){
-    let bestDir=null, bestScore=-Infinity
-    for(const [dName,[ddx,ddz]] of Object.entries(dirs)){
-      if(dName===requestedDir) continue
-      const foot=bot.blockAt(current.origin.offset(ddx,0,ddz))
-      const head=bot.blockAt(current.origin.offset(ddx,1,ddz))
-      if(!foot || foot.boundingBox!=='empty' || !head || head.boundingBox!=='empty') continue
-      const nx=mePos.x+ddx, nz=mePos.z+ddz
-      const score=Math.hypot(nx - nearest.position.x, nz - nearest.position.z)
-      if(score>bestScore){ bestScore=score; bestDir=dName }
-    }
-    if(bestDir){
-      if(shield?.state().raised){moveFacing(bot,...dirs[bestDir]);return 'wall_stuck_redirect'}
-      const key={东:'right',西:'left',南:'back',北:'forward'}[bestDir]
-      bot.setControlState(key,true); return 'wall_stuck_redirect'
-    }
+  // Priority 4: Redirect from blocked wall direction to an ACTUALLY OPEN (or 1-block step-up) cardinal direction away from nearest hostile!
+  const escP4=findEscapeDir()
+  if(escP4){
+    if(shield?.state().raised){moveFacing(bot,...dirs[escP4.dir]); if(escP4.jump) bot.setControlState('jump',true); return 'wall_stuck_redirect'}
+    const key={东:'right',西:'left',南:'back',北:'forward'}[escP4.dir]
+    bot.setControlState(key,true); if(escP4.jump) bot.setControlState('jump',true); return 'wall_stuck_redirect'
   }
   return null
 }
