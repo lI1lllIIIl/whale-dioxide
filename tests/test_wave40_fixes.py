@@ -269,7 +269,7 @@ class TestWave40Fixes(unittest.TestCase):
         async def fake_substep(c, tool, args, record_step=True):
             if tool == 'find_blocks':
                 return True, [
-                    {'position': {'x': 89, 'y': 20, 'z': -308}},  # ceiling wy=20 > py+2 (19) -> SKIP!
+                    {'position': {'x': 89, 'y': 21, 'z': -308}},  # ceiling wy=21 > py+3 (20) -> SKIP!
                     {'position': {'x': 89, 'y': 18, 'z': -308}},  # valid height, but scoop yields no water_bucket -> BLACKLIST!
                 ], {}
             if tool == 'inspect_block':

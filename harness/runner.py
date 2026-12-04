@@ -618,6 +618,18 @@ async def _run(options, payload, runtime, handoffs):
                             'live_facts': lf_pre,
                             'hint': req_hint,
                         }
+                # Wave-41 (W41-4): Prevent underground nighttime safe_camp confusion & repeated stagnant_descent loops!
+                stagnant_cnt = sum(1 for f in consecutive_failures[-4:] if f.get('code') in ('stagnant_descent', 'stagnant_mining'))
+                if lf_pre.get('is_underground') and stagnant_cnt >= 2:
+                    observation['underground_unstuck_alert'] = {
+                        'stagnant_failures': stagnant_cnt,
+                        'y': lf_pre.get('y'),
+                        'hint': (
+                            'FACT: You are underground (Y < 44) -- surface nighttime does NOT affect underground mining; do NOT call skill_safe_camp! '
+                            'Current ledge is blocked (repeated stagnant_descent). Do NOT bounce empty to thinking or repeat the identical blocked spot; '
+                            'move/dig into adjacent solid stone or climb 6-8 blocks to a fresh tunnel before retrying.'
+                        ),
+                    }
             if task_zero_action_streak >= 1 and config.observe and mode == Mode.THINKING:
                 observation['task_bounce_alert'] = {
                     'consecutive_empty_bounces': task_zero_action_streak,

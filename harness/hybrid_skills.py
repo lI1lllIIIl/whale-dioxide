@@ -1428,9 +1428,14 @@ class HybridSkillExecutor:
             nonlocal no_gain_streak, fail_streak, total_fails
             inv_now = ctx.inventory()
             held_now = ctx.obs.get('held_item')
+            # Wave-41 (W41-3): Prefer stone_pickaxe (or spare iron_pickaxe when >=2) over slow wooden_pickaxe!
+            pick_order = (
+                ('iron_pickaxe', 'stone_pickaxe', 'wooden_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
+                if int(inv_now.get('iron_pickaxe', 0)) >= 2
+                else ('stone_pickaxe', 'wooden_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
+            )
             cur_pick = next(
-                (p for p in ('wooden_pickaxe', 'stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
-                 if int(inv_now.get(p, 0)) > 0 or held_now == p),
+                (p for p in pick_order if int(inv_now.get(p, 0)) > 0 or held_now == p),
                 None,
             )
             if block_name in ('dirt', 'grass_block'):
@@ -2204,7 +2209,9 @@ class HybridSkillExecutor:
         return [pos for _, pos in candidates]
 
     async def _dig_1x1_safe_pit(self, ctx, *, avoid_pos=None, min_avoid_dist=3.0):
-        """Dig a contained 1x1 solid non-gravity pit 2..3 blocks from player and >=min_avoid_dist from avoid_pos."""
+        """Wave-41 (W41-2): Dig a contained 1x1 solid pit STRICTLY at Manhattan distance D=1 from player.
+        At D>=2, eye(+1.62) -> pit_bottom(-1.01) clips the intervening floor lip (y_edge < 0) and pours lava onto feet (w02 death!).
+        At D=1, y_edge = +0.305 > 0, mathematically guaranteeing lava lands cleanly inside the sunken pit!"""
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         px, py, pz = int(math.floor(float(cur.get('x', 0)))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur.get('z', 0))))
         solid_non_gravity = {
@@ -2212,12 +2219,7 @@ class HybridSkillExecutor:
             'andesite', 'diorite', 'granite', 'tuff', 'netherrack', 'sandstone', 'terracotta',
         }
         liquids = {'water', 'flowing_water', 'lava', 'flowing_lava'}
-        offsets = (
-            (2, 0), (-2, 0), (0, 2), (0, -2),
-            (2, 1), (-2, 1), (1, 2), (1, -2),
-            (2, -1), (-2, -1), (-1, 2), (-1, -2),
-            (3, 0), (-3, 0), (0, 3), (0, -3),
-        )
+        offsets = ((1, 0), (-1, 0), (0, 1), (0, -1))
         for dx, dz in offsets:
             cx, cy, cz = px + dx, py - 1, pz + dz
             if avoid_pos is not None:
@@ -2240,7 +2242,7 @@ class HybridSkillExecutor:
                 ok_n, n_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx + ndx, 'y': cy + ndy, 'z': cz + ndz}}, record_step=False)
                 if ok_n and isinstance(n_res, dict):
                     nname = str(n_res.get('name') or n_res.get('block') or '')
-                    if nname in liquids or (ndy == -1 and nname in ('air', 'cave_air', 'void_air')):
+                    if nname in liquids or nname in ('air', 'cave_air', 'void_air', 'unknown', ''):
                         unsafe = True
                         break
             if unsafe:
@@ -2248,7 +2250,7 @@ class HybridSkillExecutor:
             inv_p = ctx.inventory()
             held_p = ctx.obs.get('held_item')
             pit_tool = 'hand' if bname in ('dirt', 'grass_block') else next(
-                (p for p in ('wooden_pickaxe', 'stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe') if int(inv_p.get(p, 0)) > 0 or held_p == p),
+                (p for p in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'wooden_pickaxe') if int(inv_p.get(p, 0)) > 0 or held_p == p),
                 None,
             )
             dig_arg = {'position': {'x': cx, 'y': cy, 'z': cz}, 'collect': False, **({'tool': pit_tool} if pit_tool else {})}
@@ -2262,7 +2264,7 @@ class HybridSkillExecutor:
         inv_p2 = ctx.inventory()
         held_p2 = ctx.obs.get('held_item')
         has_any_pick = next(
-            (p for p in ('wooden_pickaxe', 'stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe') if int(inv_p2.get(p, 0)) > 0 or held_p2 == p),
+            (p for p in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'wooden_pickaxe') if int(inv_p2.get(p, 0)) > 0 or held_p2 == p),
             None,
         )
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -2359,20 +2361,39 @@ class HybridSkillExecutor:
         return int(ctx.inventory().get('water_bucket', 0)) > 0
 
     async def _safely_dump_lava(self, ctx, *, pool_pos=None, avoid_water_pos=None):
-        """Safely empty lava_bucket into its source pool or a contained 1x1 stone pit away from player/water."""
+        """Wave-41 (W41-2): Safely empty lava_bucket into a solid-floored pool_pos or D=1 contained pit, with spill rollback!"""
         if int(ctx.inventory().get('lava_bucket', 0)) <= 0:
             return True
-        if pool_pos is not None:
-            p_ok, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pool_pos, 'item': 'lava_bucket'})
-            await self._refresh_obs(ctx)
-            if p_ok and int(ctx.inventory().get('lava_bucket', 0)) <= 0:
-                return True
+        cur_l = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        px_l, py_l, pz_l = int(math.floor(float(cur_l.get('x', 0)))), int(math.floor(float(cur_l.get('y', 64)))), int(math.floor(float(cur_l.get('z', 0))))
+        if pool_pos is not None and isinstance(pool_pos, dict) and {'x', 'y', 'z'} <= set(pool_pos):
+            lx, ly, lz = int(pool_pos['x']), int(pool_pos['y']), int(pool_pos['z'])
+            # Only dump directly back into pool_pos if below feet (ly <= py_l - 1) and backed by solid floor (ly-1) within 2.5m
+            if ly <= py_l - 1 and _dist3d(cur_l, pool_pos) <= 2.5:
+                ok_ub, ub_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': lx, 'y': ly - 1, 'z': lz}}, record_step=False)
+                ub_name = str((ub_res or {}).get('name') or '') if (ok_ub and isinstance(ub_res, dict)) else ''
+                if ub_name and ub_name not in ('air', 'cave_air', 'void_air', 'lava', 'flowing_lava', 'water', 'flowing_water'):
+                    p_ok, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pool_pos, 'item': 'lava_bucket'})
+                    await self._refresh_obs(ctx)
+                    if p_ok and int(ctx.inventory().get('lava_bucket', 0)) <= 0:
+                        return True
         pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=avoid_water_pos, min_avoid_dist=3.0)
         if pit is None:
             return False
         p_ok, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pit, 'item': 'lava_bucket'})
         await self._refresh_obs(ctx)
-        return bool(p_ok and int(ctx.inventory().get('lava_bucket', 0)) <= 0)
+        dumped = bool(p_ok and int(ctx.inventory().get('lava_bucket', 0)) <= 0)
+        if dumped and int(ctx.inventory().get('bucket', 0)) > 0:
+            # Emergency spill check: if lava accidentally landed at foot level (y=py_l), immediately re-scoop it!
+            for sx, sy, sz in ((pit['x'], py_l, pit['z']), (px_l, py_l, pz_l)):
+                ok_sp, sp_res, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': sx, 'y': sy, 'z': sz}}, record_step=False)
+                sp_name = str((sp_res or {}).get('name') or '') if (ok_sp and isinstance(sp_res, dict)) else ''
+                if sp_name in ('lava', 'flowing_lava'):
+                    await self._substep(ctx, 'interact_with_item', {'position': {'x': sx, 'y': sy, 'z': sz}, 'item': 'bucket'})
+                    await self._refresh_obs(ctx)
+                    if int(ctx.inventory().get('lava_bucket', 0)) > 0:
+                        return False
+        return dumped
 
     async def _recover_cached_water_pit(self, ctx):
         """If an earlier water-cache swap was interrupted, reclaim the cached water first."""
@@ -3944,7 +3965,8 @@ class HybridSkillExecutor:
             pick_refills = 0
             cover_refills = 0
             while _mine_attempt < 5:
-                if (time.monotonic() - smelt_skill_start) >= (SMELT_SKILL_WALL_CAP - 45.0):
+                _elapsed_sm = time.monotonic() - smelt_skill_start
+                if _elapsed_sm >= (SMELT_SKILL_WALL_CAP - 60.0) or (_elapsed_sm >= 180.0 and (raw_iron + ingots) >= 3):
                     break
                 # Wave-40 (P0-5): Ensure >=2 stone_pickaxe BEFORE entering mine_iron when holding cobble+wood,
                 # eliminating 140s mid-cut need_pickaxe aborts (world-03/04) while honoring Wave-32B diamond_pickaxe stick reserve!
@@ -3979,10 +4001,12 @@ class HybridSkillExecutor:
                 need_raw = max(iron_goal, target_ingots - ingots - raw_iron)
                 alt_y_plan = (16, 16, 28, 8, 36)
                 plan_y = alt_y_plan[_mine_attempt % len(alt_y_plan)]
+                _rem_sm = max(30.0, (SMELT_SKILL_WALL_CAP - 55.0) - (time.monotonic() - smelt_skill_start))
+                _dyn_steps = max(24, min(128, int(_rem_sm * 0.75)))
                 m_ok, m_res, _ = await self._substep(ctx, 'mine_iron', {
                     'target_y': min(plan_y, cur_y),
                     'count': min(24, need_raw),
-                    'max_steps': 128,
+                    'max_steps': _dyn_steps,
                     '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-250:],
                 })
                 if isinstance(m_res, dict):
@@ -4880,7 +4904,12 @@ class HybridSkillExecutor:
         if _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots'):
             await self._craft_and_equip_diamond_boots(ctx)
             if _goal_met():
-                return True, {'diamond_boots': True, 'diamond_pickaxe': _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe'), 'already_owned': True}
+                has_dp_now = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe')
+                note_ao = (
+                    'diamond_boots already equipped; call skill_mine_diamond_boots(craft_diamond_pickaxe=true) to get diamond_pickaxe.'
+                    if not has_dp_now else 'diamond_boots and diamond_pickaxe already equipped; call skill_build_nether_portal next.'
+                )
+                return True, {'diamond_boots': True, 'diamond_pickaxe': has_dp_now, 'already_owned': True, 'note': note_ao}
             if want_pick and not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_pickaxe') and int(ctx.inventory().get('diamond', 0)) >= 3:
                 inv_chk = ctx.inventory()
                 if int(inv_chk.get('stick', 0)) < 2 and (_count_matching(inv_chk, PLANK_TYPES) + _count_matching(inv_chk, WOOD_LOGS) * 4) < 2:
@@ -5156,8 +5185,8 @@ class HybridSkillExecutor:
             if _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
                 await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
                 await self._refresh_obs(ctx)
-        if _cover_block_count(ctx.inventory()) < 8 and self._nearest_hostile_dist(ctx) > 6.0 and float(ctx.obs.get('health', 20)) >= 10.0:
-            await self._ensure_cover_blocks(ctx, min_blocks=12)
+        if _cover_block_count(ctx.inventory()) < 16 and self._nearest_hostile_dist(ctx) > 6.0 and float(ctx.obs.get('health', 20)) >= 10.0:
+            await self._ensure_cover_blocks(ctx, min_blocks=20)
             await self._refresh_obs(ctx)
 
         # Opportunistically fill empty bucket with water on surface (Y>=44) BEFORE diving down to Y=-54!
@@ -5269,15 +5298,35 @@ class HybridSkillExecutor:
                 cur_y_seg = float((ctx.obs.get('position') or {}).get('y', 64))
                 nb_names = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])
                 periodic_deep_lava = (cur_y_seg <= -40.0 and seg % 3 == 0 and not self._hot_stuff_done(ctx))
+                periodic_aquifer_water = (
+                    int(ctx.inventory().get('bucket', 0)) > 0
+                    and int(ctx.inventory().get('water_bucket', 0)) <= 0
+                    and cur_y_seg > -45.0
+                    and seg % 2 == 0
+                    and float(ctx.obs.get('health', 20)) >= 14.0
+                    and self._nearest_hostile_dist(ctx) > 8.0
+                )
                 want_sync = (
-                    (int(ctx.inventory().get('bucket', 0)) > 0 and (cur_y_seg > 0.0 or 'lava' in nb_names or 'water' in nb_names or periodic_deep_lava))
+                    (int(ctx.inventory().get('bucket', 0)) > 0 and (cur_y_seg > 0.0 or 'lava' in nb_names or 'water' in nb_names or periodic_deep_lava or periodic_aquifer_water))
                     or (int(ctx.inventory().get('lava_bucket', 0)) > 0 and int(ctx.inventory().get('water_bucket', 0)) <= 0 and ('water' in nb_names or cur_y_seg > 0.0))
                     or (int(ctx.inventory().get('water_bucket', 0)) > 0 and not self._hot_stuff_done(ctx) and ('lava' in nb_names or periodic_deep_lava))
                 )
                 if want_sync:
-                    b_sync = await self._sync_bucket_state(ctx, radius_lava=12, radius_water=20, allow_ice_melt=(cur_y_seg >= 40.0))
+                    _rw_seg = 12 if (cur_y_seg <= 0.0 and periodic_aquifer_water and 'water' not in nb_names) else 20
+                    b_sync = await self._sync_bucket_state(ctx, radius_lava=12, radius_water=_rw_seg, allow_ice_melt=(cur_y_seg >= 40.0))
                     if b_sync.get('hot_stuff'):
                         lava_scooped = True
+            # Wave-41 (W41-3): Track last solid-rock anchor & proactively top up cover blocks BEFORE hitting cov=0 in a cave!
+            _cur_anc = ctx.obs.get('position') or {}
+            if isinstance(_cur_anc, dict) and 'x' in _cur_anc and _cover_block_count(ctx.inventory()) >= 16:
+                self._last_solid_anchor = {
+                    'x': int(math.floor(float(_cur_anc['x']))),
+                    'y': int(math.floor(float(_cur_anc.get('y', 0)))),
+                    'z': int(math.floor(float(_cur_anc['z']))),
+                }
+            elif _cover_block_count(ctx.inventory()) < 12 and self._nearest_hostile_dist(ctx) > 6.5 and float(ctx.obs.get('health', 20)) >= 12.0:
+                await self._ensure_cover_blocks(ctx, min_blocks=20)
+                await self._refresh_obs(ctx)
             if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), DIAMOND_PICKAXES):
                 if int(ctx.inventory().get('iron_ingot', 0)) < 3 and int(ctx.inventory().get('raw_iron', 0)) >= 3:
                     await self._run_smelt_iron_gear(ctx, {'target_ingots': 3})
@@ -5662,6 +5711,49 @@ class HybridSkillExecutor:
                                             break
                                     if relocated_cave:
                                         break
+                                # Wave-41 (W41-3): If still stuck (e.g. cov=0 on cavern bridge tip in w01/w03!), try:
+                                # (A) Carve 2-3 blocks directly into ANY solid rock wall (0 building blocks required, yields +4..6 cobble!)
+                                # (B) Backtrack along our own tunnel to _last_solid_anchor so we leave the bridge tip!
+                                if not relocated_cave:
+                                    fx_r, fy_r, fz_r = int(math.floor(cx0)), int(math.floor(cy0)), int(math.floor(cz0))
+                                    solid_rock_r = {'stone', 'deepslate', 'cobblestone', 'cobbled_deepslate', 'tuff', 'andesite', 'diorite', 'granite', 'dirt'}
+                                    haz_r = {'water', 'flowing_water', 'lava', 'flowing_lava'}
+                                    inv_r = ctx.inventory()
+                                    pick_r = next((p for p in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'wooden_pickaxe') if int(inv_r.get(p, 0)) > 0), None)
+                                    if pick_r:
+                                        for dname_r, (dx_r, dz_r) in (('north', (0, -1)), ('east', (1, 0)), ('south', (0, 1)), ('west', (-1, 0))):
+                                            ok_f0, r_f0, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': fx_r + dx_r, 'y': fy_r, 'z': fz_r + dz_r}}, record_step=False)
+                                            ok_f1, r_f1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': fx_r + dx_r, 'y': fy_r + 1, 'z': fz_r + dz_r}}, record_step=False)
+                                            ok_fl, r_fl, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': fx_r + dx_r, 'y': fy_r - 1, 'z': fz_r + dz_r}}, record_step=False)
+                                            n_f0 = str((r_f0 or {}).get('name', '')) if (ok_f0 and isinstance(r_f0, dict)) else ''
+                                            n_f1 = str((r_f1 or {}).get('name', '')) if (ok_f1 and isinstance(r_f1, dict)) else ''
+                                            n_fl = str((r_fl or {}).get('name', '')) if (ok_fl and isinstance(r_fl, dict)) else ''
+                                            if n_f0 in solid_rock_r and n_f1 in solid_rock_r and n_fl in solid_rock_r:
+                                                # Check 2 steps ahead isn't liquid
+                                                ok_a2, r_a2, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': fx_r + 2 * dx_r, 'y': fy_r, 'z': fz_r + 2 * dz_r}}, record_step=False)
+                                                if ok_a2 and isinstance(r_a2, dict) and str(r_a2.get('name', '')) in haz_r:
+                                                    continue
+                                                d0_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': fx_r + dx_r, 'y': fy_r + 1, 'z': fz_r + dz_r}, 'collect': True, 'tool': pick_r}, record_step=False)
+                                                d1_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': fx_r + dx_r, 'y': fy_r, 'z': fz_r + dz_r}, 'collect': True, 'tool': pick_r}, record_step=False)
+                                                if d0_ok and d1_ok:
+                                                    await self._substep(ctx, 'navigate_1321', {'position': {'x': fx_r + dx_r, 'y': fy_r, 'z': fz_r + dz_r}, 'range': 0.8, 'allow_partial': True, 'timeout': 3000}, record_step=False)
+                                                    await self._refresh_obs(ctx)
+                                                    cur_dir = dname_r
+                                                    self._diamond_heading_idx = headings.index(dname_r)
+                                                    relocated_cave = True
+                                                    break
+                                if not relocated_cave:
+                                    anc = getattr(self, '_last_solid_anchor', None)
+                                    if isinstance(anc, dict) and {'x', 'y', 'z'} <= set(anc):
+                                        d_anc = _dist3d(cur2, anc)
+                                        if 2.5 <= d_anc <= 28.0:
+                                            await self._substep(ctx, 'navigate_1321', {'position': anc, 'range': 1.5, 'allow_partial': True, 'timeout': 5000}, record_step=False)
+                                            await self._refresh_obs(ctx)
+                                            p_anc = ctx.obs.get('position') or cur2
+                                            if _dist3d(p_anc, cur2) >= 2.0:
+                                                self._diamond_heading_idx = (headings.index(cur_dir) + 1) % len(headings)
+                                                cur_dir = headings[self._diamond_heading_idx]
+                                                relocated_cave = True
                                 if not relocated_cave:
                                     cur_st_k = (int(math.floor(cx0)) // 3, int(math.floor(cy0)) // 3, int(math.floor(cz0)) // 3)
                                     if cur_st_k == stagnant_cell_key:
@@ -5670,10 +5762,35 @@ class HybridSkillExecutor:
                                         stagnant_cell_key = cur_st_k
                                         stagnant_cell_streak = 1
                                     if stagnant_cell_streak >= 2:
-                                        stop_reason = code or 'stagnant_descent'
-                                        break
+                                        # Cross-call deadlock breaker: if repeated across >=2 skill calls at the same spot,
+                                        # force upward escape (up to 8 blocks) & rotate heading so we NEVER loop 25x in one spot!
+                                        prev_k = getattr(self, '_diamond_stagnant_last_key', None)
+                                        prev_n = int(getattr(self, '_diamond_stagnant_skill_streak', 0))
+                                        if prev_k == cur_st_k:
+                                            prev_n += 1
+                                        else:
+                                            prev_n = 1
+                                        self._diamond_stagnant_last_key = cur_st_k
+                                        self._diamond_stagnant_skill_streak = prev_n
+                                        if prev_n >= 2 and cy0 < 40.0:
+                                            from .nether_portal import NetherPortalBuilder
+                                            climber_esc = NetherPortalBuilder(self, ctx)
+                                            for h_esc_i in range(4):
+                                                d_esc = headings[(headings.index(cur_dir) + h_esc_i + prev_n) % len(headings)]
+                                                up_n = await climber_esc._ascend_staircase_steps(d_esc, steps=8)
+                                                await self._refresh_obs(ctx)
+                                                if up_n >= 3:
+                                                    self._diamond_heading_idx = (headings.index(d_esc) + 1) % len(headings)
+                                                    cur_dir = headings[self._diamond_heading_idx]
+                                                    self._diamond_stagnant_skill_streak = 0
+                                                    relocated_cave = True
+                                                    break
+                                        if not relocated_cave:
+                                            stop_reason = code or 'stagnant_descent'
+                                            break
                                 else:
                                     stagnant_cell_streak = 0
+                                    self._diamond_stagnant_skill_streak = 0
                         continue
                     stop_reason = code
                     break

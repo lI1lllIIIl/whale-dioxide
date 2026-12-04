@@ -1053,9 +1053,10 @@ class NetherPortalBuilder:
                     if not isinstance(ep, dict) or _dist3(cur_w, ep) > 4.8:
                         continue
                     wx, wy, wz = int(ep['x']), int(ep['y']), int(ep['z'])
-                    # Wave-40 (P0-4B): Skip already-blacklisted water coords AND high ceiling water (wy > py+2)
-                    # so we NEVER spam interact_with_item 35x on unreachable ceiling water (fixes world-01 322s loop!).
-                    if wy > py_w + 2 or ('water', wx, wy, wz) in unreach_w:
+                    # Wave-40/41: Skip blacklisted water coords & unreachable ceiling water (allow wy<=py+3 if dist<=4.5,
+                    # catching world-04 Portal #1 [108,16,-113] dist=3.1 while still blacklisting on 1st miss!).
+                    max_wy_ok = py_w + (3 if _dist3(cur_w, ep) <= 4.5 else 2)
+                    if wy > max_wy_ok or ('water', wx, wy, wz) in unreach_w:
                         continue
                     tried_fw += 1
                     mx = px_w + (1 if wx > px_w else (-1 if wx < px_w else 0))
@@ -1838,6 +1839,89 @@ class NetherPortalBuilder:
                 return carveable_wall_bank
         return carveable_open_stand or carveable_wall_bank or carveable_capped_bank
 
+    async def _clear_path_and_pickup_obsidian(self, target_obsidian: int, *, max_dist: float = 6.0) -> int:
+        """Wave-41 (W41-1A): Sweep obsidian drops AND clear 1-2 safe headroom rocks if path_not_found blocks
+        walking to obsidian sitting on dry rock right in front of a 2-high tunnel (fixes world-04 leaving 12 obsidian 1.8m away!)."""
+        before_tot = int(self.ctx.inventory().get('obsidian', 0))
+        if before_tot >= target_obsidian:
+            return 0
+        if hasattr(self.ex, '_pickup_valuable_drops'):
+            await self.ex._pickup_valuable_drops(self.ctx, max_dist=max_dist, targets=frozenset(('obsidian',)))
+            await self.ex._refresh_obs(self.ctx)
+        if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
+            return max(0, int(self.ctx.inventory().get('obsidian', 0)) - before_tot)
+        # Inspect remaining obsidian drops on dry ground within max_dist
+        cur_p = self.ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+        fx = int(math.floor(float(cur_p.get('x', 0))))
+        fy = int(math.floor(float(cur_p.get('y', 0))))
+        fz = int(math.floor(float(cur_p.get('z', 0))))
+        obs_drops = []
+        for e in (self.ctx.obs.get('nearby_entities') or []):
+            if not isinstance(e, dict):
+                continue
+            raw_it = str(e.get('item') or e.get('item_name') or '').removeprefix('minecraft:').lower()
+            if not (raw_it == 'obsidian' or raw_it.startswith('obsidianx')):
+                continue
+            ep = e.get('position') or e.get('pos')
+            if isinstance(ep, (list, tuple)) and len(ep) == 3:
+                ep = {'x': ep[0], 'y': ep[1], 'z': ep[2]}
+            if not isinstance(ep, dict) or 'x' not in ep:
+                continue
+            d3 = _dist3(cur_p, ep)
+            if d3 <= max_dist:
+                obs_drops.append((d3, int(math.floor(float(ep['x']))), int(math.floor(float(ep['y']))), int(math.floor(float(ep['z'])))))
+        obs_drops.sort(key=lambda t: t[0])
+        clearable_rock = {
+            'stone', 'granite', 'diorite', 'andesite', 'deepslate', 'tuff',
+            'cobblestone', 'cobbled_deepslate', 'dirt', 'gravel', 'netherrack', 'calcite', 'dripstone_block',
+        }
+        for _, tx, ty, tz in obs_drops[:3]:
+            if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
+                break
+            if ty < fy - 2 or ty > fy + 1:
+                continue
+            floor_b = await self._inspect((tx, ty - 1, tz))
+            if floor_b in ('lava', 'flowing_lava', 'air', 'cave_air', 'void_air'):
+                continue
+            # Clear up to 2 safe headroom/lip rock blocks along the straight horizontal line (NEVER floor y-1!)
+            dx_t, dz_t = tx - fx, tz - fz
+            step_x = 1 if dx_t > 0 else (-1 if dx_t < 0 else 0)
+            step_z = 1 if dz_t > 0 else (-1 if dz_t < 0 else 0)
+            cand_cells = []
+            for mult in (1, 2):
+                cx_c = fx + step_x * mult if abs(dx_t) >= mult else tx
+                cz_c = fz + step_z * mult if abs(dz_t) >= mult else tz
+                for ch in (fy + 1, fy, ty + 1, ty):
+                    if ch >= fy and (cx_c, ch, cz_c) not in cand_cells:
+                        cand_cells.append((cx_c, ch, cz_c))
+            cleared_any = False
+            cleared_n = 0
+            for cell in cand_cells:
+                if cleared_n >= 3:
+                    break
+                cname = await self._inspect(cell)
+                if cname in clearable_rock and await self._is_safe_to_dig(cell):
+                    d_ok, _, _ = await self.ex._substep(
+                        self.ctx, 'dig_block',
+                        self._with_dig_tool({'position': _pt(*cell), 'collect': False}, cname),
+                        record_step=False,
+                    )
+                    if d_ok:
+                        cleared_any = True
+                        cleared_n += 1
+            if cleared_any:
+                await self.ex._refresh_obs(self.ctx)
+                await self.ex._substep(
+                    self.ctx, 'navigate_1321',
+                    {'position': _pt(tx, ty, tz), 'range': 1.1, 'allow_partial': True, 'timeout': 3000},
+                    record_step=False,
+                )
+                await self.ex._refresh_obs(self.ctx)
+                if hasattr(self.ex, '_pickup_valuable_drops'):
+                    await self.ex._pickup_valuable_drops(self.ctx, max_dist=max_dist, targets=frozenset(('obsidian',)))
+                    await self.ex._refresh_obs(self.ctx)
+        return max(0, int(self.ctx.inventory().get('obsidian', 0)) - before_tot)
+
     async def _mine_safe_obsidian_nearby(
         self,
         target_obsidian: int,
@@ -1852,6 +1936,7 @@ class NetherPortalBuilder:
         mined = 0
         pending_drops: list[tuple[int, int, int]] = []
         tried: set[tuple[int, int, int]] = set()
+        dry_zero_gain_streak = 0
         for _ in range(24):
             counted_pending = len(pending_drops) if active_water_pos is not None else 0
             if int(self.ctx.inventory().get('obsidian', 0)) + counted_pending >= target_obsidian:
@@ -1949,23 +2034,25 @@ class NetherPortalBuilder:
                 gained_now = max(0, after_cnt - before_cnt)
                 if d_ok or gained_now > 0:
                     mined += gained_now
-                    if defer_collect and d_ok and gained_now == 0:
+                    if gained_now > 0:
+                        dry_zero_gain_streak = 0
+                    elif active_water_pos is None and d_ok:
                         pending_drops.append(opos)
-                        if active_water_pos is None and len(pending_drops) >= 3 and hasattr(self.ex, '_pickup_valuable_drops'):
-                            b_sw = int(self.ctx.inventory().get('obsidian', 0))
-                            await self.ex._pickup_valuable_drops(self.ctx, max_dist=5.5, targets=frozenset(('obsidian',)))
-                            await self.ex._refresh_obs(self.ctx)
-                            mined += max(0, int(self.ctx.inventory().get('obsidian', 0)) - b_sw)
+                        dry_zero_gain_streak += 1
+                        if len(pending_drops) >= 2:
+                            got_sw = await self._clear_path_and_pickup_obsidian(target_obsidian, max_dist=6.0)
+                            mined += got_sw
+                            if got_sw > 0:
+                                dry_zero_gain_streak = 0
                             pending_drops.clear()
+                    elif defer_collect and d_ok:
+                        pending_drops.append(opos)
                     progressed = True
                     break
-            if not progressed:
+            if not progressed or (active_water_pos is None and dry_zero_gain_streak >= 4):
                 break
-        if active_water_pos is None and int(self.ctx.inventory().get('obsidian', 0)) < target_obsidian and hasattr(self.ex, '_pickup_valuable_drops'):
-            b_end = int(self.ctx.inventory().get('obsidian', 0))
-            await self.ex._pickup_valuable_drops(self.ctx, max_dist=6.0, targets=frozenset(('obsidian',)))
-            await self.ex._refresh_obs(self.ctx)
-            mined += max(0, int(self.ctx.inventory().get('obsidian', 0)) - b_end)
+        if active_water_pos is None and int(self.ctx.inventory().get('obsidian', 0)) < target_obsidian:
+            mined += await self._clear_path_and_pickup_obsidian(target_obsidian, max_dist=6.0)
         self._last_pending_obsidian = pending_drops
         return mined
 
@@ -2388,13 +2475,45 @@ class NetherPortalBuilder:
                             recovered = True
                             break
                     elif attempt == 1:
-                        for alt in reclaim_targets[1:]:
-                            if (await self._inspect(alt)) == 'water':
-                                await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*alt), 'item': 'bucket'})
+                        # Wave-41 (W41-1B): Query level=0 water sources FIRST so we NEVER click 5 flowing water
+                        # cells while getting swept into lava (fixes world-04 [3155..3171] death!).
+                        if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged') or _dist3(self.ctx.obs.get('position') or _pt(*pour_anchor), pour_anchor) > 3.2:
+                            await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*pour_anchor), 'range': 1.0, 'timeout': 4000}, record_step=False)
+                            await self.ex._refresh_obs(self.ctx)
+                        ok_s1, found_s1, _ = await self.ex._substep(
+                            self.ctx, 'find_blocks',
+                            {'block': 'water', 'radius': 6, 'limit': 12, 'properties': {'level': 0}},
+                            record_step=False,
+                        )
+                        src_pts_1 = []
+                        if ok_s1 and isinstance(found_s1, list):
+                            for w_e in found_s1:
+                                wp = w_e.get('position') if isinstance(w_e, dict) else None
+                                wlvl = (w_e.get('properties') or {}).get('level') if isinstance(w_e, dict) else None
+                                if isinstance(wp, dict) and (wlvl is None or str(wlvl) == '0'):
+                                    wt = (int(wp['x']), int(wp['y']), int(wp['z']))
+                                    if _dist3(self.ctx.obs.get('position') or _pt(*pour_anchor), wt) <= 4.3:
+                                        src_pts_1.append((_dist3(_pt(*pour_anchor), wt), wt))
+                            src_pts_1.sort(key=lambda t: t[0])
+                        for _, alt in src_pts_1[:3]:
+                            if _dist3(self.ctx.obs.get('position') or _pt(*pour_anchor), pour_anchor) > 3.5:
+                                await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*pour_anchor), 'range': 1.0, 'timeout': 3000}, record_step=False)
                                 await self.ex._refresh_obs(self.ctx)
-                                if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
-                                    recovered = True
-                                    break
+                                break
+                            await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*alt), 'item': 'bucket'})
+                            await self.ex._refresh_obs(self.ctx)
+                            if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                                recovered = True
+                                break
+                        if not recovered and not src_pts_1:
+                            # Fallback only if find_blocks returned empty (e.g. unit-test mock without find_blocks): try up to 2 immediate vertical neighbors
+                            for alt in ((pour[0], pour[1] + 1, pour[2]), (pour[0], pour[1] - 1, pour[2])):
+                                if (await self._inspect(alt)) == 'water':
+                                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(*alt), 'item': 'bucket'})
+                                    await self.ex._refresh_obs(self.ctx)
+                                    if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                                        recovered = True
+                                        break
                         if recovered:
                             break
                     else:
@@ -2439,8 +2558,7 @@ class NetherPortalBuilder:
             if hasattr(self.ex, '_drop_junk_if_full'):
                 await self.ex._drop_junk_if_full(self.ctx, min_empty_slots=5, max_drops=8)
             before_sweep = int(self.ctx.inventory().get('obsidian', 0))
-            await self.ex._pickup_valuable_drops(self.ctx, max_dist=6.5, targets=frozenset(('obsidian',)))
-            await self.ex._refresh_obs(self.ctx)
+            await self._clear_path_and_pickup_obsidian(target_obsidian, max_dist=6.5)
             if int(self.ctx.inventory().get('obsidian', 0)) < target_obsidian:
                 min_safe_sweep_y = max(pour_anchor[1] - 1, lava_pos[1])
                 for dpos in getattr(self, '_last_pending_obsidian', ()):
