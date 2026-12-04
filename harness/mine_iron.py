@@ -65,6 +65,7 @@ async def mine_iron(game, args):
     bypass_streak = 0
     pickups = []
     unreachable_ores = set()
+    blocked_exposed_dirs = {}
 
     def progress():
         out = {
@@ -145,6 +146,12 @@ async def mine_iron(game, args):
                         sides = SIDE_HEADINGS[direction]
                         cut_dir = sides[(level_segments // 4) % 2]
                 n = min(4, budget - steps, pos[1] - target if descent else 4)
+            blocked_here = blocked_exposed_dirs.get(pos)
+            if blocked_here and cut_dir in blocked_here:
+                alt_dir = next((h for h in ('north', 'east', 'south', 'west') if h not in blocked_here), None)
+                if alt_dir is None:
+                    raise HarnessError('route_blocked', f'All four headings at {pos} have liquid-backed or unreachable iron.')
+                cut_dir = alt_dir
             used_descent = descent
             try:
                 if use_avoid:
@@ -196,7 +203,28 @@ async def mine_iron(game, args):
             pos = landed
             if r.get('stopped') == 'iron_exposed':
                 next_step = tuple(coords(r['protected_landing']))
-                if await mine_at(game, coords(r['ore_position']), r['ore'], pos, pickups, protected_landing=next_step):
+                ore_pt = tuple(coords(r['ore_position']))
+                try:
+                    stepped_in = await mine_at(game, ore_pt, r['ore'], pos, pickups, protected_landing=next_step)
+                except TransportError:
+                    raise
+                except HarnessError as error:
+                    if (
+                        error.code
+                        not in ('liquid_at_cut', 'out_of_reach', 'path_not_found', 'nothing_to_dig', 'unsafe_route')
+                        or getattr(error, 'details', {}).get('dug')
+                        or await feet(game) != pos
+                    ):
+                        raise
+                    # Wave-42 (W42-1A): Water/lava-backed exposed iron (e.g. w04 [70, 4, 8]) must NOT abort mine_iron!
+                    # Blacklist this ore + heading at pos and rotate to a dry solid heading instead.
+                    unreachable_ores.add(ore_pt)
+                    avoid_cells.add(next_step)
+                    bset = blocked_exposed_dirs.setdefault(pos, set())
+                    bset.add(direction)
+                    direction = next((h for h in ('north', 'east', 'south', 'west') if h not in bset), SIDE_HEADINGS[direction][0])
+                    continue
+                if stepped_in:
                     steps += 1
                     pos = next_step
                     avoid_cells.add(pos)

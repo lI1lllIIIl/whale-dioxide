@@ -2873,6 +2873,83 @@ class HybridSkillExecutor:
             'nearest_hostile_dist': round(nearest_after, 2) if nearest_after is not None else None,
         }
 
+
+    async def _climb_out_of_pit_with_blocks(self, ctx, target_y: float = 64.0, max_steps: int = 10) -> int:
+        """Wave-42 (W42-3B): Escape a shallow pit/riverbed/cave (Y<63) even with 0 pickaxes using carried dirt/cobble!
+        Builds a safe 1-block-per-step staircase (clearing only air or hand-diggable soft blocks overhead) up to target_y."""
+        passable = {'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'short_grass', 'tall_grass', 'fern', 'seagrass', 'tall_seagrass', 'dead_bush', 'snow'}
+        soft_dig = {'dirt', 'grass_block', 'sand', 'gravel', 'clay', 'mud', 'snow_block', 'oak_leaves', 'birch_leaves', 'spruce_leaves', 'dark_oak_leaves', 'acacia_leaves', 'jungle_leaves', 'mangrove_leaves', 'cherry_leaves'}
+        scaffold_order = ('dirt', 'cobblestone', 'cobbled_deepslate', 'gravel', 'sand', 'stone', 'deepslate', 'netherrack')
+        cardinals = (('north', 0, -1, 'north'), ('east', 1, 0, 'east'), ('south', 0, 1, 'south'), ('west', -1, 0, 'west'))
+        climbed = 0
+        for _ in range(max_steps):
+            cur = ctx.obs.get('position') or {}
+            if 'y' not in cur or float(cur.get('y', 64)) >= target_y:
+                break
+            if self._nearest_hostile_dist(ctx) <= 7.0 or bool(ctx.obs.get('submerged')):
+                break
+            inv = ctx.inventory()
+            scaf = next((m for m in scaffold_order if int(inv.get(m, 0)) > 0), None)
+            if not scaf:
+                break
+            fx, fy, fz = int(math.floor(float(cur['x']))), int(math.floor(float(cur['y']))), int(math.floor(float(cur['z'])))
+            ok_ov, res_ov, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': fx, 'y': fy + 2, 'z': fz}}, record_step=False)
+            ov_name = str((res_ov or {}).get('name', '')) if (ok_ov and isinstance(res_ov, dict)) else ''
+            if ov_name not in passable and ov_name not in soft_dig:
+                break
+            if ov_name in soft_dig:
+                d_ov, _, _ = await self._substep(ctx, 'dig_block', {'position': {'x': fx, 'y': fy + 2, 'z': fz}, 'collect': False}, record_step=False)
+                if not d_ov:
+                    break
+            stepped = False
+            for _, dx, dz, side_face in cardinals:
+                nx, ny, nz = fx + dx, fy + 1, fz + dz
+                ok_h, r_h, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx, 'y': ny + 1, 'z': nz}}, record_step=False)
+                ok_f, r_f, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx, 'y': ny, 'z': nz}}, record_step=False)
+                ok_b, r_b, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx, 'y': fy, 'z': nz}}, record_step=False)
+                nh = str((r_h or {}).get('name', '')) if (ok_h and isinstance(r_h, dict)) else ''
+                nf = str((r_f or {}).get('name', '')) if (ok_f and isinstance(r_f, dict)) else ''
+                nb = str((r_b or {}).get('name', '')) if (ok_b and isinstance(r_b, dict)) else ''
+                if nh not in passable and nh not in soft_dig:
+                    continue
+                if nf not in passable and nf not in soft_dig:
+                    continue
+                if nh in soft_dig:
+                    await self._substep(ctx, 'dig_block', {'position': {'x': nx, 'y': ny + 1, 'z': nz}, 'collect': False}, record_step=False)
+                if nf in soft_dig:
+                    await self._substep(ctx, 'dig_block', {'position': {'x': nx, 'y': ny, 'z': nz}, 'collect': False}, record_step=False)
+                if nb in passable:
+                    ok_u, r_u, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx, 'y': fy - 1, 'z': nz}}, record_step=False)
+                    nu = str((r_u or {}).get('name', '')) if (ok_u and isinstance(r_u, dict)) else ''
+                    if nu and nu not in passable:
+                        p_ok, _, _ = await self._substep(ctx, 'place_block', {
+                            'item': scaf, 'reference_position': {'x': nx, 'y': fy - 1, 'z': nz}, 'face': 'up',
+                        }, record_step=False)
+                    else:
+                        # Bridge (nx, fy-1, nz) from solid floor (fx, fy-1, fz) first, then stack (nx, fy, nz) on top!
+                        p_br, _, _ = await self._substep(ctx, 'place_block', {
+                            'item': scaf, 'reference_position': {'x': fx, 'y': fy - 1, 'z': fz}, 'face': side_face,
+                        }, record_step=False)
+                        if not p_br:
+                            continue
+                        p_ok, _, _ = await self._substep(ctx, 'place_block', {
+                            'item': scaf, 'reference_position': {'x': nx, 'y': fy - 1, 'z': nz}, 'face': 'up',
+                        }, record_step=False)
+                    if not p_ok:
+                        continue
+                m_ok, _, _ = await self._substep(ctx, 'navigate_1321', {
+                    'position': {'x': nx, 'y': ny, 'z': nz}, 'range': 0.8, 'timeout': 4000, 'allow_partial': False,
+                }, record_step=False)
+                await self._refresh_obs(ctx)
+                after = ctx.obs.get('position') or cur
+                if m_ok and float(after.get('y', fy)) >= fy + 0.8:
+                    climbed += 1
+                    stepped = True
+                    break
+            if not stepped:
+                break
+        return climbed
+
     async def _run_gather_wood_and_tools(self, ctx, args):
         req_logs = int(args.get('target_logs', 11))
         # Wave-39C: Stock full progression wood upfront (>=11 logs / 44 plank-equiv: wooden+stone+iron+diamond sticks,
@@ -3128,10 +3205,11 @@ class HybridSkillExecutor:
                                         'allow_partial': True, 'timeout': 8000, 'allow_water': True,
                                     }, record_step=False)
                                     await self._refresh_obs(ctx)
-                        elif trap == 'basin_climb_out':
-                            # Wave-36C (world-03 bare-handed stone cliff + deep water): swim around water edge during daytime when bare-handed!
+                        elif trap == 'basin_climb_out' or ey < 63.0:
+                            # Wave-36C + Wave-42 (W42-3B): Escape shallow basin/pit/riverbed (e.g. w02 Y=55 with 87 dirt & 0 pickaxe)!
                             has_pick_bc = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
                             can_swim_bc = (not self._is_dangerous_surface_night(ctx)) and float(ctx.obs.get('health', 20)) >= 14.0
+                            escaped_bc = False
                             if not has_pick_bc and can_swim_bc and ('water' in nearby or 'flowing_water' in nearby):
                                 swim_wp = explorer.propose_waypoint(ex, ez, step=24)
                                 await self._substep(ctx, 'navigate_1321', {
@@ -3139,9 +3217,19 @@ class HybridSkillExecutor:
                                     'allow_partial': True, 'timeout': 9000, 'allow_water': True,
                                 }, record_step=False)
                                 await self._refresh_obs(ctx)
-                            else:
-                                from .nether_portal import NetherPortalBuilder
-                                await NetherPortalBuilder(self, ctx)._ascend_staircase_steps(explorer.current_cardinal(), steps=6)
+                                p_bc = ctx.obs.get('position') or end_p
+                                escaped_bc = (float(p_bc.get('y', ey)) >= 63.0 or math.hypot(float(p_bc.get('x', ex)) - ex, float(p_bc.get('z', ez)) - ez) >= 4.0)
+                            if not escaped_bc and has_pick_bc:
+                                from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
+                                cl_bc = NetherPortalBuilder(self, ctx)
+                                for h_bc in (explorer.current_cardinal(), *[h for h in CARDINAL_HEADINGS if h != explorer.current_cardinal()]):
+                                    up_bc = await cl_bc._ascend_staircase_steps(h_bc, steps=max(6, min(12, int(66.0 - ey))))
+                                    await self._refresh_obs(ctx)
+                                    if up_bc >= 2:
+                                        escaped_bc = True
+                                        break
+                            if not escaped_bc and float((ctx.obs.get('position') or end_p).get('y', ey)) < 63.0:
+                                await self._climb_out_of_pit_with_blocks(ctx, target_y=64.0, max_steps=min(12, max(4, int(66.0 - ey))))
                                 await self._refresh_obs(ctx)
                         elif trap == 'island_swim':
                             # Tiny island surrounded by water: commit to daytime swimming across water along locked heading (with oxygen guard)!
@@ -4090,12 +4178,12 @@ class HybridSkillExecutor:
                     if await self._step_into_solid_rock_fallback(ctx, max_steps=7):
                         _mine_attempt += 1
                         continue
-                if code in ('route_blocked', 'unsafe_route', 'place_failed') and raw_iron + ingots < reloc_min_iron:
+                if code in ('route_blocked', 'unsafe_route', 'place_failed', 'liquid_at_cut', 'blocked_cut', 'unsupported_floor', 'unsupported_landing', 'open_passage') and raw_iron + ingots < reloc_min_iron:
                     await self._escape_water_to_dry_ground(ctx)
                     blocked_landings.append((float(cur.get('x', 0)), float(cur.get('z', 0))))
                     moved = False
                     # Surface/mountain relocation (w01 riverbank unsafe_route + w07 Y=135 mountain peak route_blocked!):
-                    if code in ('unsafe_route', 'route_blocked') and cur_y >= 48:
+                    if code in ('unsafe_route', 'route_blocked', 'liquid_at_cut', 'unsupported_landing') and cur_y >= 48:
                         dry_blocks = ('stone', 'grass_block', 'dirt', 'snow_block', 'gravel') if cur_y >= 85 else ('grass_block', 'stone', 'dirt')
                         for dry_blk in dry_blocks:
                             f_ok, dry_cands, _ = await self._substep(ctx, 'find_blocks', {'block': dry_blk, 'radius': 32, 'limit': 24}, record_step=False)
@@ -5586,7 +5674,7 @@ class HybridSkillExecutor:
                 if code in (
                     'route_blocked', 'stagnant_descent', 'unsafe_route', 'place_failed',
                     'path_not_found', 'timeout', 'liquid_at_cut', 'blocked_cut',
-                    'unsupported_floor', 'open_passage',
+                    'unsupported_floor', 'unsupported_landing', 'open_passage',
                 ):
                     consecutive_blocked += 1
                     cur_dir = headings[(headings.index(cur_dir) + 1) % len(headings)]

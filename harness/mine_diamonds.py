@@ -66,6 +66,7 @@ async def mine_diamonds_step(game, args):
     steps = 0
     pickups = []
     unreachable_ores = set()
+    blocked_exposed_dirs = {}
     pos = await feet(game)
     avoid_cells.add(pos)
     bypass_streak = 0
@@ -142,6 +143,12 @@ async def mine_diamonds_step(game, args):
                 n = min(4, budget - steps, pos[1] - target_y if descending else 4)
             if n <= 0:
                 break
+            blocked_here = blocked_exposed_dirs.get(pos)
+            if blocked_here and active_dir in blocked_here:
+                alt_dir = next((h for h in ('north', 'east', 'south', 'west') if h not in blocked_here), None)
+                if alt_dir is None:
+                    raise HarnessError('route_blocked', f'All four headings at {pos} have liquid-backed or unreachable diamond ore.')
+                active_dir = alt_dir
             pos_before = pos
             used_descent = descending
             try:
@@ -202,10 +209,29 @@ async def mine_diamonds_step(game, args):
                 raise HarnessError('stagnant_descent', f'Zero net displacement after cut at {landed}.')
             if receipt.get('stopped') == 'ore_exposed':
                 next_step = tuple(coords(receipt['protected_landing']))
-                if await mine_ore_at(
-                    game, coords(receipt['ore_position']), receipt['ore'], 'diamond',
-                    pos, pickups, require_diamond_pick=True, protected_landing=next_step,
-                ):
+                ore_pt = tuple(coords(receipt['ore_position']))
+                try:
+                    stepped_in = await mine_ore_at(
+                        game, ore_pt, receipt['ore'], 'diamond',
+                        pos, pickups, require_diamond_pick=True, protected_landing=next_step,
+                    )
+                except TransportError:
+                    raise
+                except HarnessError as error:
+                    if (
+                        error.code
+                        not in ('liquid_at_cut', 'out_of_reach', 'path_not_found', 'nothing_to_dig', 'unsafe_route')
+                        or getattr(error, 'details', {}).get('dug')
+                        or await feet(game) != pos
+                    ):
+                        raise
+                    unreachable_ores.add(ore_pt)
+                    avoid_cells.add(next_step)
+                    bset = blocked_exposed_dirs.setdefault(pos, set())
+                    bset.add(active_dir)
+                    active_dir = next((h for h in ('north', 'east', 'south', 'west') if h not in bset), active_dir)
+                    continue
+                if stepped_in:
                     steps += 1
                     pos = next_step
             elif receipt.get('steps_completed', 0) == 0:

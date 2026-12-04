@@ -109,10 +109,20 @@ async def cover_opening(game, x, y, z, direction, descending, column):
             if not any(b in AIR for b in side_heads):
                 return
     stock = inventory_counts(await game._request('GET', '/inventory'))
-    # Wave-41 (W41-3): Before stepping out over an open-air cavern (column[y-1] in AIR), require >=8 cover blocks
-    # so cover_opening NEVER burns our final blocks mid-air and strands the bot on a bridge tip with cov=0 (w01/w03)!
-    if column[y - 1] in AIR and sum(stock.get(m, 0) for m in COVER_MATERIALS) < 8:
-        raise HarnessError('no_building_blocks', 'Low building blocks (<8) before open-air crossing; replenish on solid rock first.')
+    # Wave-42 (W42-2): NEVER bridge out over a deep cavern drop (>=2 air blocks below floor)! Raising unsupported_floor
+    # (in BRANCHABLE) while still on solid rock forces cut_section to turn 90/180 deg back into solid stone walls
+    # (which mine +2..3 cobble/step) instead of stranding the bot on an open-air skybridge tip (w01/w03)!
+    if column[y - 1] in AIR:
+        if await block((x, y - 2, z)) in AIR:
+            raise HarnessError(
+                'unsupported_floor',
+                f'Refusing to bridge across deep cavern drop below {(x, y - 1, z)}; turn into solid rock.',
+            )
+        if sum(stock.get(m, 0) for m in COVER_MATERIALS) < 12:
+            raise HarnessError(
+                'no_building_blocks',
+                'Low building blocks (<12) before open-air crossing; replenish on solid rock first.',
+            )
 
     async def fill(at):
         material = await block(at)
