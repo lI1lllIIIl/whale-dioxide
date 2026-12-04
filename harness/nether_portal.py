@@ -1061,7 +1061,7 @@ class NetherPortalBuilder:
                     tried_fw += 1
                     mx = px_w + (1 if wx > px_w else (-1 if wx < px_w else 0))
                     mz = pz_w + (1 if wz > pz_w else (-1 if wz < pz_w else 0))
-                    for obs_cell in ((mx, wy, mz), (mx, py_w, pz_w), (px_w, py_w, mz)):
+                    for obs_cell in ((mx, py_w + 1, mz), (px_w, py_w + 1, mz), (mx, py_w + 1, pz_w), (px_w, wy, pz_w), (mx, wy, mz), (mx, py_w, pz_w), (px_w, py_w, mz)):
                         if obs_cell == (wx, wy, wz):
                             continue
                         b_nm = await self._inspect(obs_cell)
@@ -1312,11 +1312,17 @@ class NetherPortalBuilder:
                 t_dir = CARDINAL_HEADINGS[tun_idx % 4]
                 ascended_to_aquifer = False
                 ok_uw, found_uw, _ = await self.ex._substep(self.ctx, 'find_blocks', {'block': 'water', 'radius': 64, 'limit': 16, 'properties': {'level': 0}}, record_step=False)
+                unreach_n = getattr(self.ex, '_unreachable_liquid_coords', None)
+                if not isinstance(unreach_n, set):
+                    unreach_n = set()
+                    setattr(self.ex, '_unreachable_liquid_coords', unreach_n)
+                uw_cands = []
                 if ok_uw and isinstance(found_uw, list):
                     cp_u = self.ctx.obs.get('position') or {'x': 0, 'y': cur_y_after, 'z': 0}
                     uw_cands = [
                         e['position'] for e in found_uw
                         if isinstance(e, dict) and isinstance(e.get('position'), dict)
+                        and ('water', int(e['position']['x']), int(e['position']['y']), int(e['position']['z'])) not in unreach_n
                         and abs(float(e['position'].get('y', cur_y_after)) - float(cp_u.get('y', cur_y_after))) <= 14.0
                         and float(e['position'].get('y', 64)) <= 56.0
                     ]
@@ -1399,6 +1405,11 @@ class NetherPortalBuilder:
                             if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                                 await self._relocate_for_descent(last_err_msg='water aquifer direct scoop', attempt=0)
                                 return True
+                            # Wave-43 (W43-2B): Blacklist un-scoopable water cell (e.g. w04 [64,51,93]) and rotate heading!
+                            unreach_n.add(('water', int(wpos['x']), int(wpos['y']), int(wpos['z'])))
+                            if uw_cands:
+                                unreach_n.add(('water', int(uw_cands[0]['x']), int(uw_cands[0]['y']), int(uw_cands[0]['z'])))
+                            tun_idx += 1
                         if await self._rescue_submerged_in_water():
                             await self._relocate_for_descent(last_err_msg='submerged water tunnel rescue', attempt=0)
                             return True

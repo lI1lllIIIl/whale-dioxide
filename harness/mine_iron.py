@@ -78,7 +78,7 @@ async def mine_iron(game, args):
             'direction': direction,
         }
         if use_avoid:
-            out['visited_cells'] = [list(c) for c in sorted(avoid_cells)][-400:]
+            out['visited_cells'] = [list(c) for c in sorted(avoid_cells, key=lambda c: abs(c[0] - pos[0]) + abs(c[1] - pos[1]) + abs(c[2] - pos[2]))[:400]]
         return out
 
     pos = await feet(game)

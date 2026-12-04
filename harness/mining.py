@@ -265,16 +265,26 @@ async def mine_ore_at(game, pos, ore, drop_item, stand, pickups, *, require_diam
             entities = await game._request('GET', '/get_entities')
             items = entities if isinstance(entities, list) else (entities.get('entities') if isinstance(entities, dict) else [])
             for ent in items or ():
-                if not isinstance(ent, dict) or ent.get('type') not in ('item', 'object', 'drop'):
+                if not isinstance(ent, dict) or ent.get('type') not in ('item', 'object', 'drop', 'other'):
                     continue
-                iname = str(ent.get('item') or ent.get('item_name') or ent.get('name') or '').removeprefix('minecraft:')
-                if iname == drop_item and ent.get('id') is not None:
+                iname = str(ent.get('item') or ent.get('item_name') or ent.get('name') or '').removeprefix('minecraft:').lower()
+                dname = str(ent.get('displayName') or '').lower()
+                if (iname == drop_item or drop_item in dname or (iname == 'item' and ent.get('dist', 99) <= 4.5)) and ent.get('id') is not None:
                     before_cnt = inventory_counts(await game._request('GET', '/inventory')).get(drop_item, 0)
                     await game._post('/move_to', entity_id=int(ent['id']), range=0.5, timeout=2500)
                     after_cnt = inventory_counts(await game._request('GET', '/inventory')).get(drop_item, 0)
                     gained = max(0, after_cnt - before_cnt)
                     if gained:
                         break
+            if not gained:
+                # Wave-43 (W43-4B): Most unconfirmed diamond/iron drops sit right inside the dug ore pocket `pos`!
+                # If floor directly below `pos` is solid (not air/lava/water), step briefly onto `pos` to sweep it!
+                below_ore = (await game._post('/get_block', pos=[pos[0], pos[1] - 1, pos[2]])).get('name', '')
+                if below_ore and below_ore not in AIR and below_ore not in ('lava', 'flowing_lava', 'water', 'flowing_water'):
+                    before_cnt = inventory_counts(await game._request('GET', '/inventory')).get(drop_item, 0)
+                    await game._post('/move_to', pos=list(pos), range=0.8, timeout=2000)
+                    after_cnt = inventory_counts(await game._request('GET', '/inventory')).get(drop_item, 0)
+                    gained = max(0, after_cnt - before_cnt)
         except Exception:
             pass
     if not gained:

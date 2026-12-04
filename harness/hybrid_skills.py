@@ -1884,7 +1884,7 @@ class HybridSkillExecutor:
         # Underground & hillside staircase safety (fixes w01 Y=48->11.8 drop, Y=37 cave detour, AND w02 Y=61->49.9 staircase backtrack!):
         # Below sea level Y=63 (unless right beside sea-level water Y>=62 within 8m), never run long 2D XZ pathfinding through hills!
         start_dist = _dist3d(cur, target_pos)
-        if cur_y < 56.0 and ((tgt_y - cur_y) > 1.5 or abs(cur_y - tgt_y) > 2.0 or start_dist > 6.0):
+        if cur_y < 56.0 and ((tgt_y - cur_y) > 1.5 or abs(cur_y - tgt_y) > 2.0 or start_dist > (8.0 if cur_y >= 48.0 else 6.0)):
             return False
         if cur_y < 63.0 and tgt_y < 62.0 and (abs(cur_y - tgt_y) > 2.5 or start_dist > 8.0):
             return False
@@ -1899,7 +1899,7 @@ class HybridSkillExecutor:
             # Wave-28B: If pathfinder walked >=3.5 blocks DOWN a staircase without closing in, abort instead of spiraling to Y=49!
             if float(cur.get('y', cur_y)) <= cur_y - 3.5 and _dist3d(cur, target_pos) >= start_dist - 1.5:
                 return False
-        await self._substep(ctx, 'navigate_1321', {
+        ok_al, res_al, _ = await self._substep(ctx, 'navigate_1321', {
             'position': {'x': int(nav_goal['x']), 'y': int(nav_goal['y']), 'z': int(nav_goal['z'])},
             'range': 1.6 if bank_pos else approach_range, 'allow_partial': True, 'timeout': 3500,
         }, record_step=False)
@@ -1907,6 +1907,28 @@ class HybridSkillExecutor:
         cur2 = ctx.obs.get('position') or cur
         if _dist3d(cur2, target_pos) <= 4.5:
             return True
+        # Wave-43 (W43-2C): When approaching water fails with 'Unsafe route: deep water' (w04 Y=54!), retry once with
+        # allow_water=True (strictly guarded by oxygen>=14, not submerged, no hostile<=8m)
+        _al_code = res_al.get('code') if isinstance(res_al, dict) else None
+        _al_msg = str(res_al.get('message', '') if isinstance(res_al, dict) else '').lower()
+        _oxy_al = ctx.obs.get('oxygen')
+        if (
+            not ok_al
+            and _al_code == 'unsafe_route'
+            and 'water' in _al_msg
+            and not bool(ctx.obs.get('submerged'))
+            and (_oxy_al is None or float(_oxy_al) >= 14.0)
+            and self._nearest_hostile_dist(ctx) > 8.0
+            and _dist3d(cur2, target_pos) <= 14.0
+        ):
+            await self._substep(ctx, 'navigate_1321', {
+                'position': {'x': int(nav_goal['x']), 'y': int(nav_goal['y']), 'z': int(nav_goal['z'])},
+                'range': 3.2, 'allow_partial': True, 'timeout': 4000, 'allow_water': True,
+            }, record_step=False)
+            await self._refresh_obs(ctx)
+            cur2 = ctx.obs.get('position') or cur2
+            if _dist3d(cur2, target_pos) <= 4.5:
+                return True
         # Cliff/hill descent fallback (w01 at Y=76 overlooking Y=62 river): try all 4 directions so cliff-edge air doesn't block digging down into hillside!
         dy_drop = float(cur2.get('y', 64)) - float(target_pos.get('y', 64))
         if dy_drop >= 5.0 and _dist3d(cur2, target_pos) <= 36.0:
@@ -4095,7 +4117,7 @@ class HybridSkillExecutor:
                     'target_y': min(plan_y, cur_y),
                     'count': min(24, need_raw),
                     'max_steps': _dyn_steps,
-                    '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-250:],
+                    '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells, key=lambda c: abs(c[0] - float(cur.get('x', 0))) + abs(c[1] - float(cur.get('y', 16))) + abs(c[2] - float(cur.get('z', 0))))[:250]],
                 })
                 if isinstance(m_res, dict):
                     mining_info = m_res.get('mining') if 'mining' in m_res else m_res
@@ -4595,7 +4617,7 @@ class HybridSkillExecutor:
                     'target_y': min(16, int(math.floor(float(cur_bt.get('y', 16))))),
                     'count': need_b,
                     'max_steps': 40,
-                    '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells)][-250:],
+                    '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells, key=lambda c: abs(c[0] - float(cur_bt.get('x', 0))) + abs(c[1] - float(cur_bt.get('y', 16))) + abs(c[2] - float(cur_bt.get('z', 0))))[:250]],
                 })
                 await self._refresh_obs(ctx)
             need_smelt_b = max(0, 3 - int(ctx.inventory().get('iron_ingot', 0)))
@@ -5143,16 +5165,20 @@ class HybridSkillExecutor:
                             return False
                         return not self._is_dangerous_surface_night(ctx)
 
+                    await self._safe_auto_eat(ctx)
+                    # Wave-43 (W43-1B): Respect Wave-5 daylight-only climb contract, while fixing world-01's hp=10.7 (<12.0)
+                    # 36-minute deadlock by auto-eating first and allowing safe daylight climb at hp>=8.0 with no hostiles!
                     if (
                         not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots')
                         and _is_confirmed_daylight()
-                        and float(ctx.obs.get('health', 20)) >= 12.0
+                        and float(ctx.obs.get('health', 20)) >= 8.0
+                        and self._nearest_hostile_dist(ctx) > 10.0
                     ):
                         from .nether_portal import NetherPortalBuilder
                         climber_ct = NetherPortalBuilder(self, ctx)
                         ct_dirs = ('north', 'east', 'south', 'west')
-                        for c_round in range(10):
-                            if not _is_confirmed_daylight() or float(ctx.obs.get('health', 20)) < 10.0:
+                        for c_round in range(14):
+                            if not _is_confirmed_daylight() or float(ctx.obs.get('health', 20)) < 8.0 or self._nearest_hostile_dist(ctx) <= 8.0:
                                 break
                             cy_now = float((ctx.obs.get('position') or {}).get('y', -54))
                             if cy_now >= 62.0:
@@ -5543,7 +5569,7 @@ class HybridSkillExecutor:
                 'max_steps': seg_max_steps,
                 'direction': cur_dir,
                 'segment': seg,
-                '_avoid_cells': [list(c) for c in sorted(self._visited_diamond_cells)][-400:],
+                '_avoid_cells': [list(c) for c in sorted(self._visited_diamond_cells, key=lambda c: abs(c[0] - float((ctx.obs.get('position') or {}).get('x', 0))) + abs(c[1] - float((ctx.obs.get('position') or {}).get('y', -54))) + abs(c[2] - float((ctx.obs.get('position') or {}).get('z', 0))))[:400]],
             })
             if isinstance(res, dict):
                 minfo = res.get('mining') if 'mining' in res else res
@@ -5830,6 +5856,79 @@ class HybridSkillExecutor:
                                                     self._diamond_heading_idx = headings.index(dname_r)
                                                     relocated_cave = True
                                                     break
+                                # Wave-43 (W43-3): Narrow cavern ledge/pillar escape (fixes w03 Y=8 with cobble=149 hitting
+                                # unsupported_floor in all 4 directions!): safely bridge 2-5 blocks across open air onto nearest solid wall!
+                                if (
+                                    not relocated_cave
+                                    and _cover_block_count(ctx.inventory()) >= 24
+                                    and self._nearest_hostile_dist(ctx) > 12.0
+                                    and float(ctx.obs.get('health', 20)) >= 14.0
+                                ):
+                                    br_order = ('cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'deepslate', 'tuff', 'andesite', 'diorite', 'granite')
+                                    br_dir_map = (('north', 0, -1), ('east', 1, 0), ('south', 0, 1), ('west', -1, 0))
+                                    air_set_br = {'air', 'cave_air', 'void_air'}
+                                    pref_dirs = list(br_dir_map)
+                                    ok_bw, bw_found, _ = await self._substep(ctx, 'find_blocks', {'block': 'stone' if cy0 >= 0 else 'deepslate', 'radius': 10, 'limit': 24}, record_step=False)
+                                    if ok_bw and isinstance(bw_found, list):
+                                        wall_pts = [
+                                            e['position'] for e in bw_found
+                                            if isinstance(e, dict) and isinstance(e.get('position'), dict)
+                                            and abs(float(e['position'].get('y', cy0)) - cy0) <= 1.5
+                                            and 2.5 <= math.hypot(float(e['position']['x']) - cx0, float(e['position']['z']) - cz0) <= 10.0
+                                        ]
+                                        if wall_pts:
+                                            wall_pts.sort(key=lambda wp: math.hypot(float(wp['x']) - cx0, float(wp['z']) - cz0))
+                                            wdx = float(wall_pts[0]['x']) - cx0
+                                            wdz = float(wall_pts[0]['z']) - cz0
+                                            best_dn = ('east' if wdx > 0 else 'west') if abs(wdx) >= abs(wdz) else ('south' if wdz > 0 else 'north')
+                                            pref_dirs.sort(key=lambda t: 0 if t[0] == best_dn else 1)
+                                    for dname_br, bdx, bdz in pref_dirs:
+                                        bridged_steps = 0
+                                        hit_solid_floor = False
+                                        for _bs in range(5):
+                                            if self._nearest_hostile_dist(ctx) <= 12.0:
+                                                break
+                                            p_br = ctx.obs.get('position') or cur2
+                                            bx_c, by_c, bz_c = int(math.floor(float(p_br['x']))), int(math.floor(float(p_br['y']))), int(math.floor(float(p_br['z'])))
+                                            nx_b, nz_b = bx_c + bdx, bz_c + bdz
+                                            ok_b0, r_b0, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx_b, 'y': by_c, 'z': nz_b}}, record_step=False)
+                                            ok_b1, r_b1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx_b, 'y': by_c + 1, 'z': nz_b}}, record_step=False)
+                                            ok_bf, r_bf, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx_b, 'y': by_c - 1, 'z': nz_b}}, record_step=False)
+                                            nb0 = str((r_b0 or {}).get('name', '')) if (ok_b0 and isinstance(r_b0, dict)) else ''
+                                            nb1 = str((r_b1 or {}).get('name', '')) if (ok_b1 and isinstance(r_b1, dict)) else ''
+                                            nbf = str((r_bf or {}).get('name', '')) if (ok_bf and isinstance(r_bf, dict)) else ''
+                                            if nb0 not in air_set_br or nb1 not in air_set_br:
+                                                if nbf not in air_set_br and nbf not in ('water', 'flowing_water', 'lava', 'flowing_lava'):
+                                                    hit_solid_floor = True
+                                                break
+                                            if nbf in air_set_br:
+                                                inv_br = ctx.inventory()
+                                                blk_br = next((m for m in br_order if int(inv_br.get(m, 0)) > 0), None)
+                                                if not blk_br:
+                                                    break
+                                                p_ok_br, _, _ = await self._substep(ctx, 'place_block', {
+                                                    'item': blk_br, 'reference_position': {'x': bx_c, 'y': by_c - 1, 'z': bz_c}, 'face': dname_br,
+                                                }, record_step=False)
+                                                if not p_ok_br:
+                                                    break
+                                            else:
+                                                if nbf in ('water', 'flowing_water', 'lava', 'flowing_lava'):
+                                                    break
+                                                hit_solid_floor = True
+                                            m_ok_br, _, _ = await self._substep(ctx, 'navigate_1321', {
+                                                'position': {'x': nx_b, 'y': by_c, 'z': nz_b}, 'range': 0.6, 'allow_partial': False, 'timeout': 3000,
+                                            }, record_step=False)
+                                            await self._refresh_obs(ctx)
+                                            if not m_ok_br:
+                                                break
+                                            bridged_steps += 1
+                                            if hit_solid_floor:
+                                                break
+                                        if bridged_steps >= 1 and (hit_solid_floor or bridged_steps >= 2):
+                                            cur_dir = dname_br
+                                            self._diamond_heading_idx = headings.index(dname_br)
+                                            relocated_cave = True
+                                            break
                                 if not relocated_cave:
                                     anc = getattr(self, '_last_solid_anchor', None)
                                     if isinstance(anc, dict) and {'x', 'y', 'z'} <= set(anc):

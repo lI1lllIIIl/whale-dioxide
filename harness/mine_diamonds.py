@@ -83,7 +83,7 @@ async def mine_diamonds_step(game, args):
             'direction': cur_dir,
             'reached_target_y': pos[1] <= target_y,
             'stopped': stopped,
-            'visited_cells': [list(c) for c in sorted(avoid_cells)][-400:],
+            'visited_cells': [list(c) for c in sorted(avoid_cells, key=lambda c: abs(c[0] - pos[0]) + abs(c[1] - pos[1]) + abs(c[2] - pos[2]))[:400]],
         }
 
     if await _diamond_count(game) >= target_diamonds:
