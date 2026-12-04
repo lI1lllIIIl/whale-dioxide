@@ -640,6 +640,8 @@ class HybridSkillExecutor:
             if consecutive_stalls >= 2:
                 return False
             code = payload.get('code') if isinstance(payload, dict) else None
+            if code == 'unsafe_route':
+                return False
             if code in ('path_not_found', 'timeout', 'goal_not_reached') and horiz > arrival_dist:
                 ux, uz = dx / max(horiz, 1e-6), dz / max(horiz, 1e-6)
                 side_sign = 1.0 if hop % 2 == 0 else -1.0
@@ -2913,8 +2915,23 @@ class HybridSkillExecutor:
                                 if math.hypot(float(np_p.get('x', ex)) - ex, float(np_p.get('z', ez)) - ez) >= 3.0 or float(np_p.get('y', ey)) <= ey - 2.0:
                                     descended = True
                             if not descended:
-                                await self._substep(ctx, 'dig_staircase', {'direction': explorer.current_cardinal(), 'steps': 6}, record_step=False)
-                                await self._refresh_obs(ctx)
+                                # Wave-37C (world-03 Y=124 peak unsupported_floor + mountain water spring):
+                                # Try all 4 cardinal staircases AND daytime allow_water escape toward lowland!
+                                card_order = [explorer.current_cardinal()] + [c for c in ('north', 'east', 'south', 'west') if c != explorer.current_cardinal()]
+                                for cd_hp in card_order:
+                                    ok_sc, _, _ = await self._substep(ctx, 'dig_staircase', {'direction': cd_hp, 'steps': 6}, record_step=False)
+                                    await self._refresh_obs(ctx)
+                                    np_sc = ctx.obs.get('position') or end_p
+                                    if ok_sc or float(np_sc.get('y', ey)) <= ey - 2.0 or math.hypot(float(np_sc.get('x', ex)) - ex, float(np_sc.get('z', ez)) - ez) >= 2.5:
+                                        descended = True
+                                        break
+                                if not descended and (not self._is_dangerous_surface_night(ctx)) and float(ctx.obs.get('health', 20)) >= 14.0:
+                                    hp_tgt = {'x': int(best_low['x']), 'z': int(best_low['z'])} if best_low is not None else explorer.propose_waypoint(ex, ez, step=22)
+                                    await self._substep(ctx, 'navigate_1321', {
+                                        'position': {'x': hp_tgt['x'], 'z': hp_tgt['z']},
+                                        'allow_partial': True, 'timeout': 8000, 'allow_water': True,
+                                    }, record_step=False)
+                                    await self._refresh_obs(ctx)
                         elif trap == 'basin_climb_out':
                             # Wave-36C (world-03 bare-handed stone cliff + deep water): swim around water edge during daytime when bare-handed!
                             has_pick_bc = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
@@ -2959,8 +2976,11 @@ class HybridSkillExecutor:
             await self._safe_craft(ctx, 'stick', 4)
         elif sticks_now < 4 and need_pick_planks == 0 and planks_now >= need_table_planks + 2:
             await self._safe_craft(ctx, 'stick', 4)
+        had_pick_entry = bool(_has_any(inv_wood0, ctx.obs.get('held_item'), PICKAXES))
         crafted = []
         for item_name in ('wooden_pickaxe', 'wooden_sword', 'wooden_axe'):
+            if item_name != 'wooden_pickaxe' and not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
+                continue
             if int(ctx.inventory().get(item_name, 0)) <= 0:
                 if int(ctx.inventory().get('stick', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
                     await self._safe_craft(ctx, 'stick', 4)
@@ -3000,7 +3020,11 @@ class HybridSkillExecutor:
         sticks_end = int(inv_wood_end.get('stick', 0))
         tables_end = int(inv_wood_end.get('crafting_table', 0))
         gained_wood = (logs_end > pre_logs) or (planks_end > pre_planks) or (sticks_end > pre_sticks) or (tables_end > pre_tables)
-        ok = bool(crafted or gained_wood or logs_end > 0 or planks_end >= 4)
+        has_pick_end = bool(_has_any(inv_wood_end, ctx.obs.get('held_item'), PICKAXES))
+        if (not had_pick_entry) and target_logs >= 6 and (not has_pick_end) and logs_end == 0 and planks_end < 3:
+            ok = False
+        else:
+            ok = bool(crafted or gained_wood or logs_end > 0 or planks_end >= 4)
         if not ok and skip_underground_wood:
             return False, {'reason': 'underground_no_trees', 'y': cur_y_wood}
         return ok, {'crafted_tools': crafted, **({'food_patrol': food_patrol} if food_patrol else {})}

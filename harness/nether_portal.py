@@ -919,6 +919,39 @@ class NetherPortalBuilder:
             await self.ex._refresh_obs(self.ctx)
             if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                 return True
+            # Wave-37A (world-01 lost_water_bucket at dist=2.4 behind 1-block cobble corner):
+            # If our own level=0 water source is within 4.5m but raycast was blocked by a solid corner block,
+            # clear the 1 safe obstructing block and retry scooping before giving up!
+            cur_w = self.ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
+            ok_fw, found_fw, _ = await self.ex._substep(
+                self.ctx, 'find_blocks',
+                {'block': 'water', 'radius': 6, 'limit': 6, 'properties': {'level': 0}},
+                record_step=False,
+            )
+            if ok_fw and isinstance(found_fw, list):
+                px_w = int(math.floor(float(cur_w.get('x', 0))))
+                py_w = int(math.floor(float(cur_w.get('y', -54))))
+                pz_w = int(math.floor(float(cur_w.get('z', 0))))
+                for ent in found_fw[:3]:
+                    ep = ent.get('position') if isinstance(ent, dict) else None
+                    if not isinstance(ep, dict) or _dist3(cur_w, ep) > 4.8:
+                        continue
+                    wx, wy, wz = int(ep['x']), int(ep['y']), int(ep['z'])
+                    mx = px_w + (1 if wx > px_w else (-1 if wx < px_w else 0))
+                    mz = pz_w + (1 if wz > pz_w else (-1 if wz < pz_w else 0))
+                    for obs_cell in ((mx, wy, mz), (mx, py_w, pz_w), (px_w, py_w, mz)):
+                        if obs_cell == (wx, wy, wz):
+                            continue
+                        b_nm = await self._inspect(obs_cell)
+                        if b_nm in ('cobblestone', 'cobbled_deepslate', 'deepslate', 'stone', 'dirt', 'netherrack', 'tuff', 'granite', 'diorite', 'andesite'):
+                            if await self._is_safe_to_dig(obs_cell):
+                                await self.ex._substep(self.ctx, 'dig_block', {'position': _pt(*obs_cell), 'collect': False}, record_step=False)
+                                await self.ex._refresh_obs(self.ctx)
+                                break
+                    await self.ex._substep(self.ctx, 'interact_with_item', {'position': _pt(wx, wy, wz), 'item': 'bucket'})
+                    await self.ex._refresh_obs(self.ctx)
+                    if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
+                        return True
             if hasattr(self.ex, '_try_melt_ice_for_water'):
                 if await self.ex._try_melt_ice_for_water(self.ctx, radius=radius_ice):
                     return True
