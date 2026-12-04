@@ -1936,7 +1936,9 @@ class NetherPortalBuilder:
                 1 for e in lava
                 if isinstance(e, dict) and str((e.get('properties') or {}).get('level', '')) == '0'
             )
-            if has_lava_level_meta and -40.0 < cur_y_drip < 50.0 and need_obs_now >= 4 and src_lava_cnt < 3:
+            # Wave-34C (world-01 Y=-43 overhead flowing lava waterfall): flowing lava (src_lava_cnt==0) NEVER forms obsidian;
+            # skip flowing waterfalls at any depth and small mid-depth drips down to Y=-52 so we descend to real Y=-54 source pools!
+            if has_lava_level_meta and (src_lava_cnt == 0 or (-52.0 < cur_y_drip < 50.0 and need_obs_now >= 4 and src_lava_cnt < 3)):
                 bank = None
             else:
                 bank = await self._select_lava_casting_bank(lava, exclude=rejected_lava)

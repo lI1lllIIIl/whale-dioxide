@@ -1557,7 +1557,9 @@ class HybridSkillExecutor:
             (1, -1, 0), (-1, -1, 0), (0, -1, 1), (0, -1, -1),
         )
         cover_item = _best_item(ctx.inventory(), COVER_BLOCK_ITEMS)
-        soft_blocks = {'dirt', 'grass_block', 'sand', 'gravel', 'podzol', 'coarse_dirt', 'snow_block', 'clay'}
+        soft_blocks = {'dirt', 'grass_block', 'sand', 'gravel', 'podzol', 'coarse_dirt', 'snow_block', 'clay', 'vine', 'azalea', 'flowering_azalea', 'moss_block', 'moss_carpet', 'bamboo', 'sweet_berry_bush'}
+        def _is_hand_clearable(bname: str) -> bool:
+            return bname in soft_blocks or bname.endswith('_leaves') or bname.endswith('_sapling')
         # Pass 1: already-empty air cells (e.g. open tunnel behind feet) so crafting_table/furnace places instantly
         # even when pickaxe just broke (pick is None)! Pass 2: carve solid walls only when pickaxe or soft blocks exist.
         for open_only in (True, False):
@@ -1580,7 +1582,7 @@ class HybridSkillExecutor:
                     continue
                 if (not open_only) and (not to_dig):
                     continue
-                if to_dig and (not pick) and any(bn not in soft_blocks for _, _, _, bn in to_dig):
+                if to_dig and (not pick) and any(not _is_hand_clearable(bn) for _, _, _, bn in to_dig):
                     continue
 
                 # Require a solid non-liquid floor directly underneath the alcove cell (or build one from cover blocks if air).
@@ -2954,6 +2956,23 @@ class HybridSkillExecutor:
         if float((ctx.obs.get('position') or {}).get('y', 0.0)) >= SURFACE_FOOD_PATROL_MIN_Y and _total_food_portions(ctx.inventory()) == 0:
             food_patrol = await self._run_surface_food_patrol(ctx)
         await self._safe_auto_eat(ctx)
+
+        # Wave-34A (world-04 spruce leaves trap): if still lacking ANY pickaxe while holding planks+sticks,
+        # clear adjacent leaves around feet/head and retry crafting wooden_pickaxe before exiting!
+        if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES) and _count_matching(ctx.inventory(), PLANK_TYPES) >= 3 and int(ctx.inventory().get('stick', 0)) >= 2:
+            cur_lf = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+            lx, ly, lz = int(math.floor(float(cur_lf.get('x', 0)))), int(math.floor(float(cur_lf.get('y', 64)))), int(math.floor(float(cur_lf.get('z', 0))))
+            for ddx, ddy, ddz in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1)):
+                lpos = {'x': lx + ddx, 'y': ly + ddy, 'z': lz + ddz}
+                i_ok, linfo, _ = await self._substep(ctx, 'inspect_block', {'position': lpos}, record_step=False)
+                if i_ok and isinstance(linfo, dict) and str(linfo.get('name', '')).endswith('_leaves'):
+                    await self._substep(ctx, 'dig_block', {'position': lpos, 'collect': False, 'tool': 'hand'}, record_step=False)
+            await self._refresh_obs(ctx)
+            c_ok2, _ = await self._safe_craft(ctx, 'wooden_pickaxe', 1)
+            if c_ok2:
+                crafted.append('wooden_pickaxe')
+                await self._refresh_obs(ctx)
+                await self._reclaim_nearby_crafting_table(ctx)
 
         ok = bool(crafted or _count_matching(ctx.inventory(), WOOD_LOGS) > 0 or _count_matching(ctx.inventory(), PLANK_TYPES) > 0)
         if not ok and skip_underground_wood:
@@ -4862,10 +4881,16 @@ class HybridSkillExecutor:
                         solid_dir_m = dm_try
                         break
                 if solid_dir_m is None:
-                    stop_reason = 'hostile_or_low_health'
-                    break
-                cur_dir = solid_dir_m
-                seg_max_steps = 4
+                    if same_lvl_dist > 7.5 and hp_now >= 14.0 and cand_m:
+                        # Wave-34B (world-03 11.2m distant cave skeleton): steer maximally away from the distant mob instead of deadlocking at step_count=0!
+                        cur_dir = cand_m[0]
+                        seg_max_steps = 4
+                    else:
+                        stop_reason = 'hostile_or_low_health'
+                        break
+                else:
+                    cur_dir = solid_dir_m
+                    seg_max_steps = 4
             ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
                 'target_y': target_y,
                 'target_diamonds': 3 if (_has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots') and want_pick) else 4,
