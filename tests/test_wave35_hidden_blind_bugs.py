@@ -118,7 +118,7 @@ class TestWave35HiddenBlindBugs(unittest.TestCase):
 
         async def fake_substep(c, tool, args, record_step=True):
             if tool == 'inspect_block':
-                return True, {'name': 'gravel'}, {}
+                return True, {'name': 'air' if dug_heads else 'gravel'}, {}
             if tool == 'dig_block':
                 dug_heads.append(args.get('position'))
                 return True, {'dug': 'gravel'}, {}

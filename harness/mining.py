@@ -50,10 +50,15 @@ async def return_to_landing(game, landing):
         raise HarnessError('step_incomplete', f'Could not return to the supported landing at {landing}.')
 
 
-async def equip_tunnel_pick(game):
-    """Prefer stone_pickaxe for plain stone/deepslate tunneling to preserve iron_pickaxe durability for diamonds."""
+async def equip_tunnel_pick(game, *, prefer_iron=False):
+    """Wave-40 (P1-2): In deepslate (Y<=0), use iron_pickaxe when holding >=2 iron_pickaxe or diamond_pickaxe (+53% faster),
+    always keeping the final iron_pickaxe strictly reserved for diamond ore when stone_pickaxe is available!"""
     stock = inventory_counts(await game._request('GET', '/inventory'))
-    for pick in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'):
+    if prefer_iron and (stock.get('iron_pickaxe', 0) >= 2 or (stock.get('iron_pickaxe', 0) >= 1 and stock.get('diamond_pickaxe', 0) >= 1)):
+        order = ('iron_pickaxe', 'stone_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
+    else:
+        order = ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
+    for pick in order:
         if stock.get(pick, 0):
             await game._post('/equip', item=pick, slot='hand')
             return pick

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 
 AIR_BLOCKS = frozenset(('air', 'cave_air', 'void_air'))
 LIQUID_BLOCKS = frozenset(('lava', 'water'))
@@ -664,6 +665,7 @@ class NetherPortalBuilder:
         """Safely carve an ascending 1x2 staircase (+1 forward, +1 up per step), guarding against falling gravel/sand."""
         dx, dz = HEADING_DELTA[direction]
         climbed = 0
+        open_cavern_bridge_steps = 0
         for _ in range(steps):
             pos = self.ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
             x = math.floor(float(pos['x']))
@@ -747,9 +749,16 @@ class NetherPortalBuilder:
                         blocked = True
                         break
                     want_collect = (cur_name == 'gravel') and int(self.ctx.inventory().get('flint', 0)) <= 0 and int(self.ctx.inventory().get('gravel', 0)) <= 0
-                    d_ok, _, _ = await self.ex._substep(
+                    d_ok, d_err, _ = await self.ex._substep(
                         self.ctx, 'dig_block', self._with_dig_tool({'position': _pt(*cpos), 'collect': want_collect}, cur_name)
                     )
+                    if not d_ok and isinstance(d_err, dict) and d_err.get('code') == 'missing_item':
+                        # Wave-40 (P1-4): Pickaxe broke on previous block -> refresh inventory & retry once with remaining pickaxe!
+                        await self.ex._refresh_obs(self.ctx)
+                        if self._tunnel_dig_tool() is not None:
+                            d_ok, _, _ = await self.ex._substep(
+                                self.ctx, 'dig_block', self._with_dig_tool({'position': _pt(*cpos), 'collect': want_collect}, cur_name)
+                            )
                     if not d_ok:
                         if await self._inspect(cpos) not in AIR_BLOCKS:
                             blocked = True
@@ -772,13 +781,23 @@ class NetherPortalBuilder:
                 # If climbing through an open cavern where (nx, y-1, nz) is also air, bridge from (x, y-1, z) first!
                 under_floor = (nx, y - 1, nz)
                 if await self._inspect(under_floor) in AIR_BLOCKS:
+                    # Wave-40 (P0-4D): NEVER build an exposed skybridge across a dark monster cavern (fixes world-02 Y=10 -> -15 fall death!).
+                    # Allow at most 1 single-block crack step (0 if a hostile is within 24m); on open cavern drop, break so caller turns 90 deg into solid rock!
+                    if y < 56:
+                        open_cavern_bridge_steps += 1
+                        if open_cavern_bridge_steps >= 2 or near_hostile <= 24.0:
+                            break
                     if not await self._place_at(scaf, under_floor, ref=(x, y - 1, z)):
                         break
                     scaf = _first_scaffold_item(self.ctx.inventory())
                     if not scaf:
                         break
+                else:
+                    open_cavern_bridge_steps = 0
                 if not await self._place_at(scaf, floor_pos, ref=under_floor):
                     break
+            else:
+                open_cavern_bridge_steps = 0
 
             # Final suffocation guard: if gravel/sand sat above forward head cell, ensure it didn't refill before stepping in.
             if await self._inspect((nx, ny + 2, nz)) in FALLING_BLOCKS and await self._inspect((nx, ny + 1, nz)) not in AIR_BLOCKS:
@@ -1022,11 +1041,23 @@ class NetherPortalBuilder:
                 px_w = int(math.floor(float(cur_w.get('x', 0))))
                 py_w = int(math.floor(float(cur_w.get('y', -54))))
                 pz_w = int(math.floor(float(cur_w.get('z', 0))))
-                for ent in found_fw[:3]:
+                unreach_w = getattr(self.ex, '_unreachable_liquid_coords', None)
+                if not isinstance(unreach_w, set):
+                    unreach_w = set()
+                    setattr(self.ex, '_unreachable_liquid_coords', unreach_w)
+                tried_fw = 0
+                for ent in found_fw:
+                    if tried_fw >= 3:
+                        break
                     ep = ent.get('position') if isinstance(ent, dict) else None
                     if not isinstance(ep, dict) or _dist3(cur_w, ep) > 4.8:
                         continue
                     wx, wy, wz = int(ep['x']), int(ep['y']), int(ep['z'])
+                    # Wave-40 (P0-4B): Skip already-blacklisted water coords AND high ceiling water (wy > py+2)
+                    # so we NEVER spam interact_with_item 35x on unreachable ceiling water (fixes world-01 322s loop!).
+                    if wy > py_w + 2 or ('water', wx, wy, wz) in unreach_w:
+                        continue
+                    tried_fw += 1
                     mx = px_w + (1 if wx > px_w else (-1 if wx < px_w else 0))
                     mz = pz_w + (1 if wz > pz_w else (-1 if wz < pz_w else 0))
                     for obs_cell in ((mx, wy, mz), (mx, py_w, pz_w), (px_w, py_w, mz)):
@@ -1042,6 +1073,7 @@ class NetherPortalBuilder:
                     await self.ex._refresh_obs(self.ctx)
                     if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
                         return True
+                    unreach_w.add(('water', wx, wy, wz))
             if hasattr(self.ex, '_try_melt_ice_for_water'):
                 if await self.ex._try_melt_ice_for_water(self.ctx, radius=radius_ice):
                     return True
@@ -1238,9 +1270,12 @@ class NetherPortalBuilder:
         is_day_after = (self.ctx.obs.get('time') or {}).get('is_day')
         if is_day_after is None:
             is_day_after = self.ctx.obs.get('is_day', True)
-        if not bool(is_day_after) and cur_y_after < 56.0:
+        if not bool(is_day_after) and cur_y_after < 58.0:
             tun_idx = 0
-            for _ in range(6):
+            night_water_start = time.monotonic()
+            for _ in range(10):
+                if (time.monotonic() - night_water_start) >= 95.0:
+                    break
                 # Re-check time: if dawn arrived while safely underground, break out and ascend to surface in daylight!
                 is_day_now = (self.ctx.obs.get('time') or {}).get('is_day')
                 if is_day_now is None:
@@ -1282,7 +1317,7 @@ class NetherPortalBuilder:
                         e['position'] for e in found_uw
                         if isinstance(e, dict) and isinstance(e.get('position'), dict)
                         and abs(float(e['position'].get('y', cur_y_after)) - float(cp_u.get('y', cur_y_after))) <= 14.0
-                        and float(e['position'].get('y', 64)) <= 48.0
+                        and float(e['position'].get('y', 64)) <= 56.0
                     ]
                     if uw_cands:
                         uw_cands.sort(key=lambda p: _dist3(cp_u, p))
@@ -1290,9 +1325,10 @@ class NetherPortalBuilder:
                         dz_w = float(uw_cands[0]['z']) - float(cp_u.get('z', 0))
                         dy_w = float(uw_cands[0].get('y', cp_u.get('y', cur_y_after))) - float(cp_u.get('y', cur_y_after))
                         t_dir = ('east' if dx_w > 0 else 'west') if abs(dx_w) >= abs(dz_w) else ('south' if dz_w > 0 else 'north')
-                        # If directly underneath an underground aquifer (strictly Y<=46 at night), ascend up to meet it instead of tunneling below it!
-                        if math.hypot(dx_w, dz_w) <= 6.0 and 2.0 <= dy_w <= 10.0 and float(uw_cands[0].get('y', 64)) <= 46.0:
-                            climbed_aq = await self._ascend_staircase_steps(t_dir, steps=min(4, int(round(dy_w))))
+                        # Wave-40 (P0-4C): If directly underneath an underground aquifer (strictly Y<=56 at night, safely below Y=62 surface),
+                        # ascend up to meet it instead of stalling below it at Y=49/50!
+                        if math.hypot(dx_w, dz_w) <= 8.0 and 2.0 <= dy_w <= 10.0 and float(uw_cands[0].get('y', 64)) <= 56.0:
+                            climbed_aq = await self._ascend_staircase_steps(t_dir, steps=min(5, int(round(dy_w))))
                             if climbed_aq > 0:
                                 ascended_to_aquifer = True
                         elif math.hypot(dx_w, dz_w) <= 10.0 and -10.0 <= dy_w <= -2.0:

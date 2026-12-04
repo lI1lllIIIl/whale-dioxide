@@ -126,9 +126,9 @@ async def mine_diamonds_step(game, args):
             if mined:
                 continue
 
-            # Always verify we still hold an iron+ pickaxe for diamonds, then tunnel with stone_pickaxe if available to save iron durability!
+            # Always verify we still hold an iron+ pickaxe for diamonds, then pick fast deepslate tunnel pick when >=2 iron_pickaxe!
             await equip_pick(game, iron=True, diamond=True)
-            picked = await equip_tunnel_pick(game)
+            picked = await equip_tunnel_pick(game, prefer_iron=(pos[1] <= 0))
             tunnel_pick = picked if isinstance(picked, str) and picked else None
             descending = pos[1] > target_y
             if lead is not None:

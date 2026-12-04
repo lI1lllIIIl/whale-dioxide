@@ -441,6 +441,8 @@ async def _run(options, payload, runtime, handoffs):
         return {
             'y': round(float(y_val), 1) if isinstance(y_val, (int, float)) else None,
             'is_underground': is_under,
+            'wooden_pickaxe': _own('wooden_pickaxe'),
+            'stone_pickaxe': _own('stone_pickaxe'),
             'iron_pickaxe': _own('iron_pickaxe'),
             'diamond_pickaxe': _own('diamond_pickaxe'),
             'diamond_boots': _own('diamond_boots'),
@@ -577,14 +579,45 @@ async def _run(options, payload, runtime, handoffs):
             stuck_hint = _build_stuck_hint()
             if stuck_hint and mode != Mode.INTERRUPT:
                 observation['stuck_hint'] = stuck_hint
-            if mode == Mode.THINKING and consecutive_failures and consecutive_failures[-1].get('code') in ('pickaxe_exhausted', 'need_iron_pickaxe'):
+            if mode == Mode.THINKING:
                 lf_pre = _build_live_ground_truth(state)
-                if int(lf_pre.get('iron_pickaxe') or 0) <= 0 and int(lf_pre.get('diamond_pickaxe') or 0) <= 0:
-                    observation['prerequisite_alert'] = {
-                        'reason': consecutive_failures[-1].get('code'),
-                        'live_facts': lf_pre,
-                        'hint': 'CRITICAL: live inventory has 0 iron_pickaxe and 0 diamond_pickaxe. MUST call skill_smelt_iron_gear(target_ingots=12) next 鈥?do NOT call skill_mine_diamond_boots!',
-                    }
+                # Wave-40: Factual post-death gear-loss notice so Thinking never confuses lifetime global_progress.completed
+                # milestones (e.g. diamond_armor from before death) with current live inventory!
+                if isinstance(global_progress, dict) and int(global_progress.get('deaths') or 0) > 0:
+                    hist_done = set(global_progress.get('completed') or [])
+                    had_adv_gear = bool(hist_done & {'iron_pickaxe', 'diamond_armor', 'minecraft:story/mine_diamond', 'minecraft:story/iron_tools'})
+                    if had_adv_gear and int(lf_pre.get('iron_pickaxe') or 0) <= 0 and int(lf_pre.get('diamond_pickaxe') or 0) <= 0:
+                        if int(lf_pre.get('wooden_pickaxe') or 0) <= 0 and int(lf_pre.get('stone_pickaxe') or 0) <= 0:
+                            next_rebuild = 'skill_gather_wood_and_tools(target_logs=11)'
+                        elif int(lf_pre.get('stone_pickaxe') or 0) <= 0:
+                            next_rebuild = 'skill_stone_age(target_cobblestone=16)'
+                        else:
+                            next_rebuild = 'skill_smelt_iron_gear(target_ingots=12)'
+                        observation['post_death_recovery_alert'] = {
+                            'deaths': int(global_progress.get('deaths') or 0),
+                            'live_facts': lf_pre,
+                            'hint': (
+                                'FACT: You died and lost previous gear. global_progress.completed only records historical lifetime milestones, '
+                                'NOT your current inventory (which currently has 0 iron_pickaxe and 0 diamond_pickaxe). '
+                                f'Rebuild strictly from live_facts: call {next_rebuild} next; do NOT call skill_mine_diamond_boots or skill_build_nether_portal yet!'
+                            ),
+                        }
+                if consecutive_failures and consecutive_failures[-1].get('code') in ('pickaxe_exhausted', 'need_iron_pickaxe', 'need_diamond_pickaxe'):
+                    if int(lf_pre.get('diamond_pickaxe') or 0) <= 0:
+                        if int(lf_pre.get('iron_pickaxe') or 0) <= 0:
+                            if int(lf_pre.get('wooden_pickaxe') or 0) <= 0 and int(lf_pre.get('stone_pickaxe') or 0) <= 0:
+                                req_hint = 'CRITICAL: live inventory has 0 pickaxes. MUST call skill_gather_wood_and_tools next!'
+                            elif int(lf_pre.get('stone_pickaxe') or 0) <= 0:
+                                req_hint = 'CRITICAL: live inventory has 0 stone/iron/diamond pickaxes. MUST call skill_stone_age next!'
+                            else:
+                                req_hint = 'CRITICAL: live inventory has 0 iron_pickaxe and 0 diamond_pickaxe. MUST call skill_smelt_iron_gear(target_ingots=12) next -- do NOT call skill_mine_diamond_boots or skill_build_nether_portal!'
+                        else:
+                            req_hint = 'CRITICAL: live inventory has 0 diamond_pickaxe (but has iron_pickaxe). MUST call skill_mine_diamond_boots(craft_diamond_pickaxe=true) next -- do NOT call skill_build_nether_portal yet!'
+                        observation['prerequisite_alert'] = {
+                            'reason': consecutive_failures[-1].get('code'),
+                            'live_facts': lf_pre,
+                            'hint': req_hint,
+                        }
             if task_zero_action_streak >= 1 and config.observe and mode == Mode.THINKING:
                 observation['task_bounce_alert'] = {
                     'consecutive_empty_bounces': task_zero_action_streak,

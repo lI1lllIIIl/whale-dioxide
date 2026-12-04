@@ -170,6 +170,7 @@ async def execute(game, name, args):
         from .game_skills import execute_game_skill
         return await execute_game_skill(game, name, args)
     tool_override = None
+    ignore_suffocation_hurt = None
     find_properties = None
     if isinstance(args, dict):
         args = {k: v.removeprefix('minecraft:') if k in ('item', 'weapon', 'fuel', 'tool') and isinstance(v, str) else v
@@ -179,6 +180,8 @@ async def execute(game, name, args):
             if raw_tool is not None:
                 validate(ITEM, raw_tool, 'arguments.tool')
                 tool_override = raw_tool
+        if name == 'dig_block' and 'ignore_suffocation_hurt' in args:
+            ignore_suffocation_hurt = bool(args.pop('ignore_suffocation_hurt'))
         if name == 'find_blocks' and 'properties' in args:
             raw_props = args.pop('properties')
             if isinstance(raw_props, dict) and raw_props:
@@ -211,6 +214,8 @@ async def execute(game, name, args):
         options = {key: value for key, value in args.items() if key != 'position'}
         if tool_override is not None:
             options['tool'] = tool_override
+        if ignore_suffocation_hurt:
+            options['ignore_suffocation_hurt'] = True
         return await post('/dig', pos=coords(args['position']), **options)
     if name == 'query_recipe':
         return await post('/query_recipe', **args)

@@ -1360,7 +1360,9 @@ class HybridSkillExecutor:
             ok_floor, info_floor, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': tx, 'y': ty - 1, 'z': tz}}, record_step=False)
             if not (ok_floor and isinstance(info_floor, dict) and str(info_floor.get('name', '')) not in ('air', 'cave_air', 'void_air', 'water', 'lava', 'flowing_water', 'flowing_lava')):
                 continue
-            p_ok, _, _ = await self._substep(ctx, 'place_block', {
+            if int(ctx.inventory().get('torch', 0)) <= 0:
+                return False
+            p_ok, p_res, _ = await self._substep(ctx, 'place_block', {
                 'item': 'torch',
                 'reference_position': {'x': tx, 'y': ty - 1, 'z': tz},
                 'face': 'up',
@@ -1368,6 +1370,12 @@ class HybridSkillExecutor:
             if p_ok:
                 await self._refresh_obs(ctx)
                 return True
+            p_msg = str((p_res or {}).get('message', '') if isinstance(p_res, dict) else '').lower()
+            if 'still torch' in p_msg or 'still wall_torch' in p_msg:
+                await self._refresh_obs(ctx)
+                return True
+            if isinstance(p_res, dict) and p_res.get('code') == 'missing_item':
+                return False
         return False
 
     async def _ensure_cover_blocks(self, ctx, *, min_blocks=COVER_BLOCK_RESERVE, min_stone=0):
@@ -1401,10 +1409,23 @@ class HybridSkillExecutor:
             return True
 
         no_gain_streak = 0
+        fail_streak = 0
+        total_fails = 0
+        cover_deadline = time.monotonic() + 25.0
         max_digs = max(24, int(min_blocks) + 4)
 
+        def _cover_stop():
+            return (
+                _ready()
+                or dug >= max_digs
+                or no_gain_streak >= 3
+                or fail_streak >= 4
+                or total_fails >= 8
+                or time.monotonic() >= cover_deadline
+            )
+
         async def _dig_cover_pos(bx, by, bz, block_name, *, adjacent=False):
-            nonlocal no_gain_streak
+            nonlocal no_gain_streak, fail_streak, total_fails
             inv_now = ctx.inventory()
             held_now = ctx.obs.get('held_item')
             cur_pick = next(
@@ -1437,14 +1458,18 @@ class HybridSkillExecutor:
                     if d_ok:
                         await asyncio.sleep(0.2)
                 else:
+                    fail_streak += 1
+                    total_fails += 1
                     return False
             elif adjacent:
                 await asyncio.sleep(0.15)
             await self._refresh_obs(ctx)
             if _cover_block_count(ctx.inventory()) > before_cov:
                 no_gain_streak = 0
+                fail_streak = 0
             elif d_ok:
                 no_gain_streak += 1
+                fail_streak = 0
             return d_ok
 
         dug = 0
@@ -1462,7 +1487,7 @@ class HybridSkillExecutor:
             )
             if sec_targets is not None:
                 for bx, by, bz, bname, is_adj in sec_targets:
-                    if _ready() or dug >= max_digs or no_gain_streak >= 3:
+                    if _cover_stop():
                         break
                     if self._nearest_hostile_dist(ctx) <= 5.0:
                         break
@@ -1473,7 +1498,7 @@ class HybridSkillExecutor:
                     tried.add((bx, by, bz))
                     if await _dig_cover_pos(bx, by, bz, bname, adjacent=is_adj):
                         dug += 1
-                if _ready() or dug >= max_digs or no_gain_streak >= 3:
+                if _cover_stop():
                     return _ready()
 
         # 1) Immediate safe wall + adjacent floor (dy=-1, never directly under feet!) + overhead rock.
@@ -1487,7 +1512,7 @@ class HybridSkillExecutor:
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             adj_offsets.append((px + dx, py + 2, pz + dz, True))
         for bx, by, bz, is_adj in adj_offsets:
-            if _ready() or dug >= max_digs or no_gain_streak >= 3:
+            if _cover_stop():
                 break
             if self._nearest_hostile_dist(ctx) <= 5.0:
                 break
@@ -1504,18 +1529,18 @@ class HybridSkillExecutor:
                 dug += 1
 
         # 2) If still short, scan nearby dry solid blocks within radius 10 (always collect=True for distant blocks!).
-        if not _ready() and dug < max_digs and no_gain_streak < 3 and self._nearest_hostile_dist(ctx) > 5.0:
+        if not _cover_stop() and self._nearest_hostile_dist(ctx) > 5.0:
             search_blocks = ('stone', 'deepslate', 'cobblestone', 'cobbled_deepslate', 'dirt', 'andesite', 'granite', 'diorite', 'tuff') if pick else ('dirt', 'grass_block')
             for blk in search_blocks:
                 if _stone_material_count(ctx.inventory()) < min_stone and blk not in stone_sources:
                     continue
-                if _ready() or dug >= max_digs or no_gain_streak >= 3:
+                if _cover_stop():
                     break
                 f_ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': blk, 'radius': 10, 'limit': 24}, record_step=False)
                 if not (f_ok and isinstance(found, list) and found):
                     continue
                 for entry in found:
-                    if _ready() or dug >= max_digs or no_gain_streak >= 3:
+                    if _cover_stop():
                         break
                     pos = entry.get('position') if isinstance(entry, dict) else None
                     if not isinstance(pos, dict):
@@ -1743,9 +1768,13 @@ class HybridSkillExecutor:
         return p_ok, p_res
 
     async def _safe_craft(self, ctx, item, count=1):
-        # If carrying a pocket table and crafting a 3x3 recipe, place it right here so /craft never runs back to surface.
-        if item not in BASIC_2X2_ITEMS and int(ctx.inventory().get('crafting_table', 0)) > 0:
-            await self._ensure_crafting_table(ctx)
+        # Wave-40 (P1-1): For any 3x3 recipe, ensure a crafting_table is placed/crafted upfront when we have table or wood,
+        # eliminating the wasted need_crafting_table failure on Turn 1 across every world!
+        if item not in BASIC_2X2_ITEMS:
+            inv_sc = ctx.inventory()
+            has_wood_for_tbl = (_count_matching(inv_sc, PLANK_TYPES) + _count_matching(inv_sc, WOOD_LOGS) * 4) >= 4
+            if int(inv_sc.get('crafting_table', 0)) > 0 or has_wood_for_tbl:
+                await self._ensure_crafting_table(ctx)
         ok, res, _ = await self._substep(ctx, 'craft', {'item': item, 'count': count})
         if ok:
             return True, res
@@ -2425,6 +2454,14 @@ class HybridSkillExecutor:
                         if ice_ok and isinstance(ice_found, list) and ice_found:
                             if await self._safely_dump_lava(ctx, pool_pos=lava_pos):
                                 await self._try_melt_ice_for_water(ctx, radius=radius_water)
+                    # Wave-40 (P0-4A): Never leave our SOLE bucket occupied by lava_bucket deep underground!
+                    # After unlocking [Hot Stuff], dump lava right back into the lava pool so the bucket stays empty for water.
+                    if (
+                        int(ctx.inventory().get('water_bucket', 0)) <= 0
+                        and int(ctx.inventory().get('bucket', 0)) <= 0
+                        and int(ctx.inventory().get('lava_bucket', 0)) > 0
+                    ):
+                        await self._safely_dump_lava(ctx, pool_pos=lava_pos)
             res['water_ready'] = int(ctx.inventory().get('water_bucket', 0)) > 0
             return res
 
@@ -2783,10 +2820,22 @@ class HybridSkillExecutor:
             })
             await self._refresh_obs(ctx)
         ux, uz = _repulsion_direction(pos, hostiles)
-        escape_pos = {'x': int(round(float(pos['x']) + ux * safe_dist)), 'z': int(round(float(pos['z']) + uz * safe_dist))}
-        retreated, _, _ = await self._substep(ctx, 'navigate_1321', {'position': escape_pos, 'allow_partial': True, 'timeout': 8000})
-        if not retreated:
-            retreated = await self._stepwise_move(ctx, escape_pos, max_hop=10.0, arrival_dist=2.0)
+        cur_ey = float(pos.get('y', 64))
+        if cur_ey < 56.0:
+            # Wave-40 (P0-4D): Underground/cavern escape MUST stay on bounded local hops with same-Y target and NEVER
+            # fall back to unrestricted 2D navigate (which dropped world-02 25 blocks from Y=10 down onto a Y=-15 cliff!).
+            ug_dist = min(6, max(4, safe_dist // 2))
+            escape_pos = {
+                'x': int(round(float(pos['x']) + ux * ug_dist)),
+                'y': int(math.floor(cur_ey)),
+                'z': int(round(float(pos['z']) + uz * ug_dist)),
+            }
+            retreated, _, _ = await self._substep(ctx, 'navigate_1321', {'position': escape_pos, 'allow_partial': True, 'timeout': 4000})
+        else:
+            escape_pos = {'x': int(round(float(pos['x']) + ux * safe_dist)), 'z': int(round(float(pos['z']) + uz * safe_dist))}
+            retreated, _, _ = await self._substep(ctx, 'navigate_1321', {'position': escape_pos, 'allow_partial': True, 'timeout': 8000})
+            if not retreated:
+                retreated = await self._stepwise_move(ctx, escape_pos, max_hop=10.0, arrival_dist=2.0)
         await self._refresh_obs(ctx)
         if not ate and self._nearest_hostile_dist(ctx) > 6.0:
             ate = await self._eat_if_needed(ctx, max_health=18, force_if_hungry=True)
@@ -2855,6 +2904,8 @@ class HybridSkillExecutor:
             explorer = self._surface_explorer
             max_explore_steps = 12
             explored = 0
+            water_blocked_log_types = set()
+            water_blocked_patches = set()
             while _wood_equiv(ctx.inventory()) < target_wood_equiv and explored <= max_explore_steps and (time.monotonic() - wood_loop_start) < 180.0:
                 if self._is_dangerous_surface_night(ctx):
                     # At night on surface, if we already have >=3 logs (enough for table + wooden_pickaxe to mine underground), stop chopping and craft now!
@@ -2866,13 +2917,24 @@ class HybridSkillExecutor:
                         break
                 gathered_round = False
                 need = max(1, (target_wood_equiv - _wood_equiv(ctx.inventory()) + 3) // 4)
+                unsafe_water_collects = 0
                 for log_type in candidates:
-                    ok, _, _ = await self._substep(ctx, 'collect_blocks', {'block': log_type, 'count': need, 'radius': 48})
+                    if log_type in water_blocked_log_types:
+                        continue
+                    ok, c_res, _ = await self._substep(ctx, 'collect_blocks', {'block': log_type, 'count': need, 'radius': 48})
                     await self._refresh_obs(ctx)
                     if ok or _count_matching(ctx.inventory(), WOOD_LOGS) > existing_logs:
                         existing_logs = _count_matching(ctx.inventory(), WOOD_LOGS)
+                        water_blocked_log_types.discard(log_type)
                         gathered_round = True
                         break
+                    c_code = c_res.get('code') if isinstance(c_res, dict) else None
+                    c_msg = str(c_res.get('message', '') if isinstance(c_res, dict) else '').lower()
+                    if c_code == 'unsafe_route' and 'water' in c_msg:
+                        water_blocked_log_types.add(log_type)
+                        unsafe_water_collects += 1
+                        if unsafe_water_collects >= 2:
+                            break
                 if _wood_equiv(ctx.inventory()) >= target_wood_equiv:
                     break
                 # Walk to distinct tree trunks (or village/mineshaft wood/planks) visible within 80 blocks.
@@ -2892,7 +2954,8 @@ class HybridSkillExecutor:
                             if not isinstance(tp, dict):
                                 continue
                             col = (log_type, int(tp['x']), int(tp['z']))
-                            if col in seen_cols or col in tried_trunks:
+                            patch_k = (int(tp['x']) // 8, int(tp['z']) // 8)
+                            if col in seen_cols or col in tried_trunks or patch_k in water_blocked_patches:
                                 continue
                             seen_cols.add(col)
                             trunks.append((_dist3d(cur_p, tp), col, tp))
@@ -2929,7 +2992,7 @@ class HybridSkillExecutor:
                                     await self._escape_water_to_dry_ground(ctx)
                                     await self._refresh_obs(ctx)
                             need_now = max(1, target_logs - _count_matching(ctx.inventory(), WOOD_LOGS))
-                            c_ok, _, _ = await self._substep(ctx, 'collect_blocks', {'block': log_type, 'count': need_now, 'radius': 24})
+                            c_ok, c_tr_res, _ = await self._substep(ctx, 'collect_blocks', {'block': log_type, 'count': need_now, 'radius': 24})
                             await self._refresh_obs(ctx)
                             if not c_ok and _count_matching(ctx.inventory(), WOOD_LOGS) <= existing_logs:
                                 # Coastal trees often trigger collect_blocks unsafe_route even when standing right next to trunk (world-05): dig trunk directly!
@@ -2937,6 +3000,8 @@ class HybridSkillExecutor:
                                 if _dist3d(cur_t, tp) <= 4.5:
                                     await self._substep(ctx, 'dig_block', {'position': {'x': int(tp['x']), 'y': int(tp['y']), 'z': int(tp['z'])}, 'collect': True})
                                     await self._refresh_obs(ctx)
+                                elif isinstance(c_tr_res, dict) and c_tr_res.get('code') == 'unsafe_route' and 'water' in str(c_tr_res.get('message', '')).lower():
+                                    water_blocked_patches.add((int(tp['x']) // 8, int(tp['z']) // 8))
                             if c_ok or _count_matching(ctx.inventory(), WOOD_LOGS) > existing_logs or _wood_equiv(ctx.inventory()) >= target_wood_equiv:
                                 existing_logs = _count_matching(ctx.inventory(), WOOD_LOGS)
                                 gathered_round = True
@@ -3074,6 +3139,8 @@ class HybridSkillExecutor:
                                 await self._refresh_obs(ctx)
                     elif not wp.get('force_swim_out') and in_w:
                         await self._escape_water_to_dry_ground(ctx)
+                    if moved_ok:
+                        water_blocked_log_types.clear()
                     nearby = set((ctx.obs.get('nearby_blocks') or {}).get('names') or [])
                     candidates = [b for b in WOOD_LOGS if b in nearby] + [b for b in candidates if b not in nearby]
                 else:
@@ -3172,9 +3239,54 @@ class HybridSkillExecutor:
                     return True
         return False
 
-    async def _quarry_for_stone(self, ctx, target_cobble):
+    async def _quarry_for_stone(self, ctx, target_cobble, *, deadline=None):
         if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
             return False
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        soft_quarry = {'dirt', 'grass_block', 'sand', 'red_sand', 'gravel', 'podzol', 'coarse_dirt', 'clay', 'mycelium', 'mud', 'snow_block', 'farmland', 'rooted_dirt'}
+
+        async def _ensure_quarry_pick_for(bname_q):
+            """Wave-40 (P0-3): Use hand on soft dirt/soil, auto-upgrade to stone_pickaxe once cobble>=3,
+            and NEVER bare-hand dig stone for 7.6s when pickaxe breaks!"""
+            if bname_q in soft_quarry:
+                return 'hand'
+            # Upgrade wooden_pickaxe -> stone_pickaxe immediately once we have >=3 cobble!
+            if not _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES[:4]) and int(ctx.inventory().get('cobblestone', 0)) >= 3:
+                inv_q = ctx.inventory()
+                if int(inv_q.get('stick', 0)) < 2 and (_count_matching(inv_q, PLANK_TYPES) + _count_matching(inv_q, WOOD_LOGS) * 4) >= 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                if int(ctx.inventory().get('stick', 0)) >= 2:
+                    c_up, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                    if c_up:
+                        await self._refresh_obs(ctx)
+                        await self._reclaim_nearby_crafting_table(ctx)
+            cur_p = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
+            if cur_p:
+                return cur_p
+            # Pickaxe broke mid-quarry! Try emergency local craft before aborting (never bare-hand stone!).
+            inv_q2 = ctx.inventory()
+            wood_p = _count_matching(inv_q2, PLANK_TYPES) + _count_matching(inv_q2, WOOD_LOGS) * 4
+            if int(inv_q2.get('cobblestone', 0)) >= 3 and (int(inv_q2.get('stick', 0)) >= 2 or wood_p >= 2):
+                if int(inv_q2.get('stick', 0)) < 2:
+                    await self._ensure_planks(ctx, 2)
+                    if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                        await self._safe_craft(ctx, 'stick', 4)
+                if int(ctx.inventory().get('stick', 0)) >= 2:
+                    await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                    await self._refresh_obs(ctx)
+                    await self._reclaim_nearby_crafting_table(ctx)
+            elif wood_p >= 3 and (int(inv_q2.get('stick', 0)) >= 2 or wood_p >= 5):
+                await self._ensure_planks(ctx, 5)
+                if int(ctx.inventory().get('stick', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                    await self._safe_craft(ctx, 'stick', 4)
+                if int(ctx.inventory().get('stick', 0)) >= 2:
+                    await self._safe_craft(ctx, 'wooden_pickaxe', 1)
+                    await self._refresh_obs(ctx)
+                    await self._reclaim_nearby_crafting_table(ctx)
+            return _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         bx, by, bz = int(math.floor(float(cur['x']))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur['z'])))
         skip_air = {'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow'}
@@ -3227,13 +3339,13 @@ class HybridSkillExecutor:
         # Strict 1-block-per-step staircase down to at most 6 blocks deep (on 1-wide watery island, stay at surface layer step<=2).
         max_quarry_steps = 7 if chosen_check_sides else 3
         for step in range(1, max_quarry_steps):
-            if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+            if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble or (deadline is not None and time.monotonic() >= deadline):
                 break
             ceiling_y = min(by + 1, by - step + 3)
             floor_y = (by - step) if chosen_check_sides else (by - min(step, 2))
             step_failed = False
             for y in range(ceiling_y, floor_y - 1, -1):
-                if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble or (deadline is not None and time.monotonic() >= deadline):
                     break
                 dp = {'x': bx + dx * step, 'y': y, 'z': bz + dz * step}
                 i_ok, info, _ = await self._substep(ctx, 'inspect_block', {'position': dp}, record_step=False)
@@ -3256,15 +3368,18 @@ class HybridSkillExecutor:
                     break
                 if bname in ('stone', 'cobblestone'):
                     exposed_stone = True
+                q_tool = await _ensure_quarry_pick_for(bname)
+                if not q_tool:
+                    return exposed_stone
                 use_collect = by > 64
-                d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': use_collect})
+                d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': use_collect, 'tool': q_tool})
                 if not d_ok and isinstance(d_err, dict):
                     if (d_err.get('details') or {}).get('dug'):
                         # Block already broken; only pickup hit unsafe_route -> step-in below collects drop cleanly.
                         d_ok = True
                         await asyncio.sleep(0.2)
                     elif use_collect and d_err.get('code') in ('unsafe_route', 'path_not_found'):
-                        d_ok, d_err2, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': False})
+                        d_ok, d_err2, _ = await self._substep(ctx, 'dig_block', {'position': dp, 'collect': False, 'tool': q_tool})
                         if d_ok or (isinstance(d_err2, dict) and (d_err2.get('details') or {}).get('dug')):
                             d_ok = True
                             await asyncio.sleep(0.25)
@@ -3295,10 +3410,10 @@ class HybridSkillExecutor:
         # Once inside the stone layer, mine horizontally forward instead of eroding the staircase behind us.
         if exposed_stone and last_step >= 1 and int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
             for s in range(last_step + 1, last_step + 9):
-                if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble or (deadline is not None and time.monotonic() >= deadline):
                     break
                 for y in (tunnel_floor + 2, tunnel_floor + 1, tunnel_floor):
-                    if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                    if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble or (deadline is not None and time.monotonic() >= deadline):
                         break
                     tp = {'x': bx + dx * s, 'y': y, 'z': bz + dz * s}
                     i_ok, info, _ = await self._substep(ctx, 'inspect_block', {'position': tp}, record_step=False)
@@ -3311,14 +3426,17 @@ class HybridSkillExecutor:
                         continue
                     if await self._quarry_cell_has_hazard(ctx, tp['x'], tp['y'], tp['z'], check_falling_above=(y == tunnel_floor + 2)):
                         return exposed_stone
+                    q_tool2 = await _ensure_quarry_pick_for(bname)
+                    if not q_tool2:
+                        return exposed_stone
                     use_collect2 = by > 64
-                    d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': use_collect2})
+                    d_ok, d_err, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': use_collect2, 'tool': q_tool2})
                     if not d_ok and isinstance(d_err, dict):
                         if (d_err.get('details') or {}).get('dug'):
                             d_ok = True
                             await asyncio.sleep(0.2)
                         elif use_collect2 and d_err.get('code') in ('unsafe_route', 'path_not_found'):
-                            d_ok, d_err2, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': False})
+                            d_ok, d_err2, _ = await self._substep(ctx, 'dig_block', {'position': tp, 'collect': False, 'tool': q_tool2})
                             if d_ok or (isinstance(d_err2, dict) and (d_err2.get('details') or {}).get('dug')):
                                 d_ok = True
                                 await asyncio.sleep(0.25)
@@ -3346,6 +3464,7 @@ class HybridSkillExecutor:
     async def _run_stone_age(self, ctx, args):
         stone_start = time.monotonic()
         STONE_AGE_WALL_CAP = 210.0
+        stone_deadline = stone_start + STONE_AGE_WALL_CAP
         target_cobble = int(args.get('target_cobblestone', 16))
         await self._escape_water_to_dry_ground(ctx)
         if self._is_dangerous_surface_night(ctx):
@@ -3406,9 +3525,9 @@ class HybridSkillExecutor:
                     if isinstance(d_err, dict) and d_err.get('code') == 'unsafe_route':
                         unsafe_hits += 1
         # If no dry surface stone exists nearby, dig a safe shallow dry surface quarry; if coastal water blocked it, move inland & retry!
-        if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
-            await self._quarry_for_stone(ctx, target_cobble)
-            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
+        if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline:
+            await self._quarry_for_stone(ctx, target_cobble, deadline=stone_deadline)
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 base_y = float(base_p.get('y', 64))
                 # If standing on tree canopy leaves/logs after wood gathering (w04 cliff/spruce ledge!), break leaf beneath feet or step onto solid ground!
@@ -3418,8 +3537,8 @@ class HybridSkillExecutor:
                 if 'leaves' in u_name:
                     await self._substep(ctx, 'dig_block', {'position': {'x': bx0, 'y': by0 - 1, 'z': bz0}, 'collect': False}, record_step=False)
                     await self._refresh_obs(ctx)
-                    await self._quarry_for_stone(ctx, target_cobble)
-            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
+                    await self._quarry_for_stone(ctx, target_cobble, deadline=stone_deadline)
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 base_y = float(base_p.get('y', 64))
                 # On flat sea-level swamps/shores (Y<=64), seek elevated dry ground (Y>=65); on cliffs/ridges (Y>64.5, w04!), seek nearby solid ground off the cliff edge!
@@ -3433,6 +3552,8 @@ class HybridSkillExecutor:
                         ]
                         elev.sort(key=lambda p: (-float(p['y']), _dist3d(base_p, p)))
                         for ep in elev[:4]:
+                            if time.monotonic() >= stone_deadline:
+                                break
                             if not await self._is_dry_surface_block(ctx, ep):
                                 continue
                             await self._substep(ctx, 'navigate_1321', {
@@ -3442,14 +3563,14 @@ class HybridSkillExecutor:
                             await self._refresh_obs(ctx)
                             now_p = ctx.obs.get('position') or base_p
                             if float(now_p.get('y', base_y)) >= 65.0 or _dist3d(base_p, now_p) >= 4.0:
-                                await self._quarry_for_stone(ctx, target_cobble)
+                                await self._quarry_for_stone(ctx, target_cobble, deadline=stone_deadline)
                                 if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
                                     break
-            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline:
                 base_p = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 inland_tries = 0
                 for ox, oz in ((14, 0), (0, 14), (-14, 0), (0, -14), (16, 16), (-16, 16), (-16, -16), (16, -16)):
-                    if (time.monotonic() - stone_start) >= STONE_AGE_WALL_CAP:
+                    if time.monotonic() >= stone_deadline:
                         break
                     if inland_tries >= 4:
                         break
@@ -3465,23 +3586,25 @@ class HybridSkillExecutor:
                     now_p = ctx.obs.get('position') or base_p
                     if math.hypot(float(now_p.get('x', 0)) - float(base_p.get('x', 0)), float(now_p.get('z', 0)) - float(base_p.get('z', 0))) >= 4.0:
                         inland_tries += 1
-                        await self._quarry_for_stone(ctx, target_cobble)
+                        await self._quarry_for_stone(ctx, target_cobble, deadline=stone_deadline)
                         if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
                             break
             # World-01 coastal fix + night underground mining: carve safe 1x2 downward staircase into dry stone!
-            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')) and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
                 for heading_st in ('north', 'east', 'south', 'west'):
-                    if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
+                    if int(ctx.inventory().get('cobblestone', 0)) >= target_cobble or time.monotonic() >= stone_deadline:
                         break
                     ok_st, _, _ = await self._substep(ctx, 'dig_staircase', {'direction': heading_st, 'steps': 8}, record_step=False)
                     await self._refresh_obs(ctx)
                     if ok_st or int(ctx.inventory().get('cobblestone', 0)) >= 8:
                         break
             # Cliff/ridge solid-ground relocation + safe vertical stone pit fallback (fixes w04 steps=1 unsupported_floor:air!)
-            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')) and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
                 bp2 = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 by2 = float(bp2.get('y', 64))
                 for g_blk in ('grass_block', 'dirt', 'stone', 'podzol'):
+                    if time.monotonic() >= stone_deadline:
+                        break
                     ok_gb, gb_list, _ = await self._substep(ctx, 'find_blocks', {'block': g_blk, 'radius': 28, 'limit': 32}, record_step=False)
                     if not (ok_gb and isinstance(gb_list, list) and gb_list):
                         continue
@@ -3494,6 +3617,8 @@ class HybridSkillExecutor:
                     cands_g.sort(key=lambda p: _dist3d(bp2, p))
                     moved_st = False
                     for gp in cands_g[:4]:
+                        if time.monotonic() >= stone_deadline:
+                            break
                         if not await self._is_dry_surface_block(ctx, gp):
                             continue
                         await self._substep(ctx, 'navigate_1321', {
@@ -3504,9 +3629,11 @@ class HybridSkillExecutor:
                         now_g = ctx.obs.get('position') or bp2
                         if _dist3d(bp2, now_g) >= 2.5:
                             moved_st = True
-                            await self._quarry_for_stone(ctx, target_cobble)
-                            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble:
+                            await self._quarry_for_stone(ctx, target_cobble, deadline=stone_deadline)
+                            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline:
                                 for h_st in ('north', 'east', 'south', 'west'):
+                                    if time.monotonic() >= stone_deadline:
+                                        break
                                     ok_s2, _, _ = await self._substep(ctx, 'dig_staircase', {'direction': h_st, 'steps': 8}, record_step=False)
                                     await self._refresh_obs(ctx)
                                     if ok_s2 or int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
@@ -3514,7 +3641,7 @@ class HybridSkillExecutor:
                             break
                     if moved_st or int(ctx.inventory().get('cobblestone', 0)) >= target_cobble:
                         break
-            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+            if int(ctx.inventory().get('cobblestone', 0)) < target_cobble and time.monotonic() < stone_deadline and not (ctx.obs.get('in_water') or ctx.obs.get('submerged')) and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES):
                 # Controlled 2x1 shallow vertical shaft directly into solid cliff/ridge beneath feet (safe: verifies solid non-liquid below before every cut!)
                 bp3 = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 sx, sy, sz = int(math.floor(float(bp3.get('x', 0)))), int(math.floor(float(bp3.get('y', 64)))), int(math.floor(float(bp3.get('z', 0))))
@@ -3664,6 +3791,8 @@ class HybridSkillExecutor:
         return cooked_total
 
     async def _run_smelt_iron_gear(self, ctx, args):
+        smelt_skill_start = time.monotonic()
+        SMELT_SKILL_WALL_CAP = 300.0
         target_ingots = int(args.get('target_ingots', 8))
         keep_ingots = max(0, int(args.get('keep_ingots', 0)))
         # Wave-24D: Once diamond_pickaxe is owned, automatically reserve iron for flint_and_steel (+ bucket if missing)
@@ -3815,6 +3944,32 @@ class HybridSkillExecutor:
             pick_refills = 0
             cover_refills = 0
             while _mine_attempt < 5:
+                if (time.monotonic() - smelt_skill_start) >= (SMELT_SKILL_WALL_CAP - 45.0):
+                    break
+                # Wave-40 (P0-5): Ensure >=2 stone_pickaxe BEFORE entering mine_iron when holding cobble+wood,
+                # eliminating 140s mid-cut need_pickaxe aborts (world-03/04) while honoring Wave-32B diamond_pickaxe stick reserve!
+                _inv_pre = ctx.inventory()
+                _se_pre = int(_inv_pre.get('stick', 0)) + (_count_matching(_inv_pre, PLANK_TYPES) // 2) * 4 + _count_matching(_inv_pre, WOOD_LOGS) * 8
+                _need_dp_pre = (
+                    int(_inv_pre.get('diamond', 0)) >= 3
+                    and not _has_equipped_or_inv(ctx.obs, _inv_pre, 'diamond_pickaxe')
+                    and _count_item_owned(ctx.obs, _inv_pre, 'stone_pickaxe') >= 1
+                )
+                if (
+                    not has_iron_pick
+                    and _count_item_owned(ctx.obs, _inv_pre, 'stone_pickaxe') < 2
+                    and _stone_material_count(_inv_pre) >= 3
+                    and (not _need_dp_pre or _se_pre >= 4)
+                ):
+                    if int(ctx.inventory().get('stick', 0)) < 2 and (_count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4) >= 2:
+                        await self._ensure_planks(ctx, 2)
+                        if _count_matching(ctx.inventory(), PLANK_TYPES) >= 2:
+                            await self._safe_craft(ctx, 'stick', 4)
+                    if int(ctx.inventory().get('stick', 0)) >= 2:
+                        c_pre, _ = await self._safe_craft(ctx, 'stone_pickaxe', 1)
+                        if c_pre:
+                            await self._refresh_obs(ctx)
+                            await self._reclaim_nearby_crafting_table(ctx)
                 if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
                     await self._escape_water_to_dry_ground(ctx)
                     if ctx.obs.get('in_water') or ctx.obs.get('submerged'):
@@ -3933,7 +4088,7 @@ class HybridSkillExecutor:
                                 if not isinstance(dp, dict) or float(dp.get('y', 0)) < 63.0:
                                     continue
                                 dx0, dz0 = float(dp['x']), float(dp['z'])
-                                if any(math.hypot(dx0 - bx0, dz0 - bz0) < 7.0 for bx0, bz0 in blocked_landings):
+                                if any(math.hypot(dx0 - bx0, dz0 - bz0) < 10.0 for bx0, bz0 in blocked_landings):
                                     continue
                                 await self._substep(ctx, 'navigate_1321', {
                                     'position': {'x': int(dp['x']), 'y': int(dp['y']) + 1, 'z': int(dp['z'])},
@@ -3942,7 +4097,7 @@ class HybridSkillExecutor:
                                 await self._refresh_obs(ctx)
                                 if not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
                                     now_p0 = ctx.obs.get('position') or cur
-                                    if all(math.hypot(float(now_p0.get('x', 0)) - bx0, float(now_p0.get('z', 0)) - bz0) >= 4.0 for bx0, bz0 in blocked_landings):
+                                    if all(math.hypot(float(now_p0.get('x', 0)) - bx0, float(now_p0.get('z', 0)) - bz0) >= 10.0 for bx0, bz0 in blocked_landings):
                                         moved = True
                                         break
                             if moved:
@@ -3962,7 +4117,7 @@ class HybridSkillExecutor:
                             continue
                         now_p = ctx.obs.get('position') or cur
                         nx, nz = float(now_p.get('x', 0)), float(now_p.get('z', 0))
-                        if all(math.hypot(nx - bx0, nz - bz0) >= 3.5 for bx0, bz0 in blocked_landings):
+                        if all(math.hypot(nx - bx0, nz - bz0) >= 10.0 for bx0, bz0 in blocked_landings):
                             moved = True
                             break
                     if moved:
@@ -4311,7 +4466,8 @@ class HybridSkillExecutor:
         if (
             has_iron_pick_now
             and not has_any_bucket
-            and target_ingots >= 9
+            and target_ingots >= 6
+            and (time.monotonic() - smelt_skill_start) < (SMELT_SKILL_WALL_CAP - 60.0)
             and int(ctx.inventory().get('iron_ingot', 0)) < 3
             and float((ctx.obs.get('position') or {}).get('y', 64)) >= -8.0
             and float(ctx.obs.get('health', 20)) >= 14.0
@@ -4986,6 +5142,10 @@ class HybridSkillExecutor:
         initial_diamonds = int(ctx.inventory().get('diamond', 0))
         start_pos_skill = dict(ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0})
         start_y_skill = float(start_pos_skill.get('y', 64))
+        diamond_skill_start = time.monotonic()
+        DIAMOND_SKILL_WALL_CAP = 420.0
+        stagnant_cell_key = None
+        stagnant_cell_streak = 0
         recent_seg_positions = []
         stagnant_windows = 0
         deep_dry_streak = 0
@@ -5011,13 +5171,97 @@ class HybridSkillExecutor:
             await self._try_scoop_water_bucket(ctx, radius=32)
             await self._refresh_obs(ctx)
 
+        async def _walled_off_close_hostile_vecs():
+            """Wave-40 (P1-3): Return list of (vx, vz) vectors to close hostiles if ALL close hostiles are
+            strictly behind a 2-block-tall solid wall (never creepers <=4.0m); return None if ANY hostile is exposed!"""
+            cur_w = ctx.obs.get('position') or {}
+            if not isinstance(cur_w, dict) or 'x' not in cur_w:
+                return None
+            px_w, py_w, pz_w = float(cur_w['x']), float(cur_w.get('y', 0)), float(cur_w['z'])
+            fx_w, fy_w, fz_w = int(math.floor(px_w)), int(math.floor(py_w)), int(math.floor(pz_w))
+            close_h = []
+            for ent in _iter_entities(ctx.obs.get('nearby_entities')):
+                if ent.get('type') != 'hostile':
+                    continue
+                ep = ent.get('position') or ent.get('pos')
+                if not isinstance(ep, dict) or 'x' not in ep:
+                    return None
+                d3 = _dist3d(cur_w, ep)
+                dy_h = abs(float(ep.get('y', py_w)) - py_w)
+                if d3 <= 6.0 and (dy_h <= 3.5 or d3 <= 3.5):
+                    ename = str(ent.get('name') or '').lower()
+                    if 'creeper' in ename and d3 <= 4.5:
+                        return None
+                    close_h.append((float(ep['x']) - px_w, float(ep['z']) - pz_w, ep))
+            if not close_h:
+                return None
+            open_wall = {'', 'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'torch', 'wall_torch', 'short_grass', 'tall_grass', 'cobweb'}
+            vecs = []
+            for vx, vz, ep in close_h:
+                hx_w, hz_w = int(math.floor(float(ep['x']))), int(math.floor(float(ep['z'])))
+                # Check intermediate grid cells between bot and hostile: MUST have solid rock at BOTH feet (y) and head (y+1)!
+                steps_w = max(1, int(math.ceil(math.hypot(vx, vz))))
+                checked = set()
+                walled = False
+                for st in range(1, steps_w + 1):
+                    frac = st / (steps_w + 1.0)
+                    cx_w = int(math.floor(px_w + vx * frac))
+                    cz_w = int(math.floor(pz_w + vz * frac))
+                    if (cx_w, cz_w) == (fx_w, fz_w) or (cx_w, cz_w) == (hx_w, hz_w) or (cx_w, cz_w) in checked:
+                        continue
+                    checked.add((cx_w, cz_w))
+                    ok0, i0, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx_w, 'y': fy_w, 'z': cz_w}}, record_step=False)
+                    ok1, i1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx_w, 'y': fy_w + 1, 'z': cz_w}}, record_step=False)
+                    n0 = str((i0 or {}).get('name', '')) if (ok0 and isinstance(i0, dict)) else ''
+                    n1 = str((i1 or {}).get('name', '')) if (ok1 and isinstance(i1, dict)) else ''
+                    if n0 not in open_wall and n1 not in open_wall:
+                        walled = True
+                        break
+                if not walled:
+                    # Also check the immediate 1-block neighbor face toward the hostile (for dist ~1.5-2.2 behind a 1-thick wall!)
+                    sdx = 1 if vx > 0.35 else (-1 if vx < -0.35 else 0)
+                    sdz = 1 if vz > 0.35 else (-1 if vz < -0.35 else 0)
+                    face_cands = []
+                    if abs(vx) >= abs(vz) and sdx != 0:
+                        face_cands.append((fx_w + sdx, fz_w))
+                        if sdz != 0:
+                            face_cands.append((fx_w, fz_w + sdz))
+                    elif sdz != 0:
+                        face_cands.append((fx_w, fz_w + sdz))
+                        if sdx != 0:
+                            face_cands.append((fx_w + sdx, fz_w))
+                    for cx_w, cz_w in face_cands:
+                        if (cx_w, cz_w) == (hx_w, hz_w) or (cx_w, cz_w) in checked:
+                            continue
+                        ok0, i0, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx_w, 'y': fy_w, 'z': cz_w}}, record_step=False)
+                        ok1, i1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': cx_w, 'y': fy_w + 1, 'z': cz_w}}, record_step=False)
+                        n0 = str((i0 or {}).get('name', '')) if (ok0 and isinstance(i0, dict)) else ''
+                        n1 = str((i1 or {}).get('name', '')) if (ok1 and isinstance(i1, dict)) else ''
+                        if n0 not in open_wall and n1 not in open_wall:
+                            walled = True
+                            break
+                if not walled:
+                    return None
+                vecs.append((vx, vz))
+            return vecs
+
         for seg in range(max_segments):
+            if seg > 0 and (time.monotonic() - diamond_skill_start) >= DIAMOND_SKILL_WALL_CAP:
+                stop_reason = 'wall_budget'
+                break
             hp_now = float(ctx.obs.get('health', 20))
             same_lvl_dist = self._nearest_same_level_hostile_dist(ctx, max_dy=3.5)
             any_hostile_dist = self._nearest_hostile_dist(ctx)
-            if same_lvl_dist <= 6.0 or any_hostile_dist <= (3.5 if hp_now >= 12.0 else 6.0) or hp_now < 8.0:
+            walled_hostile_vecs = None
+            if hp_now < 8.0:
                 stop_reason = 'hostile_or_low_health'
                 break
+            if same_lvl_dist <= 6.0 or any_hostile_dist <= (3.5 if hp_now >= 12.0 else 6.0):
+                if hp_now >= 14.0:
+                    walled_hostile_vecs = await _walled_off_close_hostile_vecs()
+                if not walled_hostile_vecs:
+                    stop_reason = 'hostile_or_low_health'
+                    break
             await self._safe_auto_eat(ctx)
             await self._drop_junk_if_full(ctx, min_empty_slots=5, max_drops=4)
             await self._maintain_and_place_torch(ctx, min_spacing=9)
@@ -5119,14 +5363,22 @@ class HybridSkillExecutor:
             seg_max_steps = 12
             # Wave-31B: If same-level hostile (e.g. skeleton@9.3 + creeper@10.2) is within 12.5m,
             # NEVER launch a 12-step mine_diamonds_step straight toward it! Steer away into solid rock (max_steps=4) or stop safely.
-            if same_lvl_dist <= 12.5:
+            if same_lvl_dist <= 12.5 or walled_hostile_vecs:
                 from .nether_portal import CARDINAL_HEADINGS, HEADING_DELTA, NetherPortalBuilder, AIR_BLOCKS, NON_SOLID_BLOCKS
                 nb_d = NetherPortalBuilder(self, ctx)
                 _, _, h_pos_m = nb_d._nearest_same_level_hostile(max_dist=13.5)
                 cur_m = ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
                 fxm, fym, fzm = math.floor(float(cur_m.get('x', 0))), math.floor(float(cur_m.get('y', -54))), math.floor(float(cur_m.get('z', 0)))
                 cand_m = list(CARDINAL_HEADINGS)
-                if h_pos_m is not None:
+                if walled_hostile_vecs:
+                    # Wave-40 (P1-3): NEVER dig through the wall toward a walled-off close hostile!
+                    # Strictly filter to headings pointing away (dot <= 0) from EVERY close walled-off hostile!
+                    cand_m = [
+                        d for d in cand_m
+                        if all(HEADING_DELTA[d][0] * vx_w + HEADING_DELTA[d][1] * vz_w <= 0.1 for vx_w, vz_w in walled_hostile_vecs)
+                    ]
+                    cand_m.sort(key=lambda d: max(HEADING_DELTA[d][0] * vx_w + HEADING_DELTA[d][1] * vz_w for vx_w, vz_w in walled_hostile_vecs))
+                elif h_pos_m is not None:
                     vxm = float(h_pos_m['x']) - float(cur_m.get('x', 0))
                     vzm = float(h_pos_m['z']) - float(cur_m.get('z', 0))
                     cand_m.sort(key=lambda d: HEADING_DELTA[d][0] * vxm + HEADING_DELTA[d][1] * vzm)
@@ -5138,7 +5390,7 @@ class HybridSkillExecutor:
                         solid_dir_m = dm_try
                         break
                 if solid_dir_m is None:
-                    if same_lvl_dist > 7.5 and hp_now >= 14.0 and cand_m:
+                    if not walled_hostile_vecs and same_lvl_dist > 7.5 and hp_now >= 14.0 and cand_m:
                         # Wave-34B (world-03 11.2m distant cave skeleton): steer maximally away from the distant mob instead of deadlocking at step_count=0!
                         cur_dir = cand_m[0]
                         seg_max_steps = 4
@@ -5325,14 +5577,20 @@ class HybridSkillExecutor:
                                         any_tunnel_moved = True
                                         consecutive_blocked = max(0, consecutive_blocked - 1)
                                         break
-                            # Underground hazard/aquifer/cave-ledge: break out horizontally across ALL 4 headings with protected=True!
+                            # Wave-40 (P0-1): Replenish cover blocks AT MOST ONCE per blocked segment BEFORE testing 4 headings
+                            # (fixes world-03 calling _ensure_cover_blocks 4x per segment = 520 unsafe_route digs for 39 minutes!).
                             if not any_tunnel_moved:
+                                if _cover_block_count(ctx.inventory()) < 4:
+                                    await self._ensure_cover_blocks(ctx, min_blocks=12)
+                                    await self._refresh_obs(ctx)
+                                cover_refill_tried = (_cover_block_count(ctx.inventory()) < 4)
                                 for h_off in range(len(headings)):
                                     try_dir = headings[(headings.index(cur_dir) + h_off) % len(headings)]
                                     moved_any = False
                                     for _ in range(2):
                                         ok_tun, res_tun, _ = await self._substep(ctx, 'dig_tunnel', {'direction': try_dir, 'steps': 4, 'protected': True}, record_step=False)
-                                        if not ok_tun and _has_no_building_blocks_reason(res_tun):
+                                        if not ok_tun and _has_no_building_blocks_reason(res_tun) and not cover_refill_tried:
+                                            cover_refill_tried = True
                                             await self._ensure_cover_blocks(ctx, min_blocks=12)
                                             await self._refresh_obs(ctx)
                                             if _cover_block_count(ctx.inventory()) >= 4:
@@ -5343,6 +5601,8 @@ class HybridSkillExecutor:
                                         any_tunnel_moved = True
                                     if moved_any:
                                         cur_dir = try_dir
+                                        break
+                                    if cover_refill_tried and _cover_block_count(ctx.inventory()) < 4 and _has_no_building_blocks_reason(res_tun):
                                         break
                                 await self._refresh_obs(ctx)
                             # Flooded aquifer / boxed-in pocket recovery (world-01 Y=30): climb 4-5 blocks UNDERGROUND (cap Y<=42, NEVER surface at night!) to bypass over the aquifer ceiling!
@@ -5402,6 +5662,18 @@ class HybridSkillExecutor:
                                             break
                                     if relocated_cave:
                                         break
+                                if not relocated_cave:
+                                    cur_st_k = (int(math.floor(cx0)) // 3, int(math.floor(cy0)) // 3, int(math.floor(cz0)) // 3)
+                                    if cur_st_k == stagnant_cell_key:
+                                        stagnant_cell_streak += 1
+                                    else:
+                                        stagnant_cell_key = cur_st_k
+                                        stagnant_cell_streak = 1
+                                    if stagnant_cell_streak >= 2:
+                                        stop_reason = code or 'stagnant_descent'
+                                        break
+                                else:
+                                    stagnant_cell_streak = 0
                         continue
                     stop_reason = code
                     break
@@ -5684,13 +5956,29 @@ class HybridSkillExecutor:
                     obs_c = await self._refresh_obs(ctx)
                     pos_c = (obs_c or {}).get('position') or {}
                     if isinstance(pos_c, dict) and 'x' in pos_c and 'y' in pos_c and 'z' in pos_c:
-                        hx, hy, hz = int(math.floor(float(pos_c['x']))), int(math.floor(float(pos_c['y']))) + 1, int(math.floor(float(pos_c['z'])))
-                        i_ok, hinfo, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': hx, 'y': hy, 'z': hz}}, record_step=False)
-                        hname = str((hinfo or {}).get('name', '')) if (i_ok and isinstance(hinfo, dict)) else ''
                         non_suff = {'', 'air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'torch', 'wall_torch', 'short_grass', 'tall_grass', 'fern', 'snow', 'vine', 'bedrock'}
-                        if hname not in non_suff:
-                            await self._substep(ctx, 'dig_block', {'position': {'x': hx, 'y': hy, 'z': hz}, 'collect': False}, record_step=False)
+                        soft_suff = {'gravel', 'sand', 'red_sand', 'dirt', 'grass_block', 'clay', 'snow_block'}
+                        # Wave-40 (P0-2): Pass ignore_suffocation_hurt=True so 0.5s suffocation ticks NEVER cancel the rescue dig_block
+                        # (fixes world-01 gravel suffocation death!), and loop up to 3 times for stacked falling gravel/sand!
+                        for _ in range(3):
+                            pos_c = (obs_c or {}).get('position') or pos_c
+                            hx, hy, hz = int(math.floor(float(pos_c['x']))), int(math.floor(float(pos_c['y']))) + 1, int(math.floor(float(pos_c['z'])))
+                            i_ok, hinfo, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': hx, 'y': hy, 'z': hz}}, record_step=False)
+                            hname = str((hinfo or {}).get('name', '')) if (i_ok and isinstance(hinfo, dict)) else ''
+                            if hname in non_suff:
+                                break
+                            dig_args = {
+                                'position': {'x': hx, 'y': hy, 'z': hz},
+                                'collect': False,
+                                'ignore_suffocation_hurt': True,
+                            }
+                            if hname in soft_suff:
+                                shovel = _has_any(ctx.inventory(), ctx.obs.get('held_item'), ('diamond_shovel', 'iron_shovel', 'stone_shovel', 'wooden_shovel'))
+                                dig_args['tool'] = shovel or 'hand'
+                            d_s_ok, _, _ = await self._substep(ctx, 'dig_block', dig_args, record_step=False)
                             obs_c = await self._refresh_obs(ctx)
+                            if not d_s_ok:
+                                break
                     oxy_c = (obs_c or {}).get('oxygen')
                     if bool((obs_c or {}).get('in_water') or (obs_c or {}).get('submerged')) or (oxy_c is not None and float(oxy_c) < 16.0):
                         await self._escape_water_to_dry_ground(ctx)

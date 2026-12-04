@@ -31,6 +31,7 @@ async function dispatch (session, name, args) {
     if (name !== 'control' && name !== 'connect') session.releaseHeld()
     const defaults = name === 'attack' || name === 'shoot' ? ['death'] : ['hurt', 'death']
     session.activeStopOn = Array.isArray(args.stop_on) ? [...args.stop_on, 'death'] : defaults
+    session.ignoreSuffocationHurt = Boolean(args && args.ignore_suffocation_hurt)
     session.interruptedBy = null
   }
 
@@ -60,7 +61,7 @@ async function dispatch (session, name, args) {
     session.log('API', name, 'FAIL', e.code || 'internal', e.message)
     return { status: 200, body: { ok: false, ms: Date.now() - t0, error: { code: e.code || 'internal', message: e.message, ...(e.extra || {}) } } }
   } finally {
-    if (locksAction) { session.busy = null; session.activeStopOn = null; session.applyPosture() }
+    if (locksAction) { session.busy = null; session.activeStopOn = null; session.ignoreSuffocationHurt = false; session.applyPosture() }
   }
 }
 

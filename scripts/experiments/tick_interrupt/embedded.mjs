@@ -72,6 +72,57 @@ function observe(tick=false){
   return {observation:{...hazardState(bot),combat_observation_schema:HOSTILE_HEALTH_SCHEMA,...(sfObs && {survival_food:sfObs}),...(equipment && {equipment}),...(meleeState && {melee_state:meleeState}),requested_remaining:request.remaining,handoff_locked:handoffBlocked(bot,mobs,handoffContext(sfObs)),block_mask:blocks.mask(origin),...(bowState && {bow_state:bowState}),position:point(p.toArray()),local_map:{radius:4,origin:origin.toArray(),layers},nearby_entities:mobs,...(shield && {shield_state:shield.state()}),...(food && {food_state:food.state()})},targets}
 }
 
+// Wave-40: Cliff / lava chasm guard so native interrupt moves never walk straight off a >=3-block drop (fixes world-02 Y=-14 -> Y=-32 skeleton fall!).
+function isHazardousCliffMove(origin, ddx, ddz){
+  if(!origin || typeof bot.blockAt !== 'function') return false
+  const foot=bot.blockAt(origin.offset(ddx,0,ddz))
+  if(!foot) return false
+  // Stepping into solid block (wall or 1-block step-up) is NOT a cliff drop.
+  if(foot.boundingBox !== 'empty') return false
+  const fName=String(foot.name || '')
+  if(fName==='lava' || fName==='flowing_lava') return true
+  // Check 1..3 blocks below destination: if ANY water or solid non-lava landing exists within drop<=2, it's safe.
+  // If dy=-1,-2,-3 are all empty/air (or first landing is lava), stepping forward is a >=3-block cliff or lava plunge!
+  for(const dy of [-1, -2, -3]){
+    const below=bot.blockAt(origin.offset(ddx, dy, ddz))
+    if(!below) return false
+    const bName=String(below.name || '')
+    if(bName==='lava' || bName==='flowing_lava') return true
+    if(bName==='water' || bName==='flowing_water') return false
+    if(below.boundingBox !== 'empty') return false
+  }
+  return true
+}
+
+function findSafeNonCliffDir(requestedDir){
+  const origin=current?.origin
+  const mePos=bot.entity?.position
+  if(!origin || !mePos) return null
+  const mobs=(current?.mobs ?? []).filter(m=>m && m.type==='hostile' && bot.entities[m.id]?.isValid!==false)
+  const nearest=mobs.length ? mobs.reduce((a,b)=>{
+    const da=bot.entities[a.id]?.position?.distanceTo(mePos) ?? (a.dist ?? 99)
+    const db=bot.entities[b.id]?.position?.distanceTo(mePos) ?? (b.dist ?? 99)
+    return db < da ? b : a
+  }, mobs[0]) : null
+  let best=null, bestScore=-Infinity
+  for(const [dName,[ddx,ddz]] of Object.entries(dirs)){
+    if(dName===requestedDir) continue
+    if(isHazardousCliffMove(origin, ddx, ddz)) continue
+    const foot=bot.blockAt(origin.offset(ddx,0,ddz))
+    const head=bot.blockAt(origin.offset(ddx,1,ddz))
+    const above=bot.blockAt(origin.offset(ddx,2,ddz))
+    const flatOpen=(foot?.boundingBox==='empty' && head?.boundingBox==='empty')
+    const stepUp=(foot?.boundingBox!=='empty' && head?.boundingBox==='empty' && above?.boundingBox==='empty')
+    if(!flatOpen && !stepUp) continue
+    let score=flatOpen ? 2 : 0
+    if(nearest?.position){
+      score += Math.hypot((mePos.x + ddx) - nearest.position.x, (mePos.z + ddz) - nearest.position.z)
+    }
+    if(score > bestScore){ bestScore=score; best={dir:dName, jump:stepUp} }
+  }
+  return best
+}
+
 function wallStuckDefense(requestedDir){
   const mePos=bot.entity?.position
   const mobs=current?.mobs ?? []
@@ -90,13 +141,14 @@ function wallStuckDefense(requestedDir){
     return shield.raise(hostiles)
   }
 
-  // Helper: find an open or 1-block-step-up cardinal escape away from nearest hostile (Wave-39F)
+  // Helper: find an open or 1-block-step-up cardinal escape away from nearest hostile (Wave-39F + Wave-40 cliff guard)
   const findEscapeDir=()=>{
     if(!current?.origin || !nearest.position) return null
     let bestFlat=null, bestFlatScore=-Infinity
     let bestStep=null, bestStepScore=-Infinity
     for(const [dName,[ddx,ddz]] of Object.entries(dirs)){
       if(dName===requestedDir) continue
+      if(isHazardousCliffMove(current.origin, ddx, ddz)) continue
       const foot=bot.blockAt(current.origin.offset(ddx,0,ddz))
       const head=bot.blockAt(current.origin.offset(ddx,1,ddz))
       const above=bot.blockAt(current.origin.offset(ddx,2,ddz))
@@ -118,6 +170,7 @@ function wallStuckDefense(requestedDir){
   if(unarmedSurface){
     const esc=findEscapeDir()
     if(esc){
+      if(current) current.effectiveMoveDir=esc.dir
       if(shield?.state().raised){moveFacing(bot,...dirs[esc.dir]); if(esc.jump) bot.setControlState('jump',true); return 'wall_stuck_redirect'}
       const key={东:'right',西:'left',南:'back',北:'forward'}[esc.dir]
       bot.setControlState(key,true); bot.setControlState('sprint',true); if(esc.jump) bot.setControlState('jump',true)
@@ -166,6 +219,7 @@ function wallStuckDefense(requestedDir){
   // Priority 4: Redirect from blocked wall direction to an ACTUALLY OPEN (or 1-block step-up) cardinal direction away from nearest hostile!
   const escP4=findEscapeDir()
   if(escP4){
+    if(current) current.effectiveMoveDir=escP4.dir
     if(shield?.state().raised){moveFacing(bot,...dirs[escP4.dir]); if(escP4.jump) bot.setControlState('jump',true); return 'wall_stuck_redirect'}
     const key={东:'right',西:'left',南:'back',北:'forward'}[escP4.dir]
     bot.setControlState(key,true); if(escP4.jump) bot.setControlState('jump',true); return 'wall_stuck_redirect'
@@ -177,6 +231,7 @@ function dispatch(a){
   if(a===HANDOFF) return 'handoff'
   if(a==='<nop>') return 'nop'
   if(a.startsWith('<向')){
+    if(current) current.effectiveMoveDir=null
     const curP=bot.entity?.position
     if(curP && lastMovePos){
       const moved=Math.hypot(curP.x - lastMovePos.x, curP.z - lastMovePos.z)
@@ -187,8 +242,28 @@ function dispatch(a){
       const override=wallStuckDefense(a[2])
       if(override) return override
     }
-    if(shield?.state().raised){moveFacing(bot,...dirs[a[2]]);return 'move'}
-    const key={东:'right',西:'left',南:'back',北:'forward'}[a[2]]
+    const reqDir=a[2]
+    if(current?.origin && dirs[reqDir] && isHazardousCliffMove(current.origin, dirs[reqDir][0], dirs[reqDir][1])){
+      const safeAlt=findSafeNonCliffDir(reqDir)
+      if(safeAlt){
+        if(current) current.effectiveMoveDir=safeAlt.dir
+        if(shield?.state().raised){moveFacing(bot,...dirs[safeAlt.dir]); if(safeAlt.jump) bot.setControlState('jump',true); return 'cliff_redirect'}
+        const altKey={东:'right',西:'left',南:'back',北:'forward'}[safeAlt.dir]
+        bot.setControlState(altKey,true); if(safeAlt.jump) bot.setControlState('jump',true); return 'cliff_redirect'
+      }
+      if(current) current.effectiveMoveDir=null
+      // No safe walking direction around chasm: raise shield if possible instead of stepping off the cliff!
+      const mobs=current?.mobs ?? []
+      if(shield && shield.state().can_raise && !shield.state().raised && mobs.length){
+        if(bot.targetDigBlock) bot.stopDigging()
+        food?.interrupt(); bow?.cancel()
+        shield.raise(mobs)
+      }
+      return 'cliff_blocked'
+    }
+    if(current) current.effectiveMoveDir=reqDir
+    if(shield?.state().raised){moveFacing(bot,...dirs[reqDir]);return 'move'}
+    const key={东:'right',西:'left',南:'back',北:'forward'}[reqDir]
     bot.setControlState(key,true); return 'move'
   }
   wallStuckCount=0
@@ -252,7 +327,7 @@ function dispatch(a){
            if (mob.name==='skeleton' || mob.name==='stray' || mob.name==='bogged') mob.archery=bowObservation(bot,bot.entities[mob.id])
          }
          shield.tick(mobs)
-         if (shield.state().raised && current.action?.startsWith('<向')) moveFacing(bot, ...dirs[current.action[2]])
+         if (shield.state().raised && current.effectiveMoveDir && dirs[current.effectiveMoveDir]) moveFacing(bot, ...dirs[current.effectiveMoveDir])
        }
        if (bow) bow.advance(physicsTicks, mobs)
      }

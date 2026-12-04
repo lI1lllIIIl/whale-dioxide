@@ -64,6 +64,7 @@ class Session {
     this.alive = true
     this.lastDeath = null
     this.activeStopOn = null
+    this.ignoreSuffocationHurt = false
     this.interruptedBy = null
     this.events = []
     this.seq = 0
@@ -139,8 +140,14 @@ class Session {
     if (this.events.length > 500) this.events.shift()
   }
 
-  interrupt(cause) {
+  interrupt(cause, meta = null) {
     if (!this.busy || !this.activeStopOn || !this.activeStopOn.includes(cause)) return
+    if (cause === 'hurt' && this.ignoreSuffocationHurt) {
+      const src = String(meta?.source || '').toLowerCase()
+      const hasEntity = Boolean(meta?.source_entity)
+      const isSuffocation = src === 'in_wall' || src === 'inwall' || src === 'cramming' || (!hasEntity && !src)
+      if (isSuffocation) return
+    }
     if (this.interruptedBy && cause !== 'death') return
     this.interruptedBy = cause
     if (!this.bot) return
@@ -602,7 +609,7 @@ class Session {
         const dmg = lastDamage && Date.now() - lastDamage.t < 1500 ? lastDamage : null
         lastDamage = null
         s.pushEvent('hurt', { health: +s.bot.health.toFixed(1), damage: +(lastHealth - s.bot.health).toFixed(1), ...(dmg ? { source: dmg.source, ...(dmg.source_entity ? { source_entity: dmg.source_entity } : {}) } : {}), ...(attacker ? { likely_attacker: attacker } : {}) })
-        s.interrupt('hurt')
+        s.interrupt('hurt', dmg)
       }
       lastHealth = s.bot.health
     })

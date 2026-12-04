@@ -531,3 +531,80 @@ test('embedded survival_food_v4 steps every 4 physics ticks, holds movement, and
   assert.deepEqual(frames[1].observation.melee_state, { ticks_since_attack: 4, cooldown_ticks: 12, ready: false })
   controller.stop()
 })
+
+test('Wave-40 P0-4D: native interrupt cliff guard redirects west cliff move to safe ground and blocks surrounded chasm', async (t) => {
+  const config = {
+    version: 3, protocol: 'survival_food_v4', decisionTicks: 4, meleeState: true,
+    actions: ['<\u5411\u4e1c>', '<\u5411\u897f>', '<\u5411\u5357>', '<\u5411\u5317>', '<\u4e3e\u76fe>', '<\u5c0401>', '<\u4ea4\u56de>', '<nop>'],
+    palette: {}, stoneNames: [], swordPriority: ['stone_sword'], huntMeat: {},
+  }
+  const runCase = async (surroundedByChasm) => {
+    const frames = []
+    let socketRef
+    const mock = t.mock.method(net, 'createConnection', () => {
+      const socket = new Duplex({
+        read() {},
+        write(data, _encoding, done) {
+          const msg = JSON.parse(data)
+          if (msg.registry) this.push(JSON.stringify(config) + '\n')
+          else frames.push(msg)
+          done()
+        },
+      })
+      socketRef = socket
+      queueMicrotask(() => socket.emit('connect'))
+      return socket
+    })
+    const skeleton = { id: 12, name: 'skeleton', type: 'hostile', position: new Vec3(0, -14, -8), width: .6, height: 1.99, isValid: true, metadata: [20], equipment: [null, null] }
+    const controls = []
+    const bot = Object.assign(new EventEmitter(), {
+      entity: { position: new Vec3(0.5, -14, 0.5), eyeHeight: 1.62, metadata: [] },
+      quickBarSlot: 0, heldItem: { name: 'stone_sword' },
+      entities: { 12: skeleton }, _client: new EventEmitter(),
+      registry: { blocksArray: [], entitiesByName: { skeleton: { metadataKeys: ['health'] }, player: { metadataKeys: ['living_entity_flags'] } } },
+      inventory: { slots: Array(46).fill(null), items: () => [{ name: 'stone_sword', slot: 36 }], firstEmptyHotbarSlot: () => 37 },
+      QUICK_BAR_START: 36,
+      game: { minY: -64 }, oxygenLevel: 20,
+      world: { raycast: () => null },
+      blockAt(p) {
+        if (surroundedByChasm) {
+          // Only center pillar (0, y<=-15, 0) is solid; all 4 cardinal neighbors drop >=3 blocks!
+          if (p.x === 0 && p.z === 0 && p.y <= -15) return { name: 'stone', boundingBox: 'block', type: 1 }
+          return { name: 'air', boundingBox: 'empty', type: 0 }
+        }
+        // West (-1, y, 0) is a deep open chasm (air down to dy=-3); East (+1, -15, 0) & South (0, -15, +1) have solid stone floor!
+        if (p.x === -1 && p.z === 0 && p.y <= -13 && p.y >= -17) return { name: 'air', boundingBox: 'empty', type: 0 }
+        if (p.y <= -15) return { name: 'stone', boundingBox: 'block', type: 1 }
+        return { name: 'air', boundingBox: 'empty', type: 0 }
+      },
+      look: async () => {},
+      clearControlStates() {},
+      setControlState(k, v) { if (v) controls.push(k) },
+      setQuickBarSlot() {},
+      attack() {},
+    })
+    const controller = tickController(bot)
+    await controller.start(1, [], [])
+    bot.emit('physicsTick')
+    assert.equal(frames.length, 1, `status=${JSON.stringify(controller.status())}`)
+    socketRef.push(JSON.stringify({ tick: 0, action: '<\u5411\u897f>', input_tokens: 10 }) + '\n')
+    await new Promise(r => setImmediate(r))
+    const status = controller.status()
+    controller.stop()
+    mock.mock.restore()
+    return { controls, status }
+  }
+
+  // Case 1: West is chasm, East/South safe -> redirects away from 'left' with cliff_redirect
+  const r1 = await runCase(false)
+  assert.ok(!r1.controls.includes('left'), `Must NOT step left into deep chasm! controls=${JSON.stringify(r1.controls)}`)
+  assert.ok(r1.controls.includes('back') || r1.controls.includes('right'), `Expected cliff_redirect to safe ground, got ${JSON.stringify(r1.controls)}`)
+  assert.equal(r1.status.dispatch.cliff_redirect, 1)
+
+  // Case 2: Surrounded on all 4 sides by deep chasm -> cliff_blocked, zero cardinal move keys pressed!
+  const r2 = await runCase(true)
+  assert.equal(r2.status.dispatch.cliff_blocked, 1)
+  for (const k of ['left', 'right', 'forward', 'back']) {
+    assert.ok(!r2.controls.includes(k), `Surrounded by chasm must NOT press ${k}! controls=${JSON.stringify(r2.controls)}`)
+  }
+})
