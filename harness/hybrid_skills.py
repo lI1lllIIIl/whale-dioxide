@@ -1582,8 +1582,12 @@ class HybridSkillExecutor:
                     to_dig.append((tx, ty + 1, tz, hi_name))
                 if lo_name not in air_blocks:
                     to_dig.append((tx, ty, tz, lo_name))
-                if open_only and to_dig:
-                    continue
+                # Wave-38B (world-03 no_support in 1-wide staircase when pickaxe broke):
+                # placing a 1x1 crafting_table/furnace into an already-open air cell only needs lo_name in air_blocks!
+                if open_only:
+                    if lo_name not in air_blocks:
+                        continue
+                    to_dig = []
                 if (not open_only) and (not to_dig):
                     continue
                 if to_dig and (not pick) and any(not _is_hand_clearable(bn) for _, _, _, bn in to_dig):

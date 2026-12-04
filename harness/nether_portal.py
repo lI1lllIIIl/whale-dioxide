@@ -483,13 +483,56 @@ class NetherPortalBuilder:
                     sealed_corridor = True
 
         # Wave-27A: If safely sealed behind a solid 2-block wall inside a 1x2 corridor (and hostile > 3.5m,
-        # not a creeper right on the wall <= 5m), STAY safely behind the wall and abort climbing cleanly —
-        # NEVER call _run_escape_and_heal to sprint 20 blocks backwards down a staircase into an open mob cave!
+        # not a creeper right on the wall <= 5m), STAY safely behind the wall on the 1st stall without sprinting down the staircase.
+        # Wave-38A (fixes world-02 Y=-5 & world-04 Y=-32 15-30m need_water_bucket freeze!):
+        # If STILL trapped at the exact same sealed cell on a 2nd+ call while mob lingers behind the rock wall,
+        # safely dig a protected 6-block horizontal tunnel directly AWAY from the mob through solid rock!
         need_escape = (not sealed_corridor) or h_dist <= 3.5 or (is_creeper and h_dist <= 5.0)
         if need_escape:
             if hasattr(self.ex, '_run_escape_and_heal'):
                 await self.ex._run_escape_and_heal(self.ctx, {'min_safe_distance': 16})
                 await self.ex._refresh_obs(self.ctx)
+        elif sealed_corridor:
+            cur_cell_key = (fx, fy, fz)
+            prev_key = getattr(self.ex, '_sealed_breakout_cell', None)
+            prev_cnt = int(getattr(self.ex, '_sealed_breakout_streak', 0))
+            streak = (prev_cnt + 1) if prev_key == cur_cell_key else 1
+            self.ex._sealed_breakout_cell = cur_cell_key
+            self.ex._sealed_breakout_streak = streak
+            if streak >= 2 and float(self.ctx.obs.get('health', 20)) >= 12.0 and self._tunnel_dig_tool() is not None and h_pos is not None:
+                dx_h2 = float(h_pos['x']) - float(cur.get('x', 0))
+                dz_h2 = float(h_pos['z']) - float(cur.get('z', 0))
+                if abs(dx_h2) >= abs(dz_h2):
+                    away_order = [('west' if dx_h2 >= 0 else 'east'), 'north', 'south']
+                else:
+                    away_order = [('north' if dz_h2 >= 0 else 'south'), 'east', 'west']
+                for td_away in away_order:
+                    adx, adz = HEADING_DELTA[td_away]
+                    # Require solid rock immediately ahead (never breach open cave air!) and no falling roof!
+                    open_chk = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
+                    a_lo = await self._inspect((fx + adx, fy, fz + adz))
+                    a_hi = await self._inspect((fx + adx, fy + 1, fz + adz))
+                    if a_lo in open_chk or a_hi in open_chk:
+                        continue
+                    has_fall = False
+                    for sg in (1, 2):
+                        for dyg in (1, 2, 3):
+                            if (await self._inspect((fx + adx * sg, fy + dyg, fz + adz * sg))) in FALLING_BLOCKS:
+                                has_fall = True
+                                break
+                        if has_fall:
+                            break
+                    if has_fall:
+                        continue
+                    t_ok_aw, _, _ = await self.ex._substep(
+                        self.ctx, 'dig_tunnel',
+                        self._with_dig_tool({'direction': td_away, 'steps': 6}, tunnel=True, protected=True),
+                        record_step=False,
+                    )
+                    await self.ex._refresh_obs(self.ctx)
+                    if t_ok_aw:
+                        self.ex._sealed_breakout_streak = 0
+                        break
 
         h_after, c_after, _ = self._nearest_same_level_hostile(max_dist=16.0)
         if h_after <= 12.0 or (c_after and h_after <= 10.0):
