@@ -3241,6 +3241,11 @@ class NetherPortalBuilder:
             return True, {'already_in_nether': True, 'entered_nether': True, 'dimension': self.ctx.obs.get('dimension')}
         if hasattr(self.ex, '_safe_auto_eat'):
             await self.ex._safe_auto_eat(self.ctx)
+        if float((self.ctx.obs or {}).get('health', 20)) <= 15.0:
+            if hasattr(self.ex, '_equip_best_weapon'):
+                await self.ex._equip_best_weapon(self.ctx)
+            if int(self.ctx.inventory().get('shield', 0)) > 0:
+                await self.ex._substep(self.ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'}, record_step=False)
         if int(self.ctx.inventory().get('crafting_table', 0)) <= 0 and hasattr(self.ex, '_reclaim_nearby_crafting_table'):
             await self.ex._reclaim_nearby_crafting_table(self.ctx, max_dist=16.0, max_dy=6.0)
 
