@@ -3522,11 +3522,33 @@ class HybridSkillExecutor:
             if has_shield and int(ctx.inventory().get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
                 await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'})
             nearest = min((_dist3d(pos, h.get('position') or h.get('pos')) for h in hostiles), default=float('inf'))
-            ranged_close = any(
-                str(h.get('name', '')).lower() in ('skeleton', 'stray', 'bogged', 'pillager', 'witch', 'blaze')
-                and _dist3d(pos, h.get('position') or h.get('pos')) <= 16.0
-                for h in hostiles
+            ranged_hostiles = sorted(
+                [
+                    h for h in hostiles
+                    if str(h.get('name', '')).lower() in ('skeleton', 'stray', 'bogged', 'pillager', 'witch', 'blaze', 'ghast')
+                    and _dist3d(pos, h.get('position') or h.get('pos')) <= 16.0
+                ],
+                key=lambda h: _dist3d(pos, h.get('position') or h.get('pos')),
             )
+            ranged_close = bool(ranged_hostiles)
+            cur_ey = float(pos.get('y', 64))
+            in_water = bool(ctx.obs.get('in_water') or ctx.obs.get('submerged'))
+
+            # Shield-first reflex against ranged attackers (aims directly at skeleton/ranged mob via official /use_item!)
+            # Prevents taking 3-4 free arrows when trapped in water or narrow underground caves before retreating.
+            if has_shield and ranged_hostiles and (in_water or cur_ey < 56.0 or float(ctx.obs.get('health', 20)) <= 12.0):
+                rh0 = ranged_hostiles[0]
+                ok_sh0 = False
+                if rh0.get('id') is not None:
+                    ok_sh0, _, _ = await self._substep(ctx, 'use_item', {
+                        'item': 'shield', 'entity_id': int(rh0['id']), 'ms': 1400,
+                    }, record_step=False)
+                if not ok_sh0 and await self._set_shield_posture(True):
+                    shield_raised = True
+                    await asyncio.sleep(1.0)
+                    await self._set_shield_posture(False)
+                    shield_raised = False
+
             ate = False
             if nearest > 6.0:
                 ate = await self._eat_if_needed(ctx, max_health=16, force_if_hungry=True)
@@ -3543,7 +3565,7 @@ class HybridSkillExecutor:
                 await self._refresh_obs(ctx)
                 pos = ctx.obs.get('position') or pos
 
-            # Ensure shield is lowered BEFORE sprinting so official /posture never slows escape!
+            # Ensure persistent /posture shield is lowered BEFORE sprinting so movement isn't slowed!
             if ctx.obs.get('blocking'):
                 await self._set_shield_posture(False)
 
@@ -3558,13 +3580,21 @@ class HybridSkillExecutor:
             angles = (0.0, 0.7854, -0.7854, 1.5708, -1.5708, 2.3562, -2.3562)
             retreated = False
             barricaded = False
+            aborted_dead = False
             start_x, start_z = float(pos['x']), float(pos['z'])
 
             if cur_ey < 56.0:
                 # Wave-40 (P0-4D): Underground/cavern escape MUST stay on bounded same-Y local hops (never 2D cliff drop).
+                # Cap total failed hops when in water / under ranged fire so we NEVER burn 16s eating arrows before shielding/barricading!
                 ug_dist = min(6, max(4, safe_dist // 2))
+                max_ug_tries = 3 if (in_water or ranged_close) else 5
+                ug_timeout = 2200 if (in_water or ranged_close) else 3500
+                ug_tries = 0
                 for dist_try in (ug_dist, max(3, ug_dist // 2)):
                     for ang in angles:
+                        if ug_tries >= max_ug_tries:
+                            break
+                        ug_tries += 1
                         ca, sa = math.cos(ang), math.sin(ang)
                         rx, rz = ux * ca - uz * sa, ux * sa + uz * ca
                         escape_pos = {
@@ -3572,25 +3602,33 @@ class HybridSkillExecutor:
                             'y': int(math.floor(cur_ey)),
                             'z': int(round(start_z + rz * dist_try)),
                         }
-                        ok_mv, _, _ = await self._substep(
+                        ok_mv, _, err_mv = await self._substep(
                             ctx, 'navigate_1321',
-                            {'position': escape_pos, 'timeout': 4000, **nav_extra},
+                            {'position': escape_pos, 'timeout': ug_timeout, **nav_extra},
                         )
                         if ok_mv:
                             retreated = True
                             break
-                    if retreated:
+                        if isinstance(err_mv, dict) and err_mv.get('code') in ('dead', 'not_ready'):
+                            aborted_dead = True
+                            break
+                    if retreated or aborted_dead or ug_tries >= max_ug_tries:
                         break
-                # Dead-end cave fallback: place a barricade block toward threat and/or briefly shield incoming arrow
-                if not retreated and hostiles:
-                    nearest_h = min(hostiles, key=lambda h: _dist3d(pos, h.get('position') or h.get('pos')))
-                    barricaded = await self._place_creeper_blast_shield(ctx, nearest_h)
+                # Dead-end cave / water-trap fallback: aim shield at threat FIRST, then place 2-block barricade!
+                if not retreated and not aborted_dead and hostiles:
+                    nearest_h = ranged_hostiles[0] if ranged_hostiles else min(hostiles, key=lambda h: _dist3d(pos, h.get('position') or h.get('pos')))
                     if has_shield and (ranged_close or nearest <= 8.0):
-                        if await self._set_shield_posture(True):
+                        ok_sh1 = False
+                        if nearest_h.get('id') is not None:
+                            ok_sh1, _, _ = await self._substep(ctx, 'use_item', {
+                                'item': 'shield', 'entity_id': int(nearest_h['id']), 'ms': 1400,
+                            }, record_step=False)
+                        if not ok_sh1 and await self._set_shield_posture(True):
                             shield_raised = True
                             await asyncio.sleep(1.2)
                             await self._set_shield_posture(False)
                             shield_raised = False
+                    barricaded = await self._place_creeper_blast_shield(ctx, nearest_h)
             else:
                 for idx_ang, ang in enumerate((0.0, 0.7854, -0.7854, 1.5708, -1.5708)):
                     ca, sa = math.cos(ang), math.sin(ang)
@@ -4883,8 +4921,9 @@ class HybridSkillExecutor:
                     'max_steps': _dyn_steps,
                     '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells, key=lambda c: abs(c[0] - float(cur.get('x', 0))) + abs(c[1] - float(cur.get('y', 16))) + abs(c[2] - float(cur.get('z', 0))))[:250]],
                 })
+                await self._refresh_obs(ctx)
                 if not self._is_under_table_reclaim_threat(ctx):
-                    await self._pickup_valuable_drops(ctx, max_dist=10.0, targets=frozenset(('raw_iron', 'iron_ingot', 'coal', 'crafting_table')))
+                    await self._pickup_valuable_drops(ctx, max_dist=16.0, targets=frozenset(('raw_iron', 'iron_ingot', 'coal', 'crafting_table')))
                     await self._mine_reach_coal_opportunistic(ctx, max_dist=5.0, max_blocks=4)
                 if isinstance(m_res, dict):
                     mining_info = m_res.get('mining') if 'mining' in m_res else m_res

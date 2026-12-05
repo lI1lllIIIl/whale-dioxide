@@ -141,7 +141,57 @@ class HttpCombatInterruptTests(unittest.IsolatedAsyncioTestCase):
         executor = HybridSkillExecutor(FakeGame(), fake_execute)
         with patch('harness.hybrid_skills.asyncio.sleep', new_callable=AsyncMock):
             await executor({'id': 'c2', 'function': {'name': 'skill_escape_and_heal'}}, {'min_safe_distance': 16})
-        self.assertEqual(posture_calls, [{'shield': True}, {}])
+        self.assertGreaterEqual(len(posture_calls), 2)
+        self.assertEqual(posture_calls[-2:], [{'shield': True}, {}])
+        self.assertEqual(len(posture_calls) % 2, 0)
+
+
+
+    async def test_escape_raises_aimed_shield_first_and_caps_water_retries_against_skeleton(self):
+        from unittest.mock import AsyncMock
+        from harness.hybrid_skills import HybridSkillExecutor, _SkillContext
+
+        calls = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            calls.append((name, dict(args)))
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': -5770.3, 'y': -3.8, 'z': 11744.3},
+                    'health': 9.8, 'food': 20, 'in_water': True, 'submerged': False,
+                    'offhand_item': {'name': 'shield', 'count': 1},
+                    'inventory': {'cobblestone': 64, 'stone_sword': 1},
+                    'nearby_entities': [
+                        {'id': 57432, 'type': 'hostile', 'name': 'skeleton', 'position': {'x': -5770.3, 'y': -3.0, 'z': 11751.8}},
+                    ],
+                }}}
+            if name == 'navigate_1321':
+                return {'status': 'failed', 'error': {'code': 'timeout', 'message': 'pathfinding timed out'}}
+            if name == 'use_item':
+                return {'status': 'succeeded', 'data': {'result': {'used': 'shield'}}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _SkillContext({'id': 'sh1'}, {
+            'position': {'x': -5770.3, 'y': -3.8, 'z': 11744.3},
+            'health': 9.8, 'food': 20, 'in_water': True, 'submerged': False,
+            'offhand_item': {'name': 'shield', 'count': 1},
+            'inventory': {'cobblestone': 64, 'stone_sword': 1},
+            'nearby_entities': [
+                {'id': 57432, 'type': 'hostile', 'name': 'skeleton', 'position': {'x': -5770.3, 'y': -3.0, 'z': 11751.8}},
+            ],
+        }, {'cobblestone': 64, 'stone_sword': 1})
+        await ex._run_escape_and_heal(ctx, {'min_safe_distance': 16})
+        # Shield MUST be raised aimed at skeleton (entity_id=57432) BEFORE any navigate_1321 attempt!
+        shield_idxs = [i for i, (n, a) in enumerate(calls) if n == 'use_item' and a.get('item') == 'shield' and a.get('entity_id') == 57432]
+        nav_idxs = [i for i, (n, _) in enumerate(calls) if n == 'navigate_1321']
+        self.assertTrue(shield_idxs, f"Expected aimed use_item shield call, got {calls}")
+        self.assertTrue(nav_idxs, f"Expected navigate_1321 attempts, got {calls}")
+        self.assertLess(shield_idxs[0], nav_idxs[0], "Must raise shield facing skeleton BEFORE navigate_1321!")
+        # Water retries MUST be capped at <= 3 (not 14x4000ms = 56s!)
+        self.assertLessEqual(len(nav_idxs), 3, f"Too many underground water retries: {len(nav_idxs)}")
 
 
 if __name__ == '__main__':

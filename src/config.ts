@@ -18,7 +18,7 @@ const str: Schema = { type: 'string', minLength: 1, maxLength: 500 }
 const num = (minimum: number, maximum: number): Schema => ({ type: 'integer', minimum, maximum })
 const obj = (properties: Record<string, Schema>): Schema => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false })
 const runtimeSchema = { ...obj({ connect_timeout_ms: num(1000, 120000), tool_timeout_ms: num(100, 300000),
-  cancellation_grace_ms: num(10, 5000), run_timeout_ms: num(1000, 3600000), stop_on_damage: { type: 'boolean' },
+  cancellation_grace_ms: num(10, 5000), run_timeout_ms: num(1000, 86400000), stop_on_damage: { type: 'boolean' },
   respawn_on_death: { type: 'boolean' } }),
   required: ['connect_timeout_ms', 'tool_timeout_ms', 'cancellation_grace_ms', 'run_timeout_ms', 'stop_on_damage'] }
 export const configSchema = obj({

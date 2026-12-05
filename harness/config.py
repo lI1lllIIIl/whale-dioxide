@@ -46,7 +46,7 @@ def read_config(path):
     if type(config['schema_version']) is not int or config['schema_version'] != 1:
         raise ValueError('Expected harness schema v1')
     Mode(config['initial_mode'])
-    integer(config['max_turns'], 1, 1000, 'max_turns')
+    integer(config['max_turns'], 1, 50000, 'max_turns')
     integer(config['history_turns'], 1, 50, 'history_turns')
     if config['max_context_chars'] is not None:
         integer(config['max_context_chars'], 1, 1000000, 'max_context_chars')
