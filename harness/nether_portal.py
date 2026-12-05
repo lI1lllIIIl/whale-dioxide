@@ -167,6 +167,82 @@ class NetherPortalBuilder:
         self.ctx = ctx
         self._dry_origin_before_water: tuple[int, int, int] | None = None
 
+    async def _has_solid_ceiling(self, max_h: int = 8) -> bool:
+        """Return True if solid terrain blocks exist overhead (still inside a hill/mountain, not open sky)."""
+        if not hasattr(self.ex, '_substep'):
+            return False
+        cur = self.ctx.obs.get('position') or {}
+        if not isinstance(cur, dict) or 'x' not in cur:
+            return False
+        fx = math.floor(float(cur['x']))
+        fy = math.floor(float(cur.get('y', 64)))
+        fz = math.floor(float(cur['z']))
+        for dy in range(2, max_h + 1):
+            b = await self._inspect((fx, fy + dy, fz))
+            if not b or b in AIR_BLOCKS or b in NON_SOLID_BLOCKS:
+                continue
+            if 'leaves' in b or 'log' in b or 'water' in b or 'ice' in b or 'vine' in b:
+                continue
+            return True
+        return False
+
+    async def _ensure_disposable_dig_pickaxe(self) -> None:
+        """Auto-craft a stone_pickaxe when only diamond/netherite pickaxe remains, preserving diamond durability for obsidian."""
+        if not (hasattr(self.ex, '_ensure_crafting_table') and hasattr(self.ex, '_safe_craft')):
+            return
+        inv = self.ctx.inventory()
+        held = self.ctx.obs.get('held_item')
+        if any(int(inv.get(p, 0)) > 0 or held == p for p in ('iron_pickaxe', 'stone_pickaxe')):
+            return
+        if not any(int(inv.get(p, 0)) > 0 or held == p for p in ('diamond_pickaxe', 'netherite_pickaxe')):
+            return
+        stone_cnt = (
+            int(inv.get('cobblestone', 0))
+            + int(inv.get('cobbled_deepslate', 0))
+            + int(inv.get('blackstone', 0))
+        )
+        if stone_cnt < 3 or int(inv.get('crafting_table', 0)) <= 0:
+            return
+        obs = self.ctx.obs or {}
+        if obs.get('in_water') or obs.get('submerged') or obs.get('in_lava'):
+            return
+        h_d, _, _ = self._nearest_same_level_hostile(max_dist=12.0)
+        if h_d <= 12.0:
+            return
+        cur = obs.get('position') or {}
+        fail_pos = getattr(self.ex, '_stone_pick_craft_fail_pos', None)
+        if isinstance(fail_pos, dict) and isinstance(cur, dict) and 'x' in cur and _dist3(cur, fail_pos) < 3.0:
+            return
+        if int(inv.get('stick', 0)) < 2:
+            wood_avail = sum(
+                int(cnt) * (4 if name.endswith('_log') or name.endswith('_stem') else 1)
+                for name, cnt in inv.items()
+                if name.endswith('_planks') or name.endswith('_log') or name.endswith('_stem')
+            )
+            if wood_avail < 2:
+                return
+            if hasattr(self.ex, '_ensure_planks'):
+                await self.ex._ensure_planks(self.ctx, 2)
+            await self.ex._safe_craft(self.ctx, 'stick', 4)
+            await self.ex._refresh_obs(self.ctx)
+            if int(self.ctx.inventory().get('stick', 0)) < 2:
+                self.ex._stone_pick_craft_fail_pos = dict(cur) if isinstance(cur, dict) else None
+                return
+        table_ok = await self.ex._ensure_crafting_table(self.ctx)
+        if not table_ok:
+            self.ex._stone_pick_craft_fail_pos = dict(cur) if isinstance(cur, dict) else None
+            return
+        try:
+            await self.ex._safe_craft(self.ctx, 'stone_pickaxe', 1)
+            await self.ex._refresh_obs(self.ctx)
+        finally:
+            if hasattr(self.ex, '_reclaim_nearby_crafting_table'):
+                await self.ex._reclaim_nearby_crafting_table(self.ctx)
+        if int(self.ctx.inventory().get('stone_pickaxe', 0)) > 0:
+            self.ex._stone_pick_craft_fail_pos = None
+        else:
+            self.ex._stone_pick_craft_fail_pos = dict(cur) if isinstance(cur, dict) else None
+
     def _tunnel_dig_tool(self) -> str | None:
         inv = self.ctx.inventory()
         held = self.ctx.obs.get('held_item')
@@ -571,6 +647,19 @@ class NetherPortalBuilder:
                                 record_step=False,
                             )
                             await self.ex._refresh_obs(self.ctx)
+                elif h_pos is not None:
+                    # Horizontal dig_tunnel blocked on all away headings (e.g. unsupported_floor drop or gravel):
+                    # try ascending staircase away from hostile through solid rock!
+                    for td_up in away_order:
+                        udx, udz = HEADING_DELTA[td_up]
+                        if (udx * dx_h2 + udz * dz_h2) > 0.1:
+                            continue
+                        if await _has_falling_ahead(fx, fy, fz, udx, udz):
+                            continue
+                        cl_up = await self._ascend_staircase_steps(td_up, steps=4, stop_on_gravel=True)
+                        await self.ex._refresh_obs(self.ctx)
+                        if cl_up > 0:
+                            break
 
         h_after, c_after, _ = self._nearest_same_level_hostile(max_dist=16.0)
         if h_after <= 12.0 or (c_after and h_after <= 10.0):
@@ -608,6 +697,7 @@ class NetherPortalBuilder:
           immediately seal any open 2-block doorway toward the hostile, rotate into SOLID rock away
           from the hostile (steps<=4), or abort cleanly if exposed within 8.5m (creeper 10.5m).
         """
+        await self._ensure_disposable_dig_pickaxe()
         # Wave-31A: Extend cave skeleton awareness to 22m so dig_staircase never walks down open cave air into skeleton@19.5m!
         h_dist, is_creeper, h_pos = self._nearest_same_level_hostile(max_dist=22.0)
         use_heading = heading
@@ -706,6 +796,8 @@ class NetherPortalBuilder:
                 else:
                     ey = float(y)
                     edist = float(ent.get('dist') or ent.get('distance') or 99.0)
+                if ename == 'enderman' and edist > 3.0:
+                    continue
                 if abs(ey - float(y)) <= 6.0:
                     near_hostile = min(near_hostile, edist)
                     if 'creeper' in ename:
@@ -1217,8 +1309,9 @@ class NetherPortalBuilder:
                 int(math.floor(float(cur0['z']))),
             )
         init_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
-        init_rw = 10 if init_y_w < 63.0 else 48
-        init_ri = 8 if init_y_w < 63.0 else 36
+        init_buried = init_y_w < 63.0 or await self._has_solid_ceiling(max_h=6)
+        init_rw = 10 if init_buried else 48
+        init_ri = 8 if init_buried else 36
         if await self._try_acquire_local_water(radius_water=init_rw, radius_ice=init_ri):
             await self._escape_surface_water_to_shore()
             return True
@@ -1267,21 +1360,25 @@ class NetherPortalBuilder:
         if int(inv.get('bucket', 0)) <= 0 and int(inv.get('lava_bucket', 0)) <= 0:
             return False
         pre_y_w = float((self.ctx.obs.get('position') or {}).get('y', 64))
-        if await self._try_acquire_local_water(radius_water=(10 if pre_y_w < 63.0 else 48), radius_ice=(8 if pre_y_w < 63.0 else 36)):
+        pre_buried = pre_y_w < 63.0 or await self._has_solid_ceiling(max_h=6)
+        if await self._try_acquire_local_water(radius_water=(10 if pre_buried else 48), radius_ice=(8 if pre_buried else 36)):
             return True
+        await self._ensure_disposable_dig_pickaxe()
 
         # Ascend staircase bursts toward underground aquifers (Y=44 cap at night — NEVER expose to surface night!)
         # or surface rivers/oceans (Y=64 by day; 24 bursts reliably reaches surface from Y=-54 in a single call!).
         heading_idx = 0
         zero_climb_streak = 0
-        for _ in range(24):
+        for _ in range(32):
             cur_y = float((self.ctx.obs.get('position') or {}).get('y', 64))
             is_day_wb = (self.ctx.obs.get('time') or {}).get('is_day')
             if is_day_wb is None:
                 is_day_wb = self.ctx.obs.get('is_day', True)
             ceil_y = 64.0 if bool(is_day_wb) else 44.0
-            if cur_y >= ceil_y:
+            still_buried = bool(is_day_wb) and cur_y < 112.0 and await self._has_solid_ceiling(max_h=8)
+            if cur_y >= ceil_y and not still_buried:
                 break
+            await self._ensure_disposable_dig_pickaxe()
             climbed = await self._ascend_staircase_steps(CARDINAL_HEADINGS[heading_idx % 4], steps=8)
             if climbed == 0:
                 zero_climb_streak += 1
@@ -1301,8 +1398,9 @@ class NetherPortalBuilder:
             post_y_w = float((self.ctx.obs.get('position') or {}).get('y', cur_y))
             # While underground (Y<58), only scoop water right next to the staircase (radius<=10)
             # so pathfinding NEVER chases surface water above solid rock and drags the bot 36 blocks back down!
-            rw_step = 10 if post_y_w < 63.0 else 48
-            ri_step = 8 if post_y_w < 63.0 else 36
+            post_buried = post_y_w < 63.0 or await self._has_solid_ceiling(max_h=6)
+            rw_step = 10 if post_buried else 48
+            ri_step = 8 if post_buried else 36
             if await self._try_acquire_local_water(radius_water=rw_step, radius_ice=ri_step):
                 if (
                     float((self.ctx.obs.get('position') or {}).get('y', 64)) < 58.0
@@ -1500,10 +1598,18 @@ class NetherPortalBuilder:
                 if await self._try_acquire_local_water(radius_water=48, radius_ice=36):
                     return True
 
+        # Craft a fresh stone_pickaxe once safely on the surface before patrolling/descending
+        await self._ensure_disposable_dig_pickaxe()
+
         # Surface arid-biome long-range water search (deserts/badlands/plains): use persistent SurfaceExplorer + low-elevation gradient toward Y=62 rivers/oceans!
-        if cur_y_after >= 56.0 and hasattr(self.ex, '_surface_explorer'):
+        if cur_y_after >= 56.0 and hasattr(self.ex, '_surface_explorer') and not await self._has_solid_ceiling(max_h=6):
             explorer = self.ex._surface_explorer
             for _ in range(10):
+                is_day_pat = (self.ctx.obs.get('time') or {}).get('is_day')
+                if is_day_pat is None:
+                    is_day_pat = self.ctx.obs.get('is_day', True)
+                if not bool(is_day_pat):
+                    break
                 cur_p = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 sx, sy, sz = float(cur_p.get('x', 0)), float(cur_p.get('y', 64)), float(cur_p.get('z', 0))
                 wp = explorer.propose_waypoint(sx, sz, step=26)

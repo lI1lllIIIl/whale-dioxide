@@ -2545,6 +2545,9 @@ class HybridSkillExecutor:
             # Wave-28B: If pathfinder walked >=3.5 blocks DOWN a staircase without closing in, abort instead of spiraling to Y=49!
             if float(cur.get('y', cur_y)) <= cur_y - 3.5 and _dist3d(cur, target_pos) >= start_dist - 1.5:
                 return False
+            # Never let partial navigate_1321 walk backward down a staircase toward buried underground water (<Y=60) when stepwise_move failed!
+            if start_dist > 12.0 and _dist3d(cur, target_pos) >= start_dist - 1.5 and tgt_y <= float(cur.get('y', cur_y)) - 4.0 and tgt_y < 60.0:
+                return False
         ok_al, res_al, _ = await self._substep(ctx, 'navigate_1321', {
             'position': {'x': int(nav_goal['x']), 'y': int(nav_goal['y']), 'z': int(nav_goal['z'])},
             'range': 1.6 if bank_pos else approach_range, 'allow_partial': True, 'timeout': 3500,
@@ -2789,8 +2792,12 @@ class HybridSkillExecutor:
             if level is not None and str(level) != '0':
                 continue
             pos = entry['position']
+            wy_cand = float(pos.get('y', cur_y))
             max_water_dy = 28.0 if cur_y >= 58.0 else 4.5
-            if abs(float(pos.get('y', cur_y)) - cur_y) > max_water_dy:
+            if abs(wy_cand - cur_y) > max_water_dy:
+                continue
+            # From surface/high altitude (Y>=62), ignore distant buried underground cave water (Y<60, >10m away)
+            if cur_y >= 62.0 and wy_cand < 60.0 and _dist3d(cur, pos) > 10.0:
                 continue
             key = ('water', int(pos['x']), int(pos['y']), int(pos['z']))
             if key in self._unreachable_liquid_coords:
@@ -2825,9 +2832,8 @@ class HybridSkillExecutor:
             if failed_patches.get(pkey_cur, 0) >= 3:
                 continue
             if not await self._approach_liquid_safely(ctx, tpos):
-                cur_after = ctx.obs.get('position') or cur
-                if _dist3d(cur_after, tpos) <= 6.5:
-                    self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
+                self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
+                failed_patches[pkey_cur] = failed_patches.get(pkey_cur, 0) + 1
                 continue
             i_ok, i_res, _ = await self._substep(ctx, 'interact_with_item', {
                 'position': tpos,

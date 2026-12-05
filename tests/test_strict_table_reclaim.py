@@ -456,5 +456,112 @@ class StrictTableReclaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['inv'].get('lava_bucket', 0), 0)
 
 
+
+    async def test_surface_water_skips_buried_underground_cave_water_and_blacklists_failed_approach(self):
+        state = {'inv': {'bucket': 1}, 'pos': {'x': -5843.5, 'y': 67.0, 'z': 11996.5}}
+        approached = []
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 5.0, 'food': 11, 'is_day': True,
+                    'inventory': dict(state['inv']), 'nearby_entities': [],
+                }}}
+            if name == 'find_blocks' and args.get('block') == 'water':
+                return {'status': 'succeeded', 'data': {'result': [
+                    # Buried underground water 30m away at Y=57 MUST be skipped from Y=67!
+                    {'position': {'x': -5823, 'y': 57, 'z': 12016}, 'properties': {'level': 0}},
+                    # Unreachable surface water at Y=62: failing approach MUST blacklist & count patch!
+                    {'position': {'x': -5860, 'y': 62, 'z': 11996}, 'properties': {'level': 0}},
+                ]}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        async def fake_approach(ctx, tpos, **kw):
+            approached.append((tpos['x'], tpos['y'], tpos['z']))
+            return False
+        ex._approach_liquid_safely = fake_approach
+        ctx = _SkillContext({'id': 'wy1'}, {
+            'position': dict(state['pos']), 'health': 5.0, 'food': 11, 'is_day': True,
+            'inventory': dict(state['inv']), 'nearby_entities': [],
+        }, dict(state['inv']))
+        ok = await ex._try_scoop_water_bucket(ctx, radius=48)
+        self.assertFalse(ok)
+        self.assertEqual(approached, [(-5860, 62, 11996)])
+        self.assertIn(('water', -5860, 62, 11996), ex._unreachable_liquid_coords)
+        self.assertEqual(ex._failed_water_patch_counts.get((-5860 // 6, 62 // 4, 11996 // 6)), 1)
+
+    async def test_nether_portal_auto_crafts_stone_pickaxe_to_preserve_diamond_pickaxe(self):
+        from harness.nether_portal import NetherPortalBuilder
+        crafted = []
+        reclaimed = []
+        state = {'inv': {'diamond_pickaxe': 1, 'cobblestone': 64, 'stick': 4, 'crafting_table': 1}}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': 10.5, 'y': 70.0, 'z': 10.5}, 'health': 10.0, 'food': 12, 'is_day': True,
+                    'inventory': dict(state['inv']), 'nearby_entities': [],
+                }}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ex._ensure_crafting_table = AsyncMock(return_value=True)
+        async def fake_craft(ctx, item, count=1):
+            crafted.append((item, count))
+            if item == 'stone_pickaxe':
+                state['inv']['stone_pickaxe'] = state['inv'].get('stone_pickaxe', 0) + count
+                ctx.obs['inventory'] = dict(state['inv'])
+            return True
+        ex._safe_craft = fake_craft
+        async def fake_reclaim(ctx, **kw):
+            reclaimed.append(True)
+            return True
+        ex._reclaim_nearby_crafting_table = fake_reclaim
+        ctx = _SkillContext({'id': 'sp1'}, {
+            'position': {'x': 10.5, 'y': 70.0, 'z': 10.5}, 'health': 10.0, 'food': 12, 'is_day': True,
+            'inventory': dict(state['inv']), 'nearby_entities': [],
+        }, dict(state['inv']))
+        nb = NetherPortalBuilder(ex, ctx)
+        await nb._ensure_disposable_dig_pickaxe()
+        self.assertEqual(crafted, [('stone_pickaxe', 1)])
+        self.assertEqual(len(reclaimed), 1)
+        self.assertEqual(nb._tunnel_dig_tool(), 'stone_pickaxe')
+
+    async def test_nether_portal_keeps_climbing_above_y64_when_inside_mountain_ceiling(self):
+        from harness.nether_portal import NetherPortalBuilder
+        state = {'y': 64.0, 'climbs': 0}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': {'x': -5841.5, 'y': state['y'], 'z': 11996.5},
+                    'health': 10.0, 'food': 12, 'is_day': True,
+                    'inventory': {'bucket': 1, 'stone_pickaxe': 1}, 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                by = int(args['position']['y'])
+                return {'status': 'succeeded', 'data': {'result': {'name': 'stone' if by <= 74 else 'air'}}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _SkillContext({'id': 'mt1'}, {
+            'position': {'x': -5841.5, 'y': 64.0, 'z': 11996.5},
+            'health': 10.0, 'food': 12, 'is_day': True,
+            'inventory': {'bucket': 1, 'stone_pickaxe': 1}, 'nearby_entities': [],
+        }, {'bucket': 1, 'stone_pickaxe': 1})
+        nb = NetherPortalBuilder(ex, ctx)
+        self.assertTrue(await nb._has_solid_ceiling(max_h=8))
+        state['y'] = 75.0
+        ctx.obs['position']['y'] = 75.0
+        self.assertFalse(await nb._has_solid_ceiling(max_h=8))
+
+
 if __name__ == '__main__':
     unittest.main()
