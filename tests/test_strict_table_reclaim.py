@@ -175,6 +175,42 @@ class StrictTableReclaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mined, 0)
         self.assertEqual(dug, [])
 
+    async def test_unstick_rotates_away_from_liquid_at_cut_heading(self):
+        """Reproduces live 13:44 Y=22 bug: north hits water liquid_at_cut -> MUST rotate to dry east/south/west!"""
+        tried = []
+        state = {'pos': {'x': -6066.5, 'y': 22.0, 'z': 12272.5}}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 4.9, 'food': 14,
+                    'inventory': {'iron_pickaxe': 1}, 'held_item': 'iron_pickaxe', 'nearby_entities': [],
+                }}}
+            if name == 'dig_tunnel':
+                d = args.get('direction')
+                tried.append(d)
+                if d == 'north':
+                    return {'status': 'failed', 'error': {'code': 'liquid_at_cut', 'message': 'water'}}
+                state['pos']['x'] += 4.0
+                return {'status': 'succeeded', 'data': {'result': {'steps': 4}}}
+            return {'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        async def fake_choose(ctx, headings, inspect_fn=None):
+            return 'north', True
+        ex._choose_safe_heading_away_from_hazards = fake_choose
+        ctx = _SkillContext({'id': 'u1'}, {
+            'position': dict(state['pos']), 'health': 4.9, 'food': 14,
+            'inventory': {'iron_pickaxe': 1}, 'held_item': 'iron_pickaxe', 'nearby_entities': [],
+        }, {'iron_pickaxe': 1})
+        res = await ex._force_unstick_relocate(ctx, hard=False)
+        self.assertEqual(tried[0], 'north')
+        self.assertGreaterEqual(len(tried), 2)
+        self.assertNotEqual(res['heading'], 'north')
+        self.assertEqual(res['legs'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

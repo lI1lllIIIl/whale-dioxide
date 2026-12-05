@@ -1103,21 +1103,45 @@ class HybridSkillExecutor:
                 ctx, list(CARDINAL_HEADINGS), inspect_fn=nb._inspect
             )
             heading = heading or 'north'
+            headings_try = [heading, *(h for h in CARDINAL_HEADINGS if h != heading)]
+            used_heading = heading
             if hard and not is_solid:
-                await self._substep(
-                    ctx, 'dig_staircase',
-                    nb._with_dig_tool({'direction': heading, 'steps': 4}, tunnel=True, protected=True),
-                    record_step=False,
-                )
-                await self._refresh_obs(ctx)
-            for _ in range(2 if hard else 1):
-                await self._substep(
+                for h_try in headings_try:
+                    ok_st, _, _ = await self._substep(
+                        ctx, 'dig_staircase',
+                        nb._with_dig_tool({'direction': h_try, 'steps': 4}, tunnel=True, protected=True),
+                        record_step=False,
+                    )
+                    await self._refresh_obs(ctx)
+                    if ok_st:
+                        used_heading = h_try
+                        break
+            needed_legs = 2 if hard else 1
+            completed_legs = 0
+            for h_try in headings_try:
+                if completed_legs >= needed_legs:
+                    break
+                p_before = ctx.obs.get('position') or pos
+                ok_tun, _, _ = await self._substep(
                     ctx, 'dig_tunnel',
-                    nb._with_dig_tool({'direction': heading, 'steps': 4}, tunnel=True, protected=True),
+                    nb._with_dig_tool({'direction': h_try, 'steps': 4}, tunnel=True, protected=True),
                     record_step=False,
                 )
                 await self._refresh_obs(ctx)
-            return {'mode': 'underground_unstick', 'heading': heading, 'hard': hard}
+                p_after = ctx.obs.get('position') or p_before
+                moved_h = _dist3d(p_before, p_after) if ('x' in p_before and 'x' in p_after) else 0.0
+                if ok_tun or moved_h >= 1.5:
+                    used_heading = h_try
+                    completed_legs += 1
+                    if completed_legs < needed_legs:
+                        await self._substep(
+                            ctx, 'dig_tunnel',
+                            nb._with_dig_tool({'direction': h_try, 'steps': 4}, tunnel=True, protected=True),
+                            record_step=False,
+                        )
+                        await self._refresh_obs(ctx)
+                        completed_legs += 1
+            return {'mode': 'underground_unstick', 'heading': used_heading, 'hard': hard, 'legs': completed_legs}
         sx, sz = float(pos.get('x', 0)), float(pos.get('z', 0))
         wp = self._surface_explorer.propose_waypoint(sx, sz, step=(24 if hard else 16))
         await self._stepwise_move(ctx, {'x': wp['x'], 'z': wp['z']}, max_hop=14.0)
@@ -4933,17 +4957,44 @@ class HybridSkillExecutor:
                 and float((ctx.obs.get('position') or {}).get('y', 64)) < 62.0
                 and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
             ):
-                # Wave-33: If trapped underground with raw_iron>=3 but crafting_table=0 & wood=0 during daytime, climb to surface for logs!
+                # Wave-33+: If trapped underground with raw_iron>=3 but crafting_table=0 & wood=0 during daytime, climb to surface for logs!
+                # If overhead is blocked by water/gravel on all 4 headings (zero climb), sidestep horizontally 4 blocks on a dry heading first!
                 from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
                 climber_ct = NetherPortalBuilder(self, ctx)
                 hc_idx = 0
-                for _ in range(18):
+                zero_climb_streak = 0
+                for _ in range(20):
                     if self._is_dangerous_surface_night(ctx) or float((ctx.obs.get('position') or {}).get('y', 64)) >= 62.0:
                         break
                     cl_ct = await climber_ct._ascend_staircase_steps(CARDINAL_HEADINGS[hc_idx % 4], steps=8)
-                    if cl_ct < 3:
-                        hc_idx += 1
                     await self._refresh_obs(ctx)
+                    if cl_ct >= 3:
+                        zero_climb_streak = 0
+                    elif cl_ct > 0:
+                        zero_climb_streak = 0
+                        hc_idx += 1
+                    else:
+                        hc_idx += 1
+                        zero_climb_streak += 1
+                        if zero_climb_streak >= 4:
+                            # Overhead cell is blocked by adjacent liquid/gravel on ALL 4 directions -> tunnel 4 blocks sideways out from under it!
+                            sidestepped = False
+                            for s_off in range(4):
+                                s_dir = CARDINAL_HEADINGS[(hc_idx + s_off) % 4]
+                                p_b = ctx.obs.get('position') or {}
+                                ok_s, _, _ = await self._substep(
+                                    ctx, 'dig_tunnel',
+                                    climber_ct._with_dig_tool({'direction': s_dir, 'steps': 4}, tunnel=True, protected=True),
+                                    record_step=False,
+                                )
+                                await self._refresh_obs(ctx)
+                                p_a = ctx.obs.get('position') or p_b
+                                if ok_s or (_dist3d(p_b, p_a) if ('x' in p_b and 'x' in p_a) else 0.0) >= 1.5:
+                                    sidestepped = True
+                                    zero_climb_streak = 0
+                                    break
+                            if not sidestepped:
+                                break
                 if float((ctx.obs.get('position') or {}).get('y', 64)) >= 48.0 and not self._is_dangerous_surface_night(ctx):
                     for _ in range(2):
                         if _count_matching(ctx.inventory(), WOOD_LOGS) >= 2:
@@ -5393,16 +5444,24 @@ class HybridSkillExecutor:
                 'equipped': equipped,
                 'lava_scooped': lava_scooped,
             }
-        return (
-            smelted > 0 or bool(crafted) or lava_scooped or int(ctx.inventory().get('iron_ingot', 0)) >= 3,
-            {
-                'smelted': smelted,
-                'meat_cooked': meat_cooked,
-                'crafted': crafted,
-                'equipped': equipped,
-                'lava_scooped': lava_scooped,
-            },
-        )
+        ok_final = smelted > 0 or bool(crafted) or lava_scooped or int(ctx.inventory().get('iron_ingot', 0)) >= 3
+        ret_payload = {
+            'smelted': smelted,
+            'meat_cooked': meat_cooked,
+            'crafted': crafted,
+            'equipped': equipped,
+            'lava_scooped': lava_scooped,
+        }
+        if not ok_final:
+            inv_fin = ctx.inventory()
+            has_station_or_wood = (
+                int(inv_fin.get('crafting_table', 0)) > 0
+                or int(inv_fin.get('furnace', 0)) > 0
+                or _count_matching(inv_fin, PLANK_TYPES) + _count_matching(inv_fin, WOOD_LOGS) * 4 >= 4
+            )
+            if not has_station_or_wood:
+                ret_payload['reason'] = 'need_wood_for_crafting_table_and_fuel'
+        return ok_final, ret_payload
 
     async def _craft_surplus_diamond_gear(self, ctx):
         """Optional post-boots bridge: spend ONLY surplus diamonds already in inventory
