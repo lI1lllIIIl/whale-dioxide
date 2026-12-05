@@ -573,8 +573,11 @@ class HybridSkillExecutor:
             if not has_shield or dist >= 2.5:
                 placed = await self._place_creeper_blast_shield(ctx, creeper)
 
-            # Tier 2: Raise shield facing creeper whenever shield is owned
+            # Tier 2: Raise offhand shield facing creeper via official /look + /posture {'shield': True}
             if has_shield:
+                if await self._raise_shield_facing(ctx, creeper, hold_sec=2.0):
+                    return True
+                # Fallback for unit-test mocks without game._post('/posture'): keep legacy use_item path
                 if int(inv.get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
                     await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'}, record_step=False)
                 use_args = {'item': 'shield', 'ms': 2200}
@@ -3507,6 +3510,38 @@ class HybridSkillExecutor:
         except Exception:
             return False
 
+    async def _raise_shield_facing(self, ctx, target_entity=None, hold_sec: float = 1.4) -> bool:
+        """Aim at threat via official /look + raise offhand shield via /posture {'shield': True}.
+        Never uses /use_item for shield because mc-agent-api findItem() omits offhand slot 45 (throws missing_item!).
+        Always releases shield via /posture {} in finally."""
+        if not _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield'):
+            return False
+        if self.game is None or not hasattr(self.game, '_post'):
+            return False
+        if isinstance(target_entity, dict):
+            try:
+                if target_entity.get('id') is not None:
+                    await self.game._post('/look', entity_id=int(target_entity['id']))
+                else:
+                    ep = target_entity.get('position') or target_entity.get('pos')
+                    if isinstance(ep, dict) and all(k in ep for k in ('x', 'y', 'z')):
+                        await self.game._post('/look', x=float(ep['x']), y=float(ep['y']) + 1.0, z=float(ep['z']))
+            except Exception:
+                pass
+        raised = False
+        try:
+            res = await self.game._post('/posture', shield=True)
+            raised = True
+            if isinstance(res, dict) and res.get('blocking') is False:
+                return False
+            await asyncio.sleep(max(0.1, float(hold_sec)))
+            return True
+        except Exception:
+            return False
+        finally:
+            if raised:
+                await self._set_shield_posture(False)
+
     async def _run_escape_and_heal(self, ctx, args):
         safe_dist = int(args.get('min_safe_distance', 12))
         shield_raised = False
@@ -3534,20 +3569,10 @@ class HybridSkillExecutor:
             cur_ey = float(pos.get('y', 64))
             in_water = bool(ctx.obs.get('in_water') or ctx.obs.get('submerged'))
 
-            # Shield-first reflex against ranged attackers (aims directly at skeleton/ranged mob via official /use_item!)
-            # Prevents taking 3-4 free arrows when trapped in water or narrow underground caves before retreating.
-            if has_shield and ranged_hostiles and (in_water or cur_ey < 56.0 or float(ctx.obs.get('health', 20)) <= 12.0):
-                rh0 = ranged_hostiles[0]
-                ok_sh0 = False
-                if rh0.get('id') is not None:
-                    ok_sh0, _, _ = await self._substep(ctx, 'use_item', {
-                        'item': 'shield', 'entity_id': int(rh0['id']), 'ms': 1400,
-                    }, record_step=False)
-                if not ok_sh0 and await self._set_shield_posture(True):
-                    shield_raised = True
-                    await asyncio.sleep(1.0)
-                    await self._set_shield_posture(False)
-                    shield_raised = False
+            # Shield-first reflex against ranged attackers via official /look + /posture {'shield': True}!
+            # Works cleanly with offhand slot 45 (never hits /use_item missing_item bug) and prevents taking free arrows.
+            if has_shield and ranged_hostiles and (in_water or cur_ey < 56.0 or float(ctx.obs.get('health', 20)) <= 14.0):
+                await self._raise_shield_facing(ctx, ranged_hostiles[0], hold_sec=1.4)
 
             ate = False
             if nearest > 6.0:
@@ -3614,20 +3639,11 @@ class HybridSkillExecutor:
                             break
                     if retreated or aborted_dead or ug_tries >= max_ug_tries:
                         break
-                # Dead-end cave / water-trap fallback: aim shield at threat FIRST, then place 2-block barricade!
+                # Dead-end cave / water-trap fallback: aim offhand shield via /look + /posture FIRST, then place 2-block barricade!
                 if not retreated and not aborted_dead and hostiles:
                     nearest_h = ranged_hostiles[0] if ranged_hostiles else min(hostiles, key=lambda h: _dist3d(pos, h.get('position') or h.get('pos')))
                     if has_shield and (ranged_close or nearest <= 8.0):
-                        ok_sh1 = False
-                        if nearest_h.get('id') is not None:
-                            ok_sh1, _, _ = await self._substep(ctx, 'use_item', {
-                                'item': 'shield', 'entity_id': int(nearest_h['id']), 'ms': 1400,
-                            }, record_step=False)
-                        if not ok_sh1 and await self._set_shield_posture(True):
-                            shield_raised = True
-                            await asyncio.sleep(1.2)
-                            await self._set_shield_posture(False)
-                            shield_raised = False
+                        await self._raise_shield_facing(ctx, nearest_h, hold_sec=1.4)
                     barricaded = await self._place_creeper_blast_shield(ctx, nearest_h)
             else:
                 for idx_ang, ang in enumerate((0.0, 0.7854, -0.7854, 1.5708, -1.5708)):

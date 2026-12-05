@@ -147,15 +147,24 @@ class HttpCombatInterruptTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-    async def test_escape_raises_aimed_shield_first_and_caps_water_retries_against_skeleton(self):
+    async def test_escape_raises_aimed_offhand_posture_shield_first_for_skeleton_and_creeper(self):
         from unittest.mock import AsyncMock
         from harness.hybrid_skills import HybridSkillExecutor, _SkillContext
 
-        calls = []
+        events = []
+
+        class FakeGame:
+            async def _post(self, path, **kwargs):
+                events.append((path, dict(kwargs)))
+                if path == '/posture':
+                    return {'blocking': bool(kwargs.get('shield')), 'offhand': {'name': 'shield'}}
+                return {'yaw': 0.0, 'pitch': 0.0}
+            async def execute(self, call, args):
+                return await fake_exec(call, args)
 
         async def fake_exec(call, args):
             name = call['function']['name']
-            calls.append((name, dict(args)))
+            events.append((name, dict(args)))
             if name == 'observe':
                 return {'status': 'succeeded', 'data': {'result': {
                     'position': {'x': -5770.3, 'y': -3.8, 'z': 11744.3},
@@ -169,11 +178,10 @@ class HttpCombatInterruptTests(unittest.IsolatedAsyncioTestCase):
             if name == 'navigate_1321':
                 return {'status': 'failed', 'error': {'code': 'timeout', 'message': 'pathfinding timed out'}}
             if name == 'use_item':
-                return {'status': 'succeeded', 'data': {'result': {'used': 'shield'}}}
+                return {'status': 'failed', 'error': {'code': 'missing_item', 'message': 'offhand not in inventory'}}
             return {'status': 'succeeded', 'data': {'result': {}}}
 
-        g = AsyncMock(); g.execute = fake_exec
-        ex = HybridSkillExecutor(g, fake_exec)
+        ex = HybridSkillExecutor(FakeGame(), fake_exec)
         ctx = _SkillContext({'id': 'sh1'}, {
             'position': {'x': -5770.3, 'y': -3.8, 'z': 11744.3},
             'health': 9.8, 'food': 20, 'in_water': True, 'submerged': False,
@@ -183,15 +191,39 @@ class HttpCombatInterruptTests(unittest.IsolatedAsyncioTestCase):
                 {'id': 57432, 'type': 'hostile', 'name': 'skeleton', 'position': {'x': -5770.3, 'y': -3.0, 'z': 11751.8}},
             ],
         }, {'cobblestone': 64, 'stone_sword': 1})
-        await ex._run_escape_and_heal(ctx, {'min_safe_distance': 16})
-        # Shield MUST be raised aimed at skeleton (entity_id=57432) BEFORE any navigate_1321 attempt!
-        shield_idxs = [i for i, (n, a) in enumerate(calls) if n == 'use_item' and a.get('item') == 'shield' and a.get('entity_id') == 57432]
-        nav_idxs = [i for i, (n, _) in enumerate(calls) if n == 'navigate_1321']
-        self.assertTrue(shield_idxs, f"Expected aimed use_item shield call, got {calls}")
-        self.assertTrue(nav_idxs, f"Expected navigate_1321 attempts, got {calls}")
-        self.assertLess(shield_idxs[0], nav_idxs[0], "Must raise shield facing skeleton BEFORE navigate_1321!")
-        # Water retries MUST be capped at <= 3 (not 14x4000ms = 56s!)
-        self.assertLessEqual(len(nav_idxs), 3, f"Too many underground water retries: {len(nav_idxs)}")
+        with patch('harness.hybrid_skills.asyncio.sleep', new_callable=AsyncMock):
+            await ex._run_escape_and_heal(ctx, {'min_safe_distance': 16})
+        # MUST aim via /look(entity_id=57432) and raise via /posture(shield=True) BEFORE any navigate_1321, and NEVER call use_item for shield!
+        self.assertFalse(any(n == 'use_item' for n, _ in events), f"Must NOT call use_item for offhand shield: {events}")
+        look_idxs = [i for i, (n, a) in enumerate(events) if n == '/look' and a.get('entity_id') == 57432]
+        posture_on = [i for i, (n, a) in enumerate(events) if n == '/posture' and a.get('shield') is True]
+        posture_off = [i for i, (n, a) in enumerate(events) if n == '/posture' and a == {}]
+        nav_idxs = [i for i, (n, _) in enumerate(events) if n == 'navigate_1321']
+        self.assertTrue(look_idxs and posture_on and posture_off)
+        self.assertLess(look_idxs[0], posture_on[0])
+        self.assertLess(posture_on[0], nav_idxs[0])
+        self.assertEqual(len(posture_on), len(posture_off))
+        self.assertLessEqual(len(nav_idxs), 3)
+
+        # Also verify point-blank CREEPER uses /look + /posture(shield=True) (NOT broken use_item!)
+        events.clear()
+        ctx_c = _SkillContext({'id': 'sh2'}, {
+            'position': {'x': 0.5, 'y': 20.0, 'z': 0.5},
+            'health': 14.0, 'food': 20, 'in_water': False, 'submerged': False,
+            'offhand_item': {'name': 'shield', 'count': 1},
+            'inventory': {'cobblestone': 64, 'iron_sword': 1},
+            'nearby_entities': [
+                {'id': 888, 'type': 'hostile', 'name': 'creeper', 'position': {'x': 2.5, 'y': 20.0, 'z': 0.5}},
+            ],
+        }, {'cobblestone': 64, 'iron_sword': 1})
+        ex._last_creeper_reflex_ts = 0.0
+        with patch('harness.hybrid_skills.asyncio.sleep', new_callable=AsyncMock):
+            ok_cr = await ex._creeper_blast_shield_reflex(ctx_c)
+        self.assertTrue(ok_cr)
+        self.assertFalse(any(n == 'use_item' for n, _ in events), f"Creeper reflex must NOT call broken use_item: {events}")
+        self.assertIn(('/look', {'entity_id': 888}), events)
+        self.assertIn(('/posture', {'shield': True}), events)
+        self.assertIn(('/posture', {}), events)
 
 
 if __name__ == '__main__':
