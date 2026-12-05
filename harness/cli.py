@@ -4,6 +4,7 @@ import asyncio
 import copy
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import signal
 import time
@@ -197,11 +198,21 @@ async def run(config_path, payload, output, *, native_interrupt=False, record_ro
                     run_timeout_seconds=environment['runtime']['run_timeout_ms']/1000, log=log, progress=game.progress,
                     coordinate_binding=True, controller_assistance=config['controller_assistance'])
                 options.interrupts = configured_manager(game, config.get('interrupts'), log=log)
+                official_int_ep = os.environ.get('AIMC_OFFICIAL_INTERRUPT_ENDPOINT', '').strip()
                 if native_interrupt:
                     from .native_interrupt import run_native_interrupt
                     async def tick_interrupt():
                         return await run_native_interrupt(game, options.interrupts, directory.name, log)
                     options.native_interrupt = tick_interrupt
+                elif official_int_ep:
+                    from .official_interrupt import run_official_interrupt
+                    fb_exec = modes[Mode.INTERRUPT].execute
+                    async def official_tick_interrupt():
+                        return await run_official_interrupt(
+                            game, options.interrupts, directory.name, log,
+                            endpoint=official_int_ep, fallback_executor=fb_exec,
+                        )
+                    options.native_interrupt = official_tick_interrupt
                 if hybrid:
                     options.prepare_entry = controller.prepare_entry
                     options.task_time_expired = controller.time_expired

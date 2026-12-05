@@ -306,8 +306,8 @@ class TickPolicy(nn.Module):
         self.graphs[width]=(graph,x,last,slots,context,logp,v)
 
     @torch.no_grad()
-    def decide(self,ids,count,rng=None,critic_features=None):
-        """Sample at T=1 with a rollout RNG, otherwise take the best legal action."""
+    def decide(self,ids,count,rng=None,critic_features=None,*,temperature=1.0,top_k=0,top_p=1.0):
+        """Sample with optional temperature/top_k/top_p when rng is set, otherwise greedy argmax."""
         w=self.width(len(ids))
         if w not in self.graphs:self.warm(w)
         graph,x,last,slots,context,lp,v=self.graphs[w]
@@ -323,7 +323,28 @@ class TickPolicy(nn.Module):
         if rng is None:
             action=max(range(len(self.actions)),key=result.__getitem__)
         else:
-            action=rng.choices(range(len(self.actions)),weights=[math.exp(x) for x in result[:-1]])[0]
+            logps=result[:-1]
+            if temperature==1.0 and (not top_k or top_k<=0) and top_p>=1.0:
+                action=rng.choices(range(len(self.actions)),weights=[math.exp(x) for x in logps])[0]
+            else:
+                inv_t=1.0/max(1e-6,float(temperature))
+                legal=[(i,x*inv_t) for i,x in enumerate(logps) if math.isfinite(x)]
+                legal.sort(key=lambda item:-item[1])
+                if top_k and top_k>0:
+                    legal=legal[:int(top_k)]
+                m=legal[0][1]
+                probs=[(i,math.exp(s-m)) for i,s in legal]
+                total=sum(p for _,p in probs)
+                probs=[(i,p/total) for i,p in probs]
+                if 0.0<top_p<1.0:
+                    kept,acc=[],0.0
+                    for i,p in probs:
+                        kept.append((i,p))
+                        acc+=p
+                        if acc>=top_p:
+                            break
+                    probs=kept
+                action=rng.choices([i for i,_ in probs],weights=[p for _,p in probs])[0]
         return dict(a=action,lp=result[action],v=result[-1])
 
     def learned(self):
