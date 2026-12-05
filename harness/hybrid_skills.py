@@ -1105,17 +1105,37 @@ class HybridSkillExecutor:
         can_make_pick = has_table and (sticks >= 2 or wood_eq >= (2 if int(inv.get('crafting_table', 0)) > 0 else 6)) and (_stone_material_count(inv) >= 3 or wood_eq >= 3)
         return not can_make_pick
 
+    _TIER3_WAIT_POLL_SEC = 2.0
+
     async def _emergency_zero_pickaxe_underground_escape(self, ctx, *, allow_respawn: bool = False) -> dict:
         """3-tier escape when trapped underground (Y<56) with 0 pickaxes & 0 wood/sticks to craft one:
         Tier 1: Pathfind up existing tunnels/caves toward surface Y=64 (or Y=52 shelter if night).
         Tier 2: Hand-punch upward staircase through stone (Y>=0) with allow_hand_escape=True.
-        Tier 3: If hard-stuck (e.g. sealed deepslate Y<0 or zero progress), controlled gravel/lava/fall respawn to surface.
+        Tier 3: Conflict-free environmental respawn (lava -> water drowning -> gravel/sand suffocation).
+                Never targets hostile mobs (avoids InterruptManager combat-flee conflict) and waits in-place
+                until respawned (avoids Wave-33 water-rescue conflict).
         """
         from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
         pos = ctx.obs.get('position') or {'x': 0, 'y': 20, 'z': 0}
+        start_pos = dict(pos)
         start_y = float(pos.get('y', 20))
+        initial_last_death = ctx.obs.get('last_death')
         is_night = self._is_dangerous_surface_night(ctx)
         target_y = 52 if is_night else 64
+
+        def _is_respawned(obs_now) -> bool:
+            if not isinstance(obs_now, dict):
+                return False
+            if obs_now.get('alive') is False:
+                return True
+            if obs_now.get('last_death') != initial_last_death:
+                return True
+            p_cur = obs_now.get('position') or {}
+            if float(p_cur.get('y', start_y)) >= 56.0:
+                return True
+            if _dist3d(start_pos, p_cur) >= 24.0:
+                return True
+            return False
 
         # Tier 1: Try walking out existing staircase / cave shafts (zero punching, ~5s!)
         for dx, dz in ((0, 0), (16, 0), (-16, 0), (0, 16), (0, -16), (24, 24), (-24, -24)):
@@ -1161,59 +1181,127 @@ class HybridSkillExecutor:
             if total_up > 0 or cur_y >= start_y + 2.0:
                 return {'tier': 2, 'escaped': cur_y >= target_y, 'climbed': total_up, 'y': cur_y}
 
-        # Tier 3: Ultimate anti-7h-softlock respawn (ONLY when explicitly permitted after Tier 1 & Tier 2 gained 0 height!)
-        # Priority: lava -> nearest hostile mob -> water drowning -> gravel/sand drop fallback.
+        # Tier 3: Conflict-isolated environmental respawn (ONLY on hard_unstick after Tier 1 & Tier 2 gained 0 height!)
+        # Environmental hazards (lava/water/gravel) have source_entity=None -> NEVER trigger InterruptManager combat flee.
+        # Waiting in-place until _is_respawned() finishes before _execute_skill exits -> NEVER fights Wave-33 water rescue.
         if allow_respawn and self._is_trapped_zero_pickaxe_underground(ctx):
             inv = ctx.inventory()
-            # 3a. Walk into nearby lava if exposed within 24 blocks
-            ok_lv, found_lv, _ = await self._substep(ctx, 'find_blocks', {'block': 'lava', 'radius': 24, 'limit': 2}, record_step=False)
+            poll_sec = float(getattr(self, '_TIER3_WAIT_POLL_SEC', 2.0))
+
+            # 3a. Walk into exposed nearby lava within 24 blocks (fastest environmental respawn)
+            ok_lv, found_lv, _ = await self._substep(ctx, 'find_blocks', {'block': 'lava', 'radius': 24, 'limit': 4}, record_step=False)
             if ok_lv and isinstance(found_lv, list) and found_lv:
                 lp = found_lv[0].get('position') if isinstance(found_lv[0], dict) else None
                 if isinstance(lp, dict):
-                    await self._substep(ctx, 'navigate_1321', {'position': lp, 'allow_partial': True, 'allow_water': True, 'timeout': 8000, 'stop_on': ['death']}, record_step=False)
+                    hp_before = float(ctx.obs.get('health', 20) or 20)
+                    await self._substep(ctx, 'navigate_1321', {
+                        'position': lp, 'allow_partial': True, 'allow_water': True, 'timeout': 8000, 'stop_on': ['death'],
+                    }, record_step=False)
                     await self._refresh_obs(ctx)
-                    return {'tier': 3, 'respawn_method': 'lava', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
-            # 3b. Walk into nearest hostile mob within 32 blocks (no shield)
-            p_now = ctx.obs.get('position') or pos
-            hostiles_t3 = sorted(
-                [e for e in _iter_entities(ctx.obs.get('nearby_entities')) if e.get('type') == 'hostile' and e.get('id') is not None],
-                key=lambda e: _dist3d(p_now, e.get('position') or e.get('pos')),
-            )
-            if hostiles_t3:
-                await self._substep(ctx, 'navigate_1321', {
-                    'entity_id': int(hostiles_t3[0]['id']), 'range': 0.5, 'allow_partial': True, 'timeout': 10000, 'stop_on': ['death'],
-                }, record_step=False)
-                await self._refresh_obs(ctx)
-                return {'tier': 3, 'respawn_method': 'hostile', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
-            # 3c. Walk into nearby water within 24 blocks to drown cleanly -> surface respawn
-            ok_wt, found_wt, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': 24, 'limit': 2}, record_step=False)
+                    burning = bool(ctx.obs.get('in_lava') or ctx.obs.get('on_fire'))
+                    hurt = float(ctx.obs.get('health', hp_before) or hp_before) < hp_before
+                    if _is_respawned(ctx.obs) or burning or hurt:
+                        prev_hp = float(ctx.obs.get('health', hp_before) or hp_before)
+                        for _ in range(6):
+                            if _is_respawned(ctx.obs):
+                                break
+                            cur_hp = float(ctx.obs.get('health', prev_hp) or prev_hp)
+                            if not (ctx.obs.get('in_lava') or ctx.obs.get('on_fire') or cur_hp < prev_hp):
+                                break
+                            prev_hp = min(prev_hp, cur_hp)
+                            if poll_sec > 0:
+                                await asyncio.sleep(poll_sec)
+                            await self._refresh_obs(ctx)
+                        return {
+                            'tier': 3, 'respawn_method': 'lava', 'respawned': _is_respawned(ctx.obs),
+                            'y': float((ctx.obs.get('position') or pos).get('y', start_y)),
+                        }
+
+            # 3b. Walk into nearby deep water within 24 blocks and wait in-place to drown cleanly -> surface respawn
+            ok_wt, found_wt, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': 24, 'limit': 12}, record_step=False)
             if ok_wt and isinstance(found_wt, list) and found_wt:
-                wp = found_wt[0].get('position') if isinstance(found_wt[0], dict) else None
-                if isinstance(wp, dict):
-                    await self._substep(ctx, 'navigate_1321', {'position': wp, 'allow_partial': True, 'allow_water': True, 'timeout': 8000, 'stop_on': ['death']}, record_step=False)
+                wt_positions = [
+                    e.get('position') for e in found_wt
+                    if isinstance(e, dict) and isinstance(e.get('position'), dict)
+                ]
+                if wt_positions:
+                    wt_set = {(int(p['x']), int(p['y']), int(p['z'])) for p in wt_positions}
+                    p_now = ctx.obs.get('position') or pos
+                    # Prefer water blocks with water directly above (head submerged) and lowest Y
+                    wt_positions.sort(key=lambda p: (
+                        0 if (int(p['x']), int(p['y']) + 1, int(p['z'])) in wt_set else 1,
+                        int(p['y']),
+                        _dist3d(p_now, p),
+                    ))
+                    wp = wt_positions[0]
+                    hp_before = float(ctx.obs.get('health', 20) or 20)
+                    await self._substep(ctx, 'navigate_1321', {
+                        'position': wp, 'allow_partial': True, 'allow_water': True, 'timeout': 8000, 'stop_on': ['death'],
+                    }, record_step=False)
                     await self._refresh_obs(ctx)
-                    return {'tier': 3, 'respawn_method': 'water', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
-            # 3b. Drop carried gravel/sand from y+2 onto own head to suffocate cleanly -> full-HP surface respawn!
+                    in_wt = bool(ctx.obs.get('in_water') or ctx.obs.get('submerged'))
+                    oxy_now = ctx.obs.get('oxygen')
+                    low_oxy = (oxy_now is not None) and float(oxy_now) < 20.0
+                    hurt = float(ctx.obs.get('health', hp_before) or hp_before) < hp_before
+                    if _is_respawned(ctx.obs) or in_wt or low_oxy or hurt:
+                        prev_hp = float(ctx.obs.get('health', hp_before) or hp_before)
+                        for poll_i in range(16):
+                            if _is_respawned(ctx.obs):
+                                break
+                            cur_hp = float(ctx.obs.get('health', prev_hp) or prev_hp)
+                            cur_oxy = ctx.obs.get('oxygen')
+                            submerged = bool(ctx.obs.get('submerged'))
+                            still_wet = bool(ctx.obs.get('in_water'))
+                            draining = submerged or (cur_oxy is not None and float(cur_oxy) < 20.0) or (cur_hp < prev_hp)
+                            # Allow 2 initial polls for oxygen to start ticking down; abort early if shallow 1-block water won't drown us
+                            if not draining and not (still_wet and poll_i < 2):
+                                break
+                            prev_hp = min(prev_hp, cur_hp)
+                            if poll_sec > 0:
+                                await asyncio.sleep(poll_sec)
+                            await self._refresh_obs(ctx)
+                        if _is_respawned(ctx.obs) or bool(ctx.obs.get('submerged')) or float(ctx.obs.get('health', hp_before) or hp_before) < hp_before:
+                            return {
+                                'tier': 3, 'respawn_method': 'water', 'respawned': _is_respawned(ctx.obs),
+                                'y': float((ctx.obs.get('position') or pos).get('y', start_y)),
+                            }
+
+            # 3c. Drop carried gravel/sand from y+2 onto own head to suffocate cleanly -> full-HP surface respawn
             fall_blk = next((b for b in ('gravel', 'sand', 'red_sand') if int(inv.get(b, 0)) >= 2), None)
             if fall_blk:
                 p_now = ctx.obs.get('position') or pos
                 fx, fy, fz = int(math.floor(float(p_now['x']))), int(math.floor(float(p_now['y']))), int(math.floor(float(p_now['z'])))
                 for dx, dz, face in ((1, 0, 'west'), (-1, 0, 'east'), (0, 1, 'north'), (0, -1, 'south')):
+                    hp_before = float(ctx.obs.get('health', 20) or 20)
                     p_ok, _, _ = await self._substep(ctx, 'place_block', {
                         'item': fall_blk,
                         'reference_position': {'x': fx + dx, 'y': fy + 2, 'z': fz + dz},
                         'face': face,
                     }, record_step=False)
                     if p_ok:
-                        await asyncio.sleep(1.0)
+                        if poll_sec > 0:
+                            await asyncio.sleep(min(1.0, poll_sec))
                         await self._substep(ctx, 'place_block', {
                             'item': fall_blk,
                             'reference_position': {'x': fx + dx, 'y': fy + 2, 'z': fz + dz},
                             'face': face,
                         }, record_step=False)
-                        await asyncio.sleep(6.0)
                         await self._refresh_obs(ctx)
-                        return {'tier': 3, 'respawn_method': 'gravel_suffocate', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
+                        prev_hp = float(ctx.obs.get('health', hp_before) or hp_before)
+                        for poll_i in range(8):
+                            if _is_respawned(ctx.obs):
+                                break
+                            cur_hp = float(ctx.obs.get('health', prev_hp) or prev_hp)
+                            if poll_i >= 2 and cur_hp >= prev_hp:
+                                break
+                            prev_hp = min(prev_hp, cur_hp)
+                            if poll_sec > 0:
+                                await asyncio.sleep(poll_sec)
+                            await self._refresh_obs(ctx)
+                        return {
+                            'tier': 3, 'respawn_method': 'gravel_suffocate', 'respawned': _is_respawned(ctx.obs),
+                            'y': float((ctx.obs.get('position') or pos).get('y', start_y)),
+                        }
         return {'tier': 0, 'escaped': False, 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
 
     async def _force_unstick_relocate(self, ctx, *, hard=False):

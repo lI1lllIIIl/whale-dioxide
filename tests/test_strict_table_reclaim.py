@@ -278,36 +278,113 @@ class StrictTableReclaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(climbed, 1)
         self.assertGreaterEqual(len(dug), 1)
 
-    async def test_zero_pickaxe_escape_tier3_uses_lava_hostile_or_water_when_trapped_in_deepslate(self):
+    async def test_zero_pickaxe_escape_tier3_isolated_water_drown_and_never_targets_hostiles(self):
         navs = []
-        state = {'pos': {'x': 0.5, 'y': -30.0, 'z': 0.5}}
+        state = {'pos': {'x': 0.5, 'y': -30.0, 'z': 0.5}, 'in_water': False, 'submerged': False, 'oxygen': 20, 'hp': 4.0, 'last_death': None, 'polls': 0}
 
         async def fake_exec(call, args):
             name = call['function']['name']
             if name == 'observe':
+                if state['submerged']:
+                    state['polls'] += 1
+                    state['oxygen'] = max(0, 20 - state['polls'] * 10)
+                    if state['polls'] >= 2:
+                        state['hp'] = 2.0
+                    if state['polls'] >= 3:
+                        # Respawned cleanly on surface!
+                        state['pos'] = {'x': 100.5, 'y': 68.0, 'z': 100.5}
+                        state['in_water'] = False
+                        state['submerged'] = False
+                        state['hp'] = 20.0
+                        state['last_death'] = 'drowned_1'
                 return {'status': 'succeeded', 'data': {'result': {
-                    'position': dict(state['pos']), 'health': 4.0, 'food': 14, 'is_day': True,
+                    'position': dict(state['pos']), 'health': state['hp'], 'food': 14, 'is_day': True,
+                    'in_water': state['in_water'], 'submerged': state['submerged'], 'oxygen': state['oxygen'],
+                    'alive': True, 'last_death': state['last_death'],
                     'inventory': {'cobbled_deepslate': 64},
                     'nearby_entities': [{'id': 77, 'type': 'hostile', 'name': 'zombie', 'position': {'x': 5.0, 'y': -30.0, 'z': 0.5}}],
                 }}}
             if name == 'find_blocks':
+                blk = args.get('block')
+                if blk == 'lava':
+                    # Lava is sealed behind wall -> must fall through to water!
+                    return {'status': 'succeeded', 'data': {'result': [{'position': {'x': 12, 'y': -30, 'z': 0}}]}}
+                if blk == 'water':
+                    return {'status': 'succeeded', 'data': {'result': [
+                        {'position': {'x': 3, 'y': -30, 'z': 0}},
+                        {'position': {'x': 3, 'y': -29, 'z': 0}},
+                    ]}}
                 return {'status': 'succeeded', 'data': {'result': []}}
             if name == 'navigate_1321':
                 navs.append(dict(args))
+                p = args.get('position') or {}
+                if p.get('x') == 3 and p.get('y') == -30:
+                    state['pos'] = {'x': 3.5, 'y': -30.0, 'z': 0.5}
+                    state['in_water'] = True
+                    state['submerged'] = True
+                    return {'status': 'succeeded', 'data': {'result': {}}}
                 return {'status': 'failed', 'error': {'code': 'path_not_found', 'message': 'sealed'}}
             return {'status': 'succeeded', 'data': {'result': {}}}
 
         g = AsyncMock(); g.execute = fake_exec
         ex = HybridSkillExecutor(g, fake_exec)
+        ex._TIER3_WAIT_POLL_SEC = 0.0
         ctx = _SkillContext({'id': 'zp3'}, {
             'position': dict(state['pos']), 'health': 4.0, 'food': 14, 'is_day': True,
+            'alive': True, 'last_death': None,
             'inventory': {'cobbled_deepslate': 64},
             'nearby_entities': [{'id': 77, 'type': 'hostile', 'name': 'zombie', 'position': {'x': 5.0, 'y': -30.0, 'z': 0.5}}],
         }, {'cobbled_deepslate': 64})
         res = await ex._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=True)
         self.assertEqual(res['tier'], 3)
-        self.assertEqual(res['respawn_method'], 'hostile')
-        self.assertTrue(any(n.get('entity_id') == 77 for n in navs))
+        self.assertEqual(res['respawn_method'], 'water')
+        self.assertTrue(res['respawned'])
+        self.assertGreaterEqual(res['y'], 64.0)
+        # MUST NEVER navigate into hostile mob (zero InterruptManager conflict!)
+        self.assertFalse(any(n.get('entity_id') == 77 for n in navs))
+
+    async def test_zero_pickaxe_escape_tier3_falls_through_to_gravel_suffocation(self):
+        placed = []
+        state = {'pos': {'x': 0.5, 'y': -30.0, 'z': 0.5}, 'hp': 6.0, 'last_death': None, 'polls': 0}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                if len(placed) >= 2:
+                    state['polls'] += 1
+                    if state['polls'] >= 2:
+                        state['pos'] = {'x': 50.5, 'y': 70.0, 'z': 50.5}
+                        state['hp'] = 20.0
+                        state['last_death'] = 'suffocated_1'
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': state['hp'], 'food': 14, 'is_day': True,
+                    'alive': True, 'last_death': state['last_death'],
+                    'inventory': {'gravel': 4},
+                    'nearby_entities': [],
+                }}}
+            if name == 'find_blocks':
+                return {'status': 'succeeded', 'data': {'result': []}}
+            if name == 'place_block':
+                placed.append(dict(args))
+                return {'status': 'succeeded', 'data': {'result': {}}}
+            if name == 'navigate_1321':
+                return {'status': 'failed', 'error': {'code': 'path_not_found', 'message': 'sealed'}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ex._TIER3_WAIT_POLL_SEC = 0.0
+        ctx = _SkillContext({'id': 'zp4'}, {
+            'position': dict(state['pos']), 'health': 6.0, 'food': 14, 'is_day': True,
+            'alive': True, 'last_death': None,
+            'inventory': {'gravel': 4},
+            'nearby_entities': [],
+        }, {'gravel': 4})
+        res = await ex._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=True)
+        self.assertEqual(res['tier'], 3)
+        self.assertEqual(res['respawn_method'], 'gravel_suffocate')
+        self.assertTrue(res['respawned'])
+        self.assertEqual(len(placed), 2)
 
 
 if __name__ == '__main__':
