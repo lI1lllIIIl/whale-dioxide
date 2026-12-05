@@ -673,7 +673,7 @@ class NetherPortalBuilder:
             self._with_dig_tool({'direction': use_heading, 'steps': use_steps}, tunnel=True, protected=True),
         )
 
-    async def _ascend_staircase_steps(self, direction: str, steps: int = 8, *, stop_on_gravel: bool = False) -> int:
+    async def _ascend_staircase_steps(self, direction: str, steps: int = 8, *, stop_on_gravel: bool = False, allow_hand_escape: bool = False) -> int:
         """Safely carve an ascending 1x2 staircase (+1 forward, +1 up per step), guarding against falling gravel/sand."""
         dx, dz = HEADING_DELTA[direction]
         climbed = 0
@@ -736,7 +736,7 @@ class NetherPortalBuilder:
                     await self.ex._refresh_obs(self.ctx)
                     if hasattr(self.ex, '_reclaim_nearby_crafting_table'):
                         await self.ex._reclaim_nearby_crafting_table(self.ctx)
-                if self._tunnel_dig_tool() is None:
+                if self._tunnel_dig_tool() is None and not allow_hand_escape:
                     break
             blocked = False
             for cpos in need_clear:
@@ -744,6 +744,11 @@ class NetherPortalBuilder:
                 if name in AIR_BLOCKS:
                     continue
                 if not await self._is_safe_to_dig(cpos):
+                    blocked = True
+                    break
+                if allow_hand_escape and self._tunnel_dig_tool() is None and (
+                    'deepslate' in name or 'obsidian' in name or name in ('crying_obsidian', 'ancient_debris', 'iron_block', 'raw_iron_block', 'reinforced_deepslate')
+                ):
                     blocked = True
                     break
                 # Never dig an overhead ceiling block directly supporting falling gravel/sand above player's head (fixes world-04 suffocation!).

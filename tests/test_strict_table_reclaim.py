@@ -211,6 +211,104 @@ class StrictTableReclaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(res['heading'], 'north')
         self.assertEqual(res['legs'], 1)
 
+    async def test_zero_pickaxe_escape_tier1_navigates_out_existing_tunnel(self):
+        nav_targets = []
+        state = {'pos': {'x': -6065.5, 'y': 27.0, 'z': 12282.5}}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 4.9, 'food': 14, 'is_day': True,
+                    'inventory': {'cobblestone': 345, 'raw_iron': 3}, 'nearby_entities': [],
+                }}}
+            if name == 'navigate_1321':
+                nav_targets.append(args['position'])
+                state['pos']['y'] = 64.0
+                return {'status': 'succeeded', 'data': {'result': {'pos': [-6065.5, 64.0, 12282.5]}}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _SkillContext({'id': 'zp1'}, {
+            'position': dict(state['pos']), 'health': 4.9, 'food': 14, 'is_day': True,
+            'inventory': {'cobblestone': 345, 'raw_iron': 3}, 'nearby_entities': [],
+        }, {'cobblestone': 345, 'raw_iron': 3})
+        self.assertTrue(ex._is_trapped_zero_pickaxe_underground(ctx))
+        res = await ex._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=False)
+        self.assertEqual(res['tier'], 1)
+        self.assertTrue(res['escaped'])
+        self.assertEqual(nav_targets[0]['y'], 64)
+
+    async def test_zero_pickaxe_escape_tier2_hand_punches_stone_upward_never_deepslate(self):
+        from harness.nether_portal import NetherPortalBuilder
+        dug = []
+        state = {'pos': {'x': 10.5, 'y': 27.0, 'z': 10.5}}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 10.0, 'food': 14,
+                    'inventory': {'cobblestone': 50}, 'nearby_entities': [],
+                }}}
+            if name == 'inspect_block':
+                return {'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                dug.append(args['position'])
+                return {'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            if name == 'navigate_1321':
+                p = args['position']
+                state['pos'] = {'x': p['x'] + 0.5, 'y': float(p['y']), 'z': p['z'] + 0.5}
+                return {'status': 'succeeded', 'data': {'result': {'pos': [p['x'] + 0.5, p['y'], p['z'] + 0.5]}}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _SkillContext({'id': 'zp2'}, {
+            'position': dict(state['pos']), 'health': 10.0, 'food': 14,
+            'inventory': {'cobblestone': 50}, 'nearby_entities': [],
+        }, {'cobblestone': 50})
+        nb = NetherPortalBuilder(ex, ctx)
+        # Default allow_hand_escape=False MUST refuse hand-punching
+        self.assertEqual(await nb._ascend_staircase_steps('north', steps=2, allow_hand_escape=False), 0)
+        self.assertEqual(dug, [])
+        # Emergency allow_hand_escape=True MUST climb upward through stone!
+        climbed = await nb._ascend_staircase_steps('north', steps=1, allow_hand_escape=True)
+        self.assertEqual(climbed, 1)
+        self.assertGreaterEqual(len(dug), 1)
+
+    async def test_zero_pickaxe_escape_tier3_uses_lava_hostile_or_water_when_trapped_in_deepslate(self):
+        navs = []
+        state = {'pos': {'x': 0.5, 'y': -30.0, 'z': 0.5}}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 4.0, 'food': 14, 'is_day': True,
+                    'inventory': {'cobbled_deepslate': 64},
+                    'nearby_entities': [{'id': 77, 'type': 'hostile', 'name': 'zombie', 'position': {'x': 5.0, 'y': -30.0, 'z': 0.5}}],
+                }}}
+            if name == 'find_blocks':
+                return {'status': 'succeeded', 'data': {'result': []}}
+            if name == 'navigate_1321':
+                navs.append(dict(args))
+                return {'status': 'failed', 'error': {'code': 'path_not_found', 'message': 'sealed'}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _SkillContext({'id': 'zp3'}, {
+            'position': dict(state['pos']), 'health': 4.0, 'food': 14, 'is_day': True,
+            'inventory': {'cobbled_deepslate': 64},
+            'nearby_entities': [{'id': 77, 'type': 'hostile', 'name': 'zombie', 'position': {'x': 5.0, 'y': -30.0, 'z': 0.5}}],
+        }, {'cobbled_deepslate': 64})
+        res = await ex._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=True)
+        self.assertEqual(res['tier'], 3)
+        self.assertEqual(res['respawn_method'], 'hostile')
+        self.assertTrue(any(n.get('entity_id') == 77 for n in navs))
+
 
 if __name__ == '__main__':
     unittest.main()

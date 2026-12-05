@@ -1091,6 +1091,131 @@ class HybridSkillExecutor:
         y = float(((obs or {}).get('position') or {}).get('y', 64))
         return bool(is_night and y >= 52.0 and skill_name in ('skill_safe_camp', 'skill_escape_and_heal'))
 
+    def _is_trapped_zero_pickaxe_underground(self, ctx) -> bool:
+        pos = ctx.obs.get('position') or {}
+        if float(pos.get('y', 64)) >= 56.0:
+            return False
+        inv = ctx.inventory()
+        if _has_any(inv, ctx.obs.get('held_item'), PICKAXES) is not None:
+            return False
+        # Can still craft a pickaxe right here?
+        wood_eq = _count_matching(inv, PLANK_TYPES) + _count_matching(inv, WOOD_LOGS) * 4
+        sticks = int(inv.get('stick', 0))
+        has_table = int(inv.get('crafting_table', 0)) > 0 or wood_eq >= 4
+        can_make_pick = has_table and (sticks >= 2 or wood_eq >= (2 if int(inv.get('crafting_table', 0)) > 0 else 6)) and (_stone_material_count(inv) >= 3 or wood_eq >= 3)
+        return not can_make_pick
+
+    async def _emergency_zero_pickaxe_underground_escape(self, ctx, *, allow_respawn: bool = False) -> dict:
+        """3-tier escape when trapped underground (Y<56) with 0 pickaxes & 0 wood/sticks to craft one:
+        Tier 1: Pathfind up existing tunnels/caves toward surface Y=64 (or Y=52 shelter if night).
+        Tier 2: Hand-punch upward staircase through stone (Y>=0) with allow_hand_escape=True.
+        Tier 3: If hard-stuck (e.g. sealed deepslate Y<0 or zero progress), controlled gravel/lava/fall respawn to surface.
+        """
+        from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 20, 'z': 0}
+        start_y = float(pos.get('y', 20))
+        is_night = self._is_dangerous_surface_night(ctx)
+        target_y = 52 if is_night else 64
+
+        # Tier 1: Try walking out existing staircase / cave shafts (zero punching, ~5s!)
+        for dx, dz in ((0, 0), (16, 0), (-16, 0), (0, 16), (0, -16), (24, 24), (-24, -24)):
+            cur = ctx.obs.get('position') or pos
+            if float(cur.get('y', start_y)) >= target_y:
+                return {'tier': 1, 'escaped': True, 'y': float(cur.get('y', start_y))}
+            await self._substep(ctx, 'navigate_1321', {
+                'position': {'x': int(round(float(cur['x']) + dx)), 'y': target_y, 'z': int(round(float(cur['z']) + dz))},
+                'allow_partial': True, 'timeout': 5000, 'stop_on': ['death'],
+            }, record_step=False)
+            await self._refresh_obs(ctx)
+            cur_after = ctx.obs.get('position') or cur
+            if float(cur_after.get('y', start_y)) >= target_y:
+                return {'tier': 1, 'escaped': True, 'y': float(cur_after.get('y', start_y))}
+
+        # Also try block-staircase climbing if open vertical cavern exists overhead
+        climbed_pit = await self._climb_out_of_pit_with_blocks(ctx, target_y=float(target_y), max_steps=12)
+        if climbed_pit > 0:
+            await self._refresh_obs(ctx)
+            cur_y = float((ctx.obs.get('position') or pos).get('y', start_y))
+            if cur_y >= target_y:
+                return {'tier': 1, 'escaped': True, 'y': cur_y}
+
+        # Tier 2: Emergency bare-hand upward staircase through stone (Y >= 0 only; never punch deepslate!)
+        cur = ctx.obs.get('position') or pos
+        cur_y = float(cur.get('y', start_y))
+        if cur_y >= 0.0 and cur_y < target_y:
+            climber = NetherPortalBuilder(self, ctx)
+            total_up = 0
+            for h_idx in range(4):
+                if float((ctx.obs.get('position') or cur).get('y', cur_y)) >= target_y:
+                    break
+                up = await climber._ascend_staircase_steps(CARDINAL_HEADINGS[h_idx], steps=4, allow_hand_escape=True)
+                await self._refresh_obs(ctx)
+                total_up += up
+                if up >= 2:
+                    # Keep climbing in the working dry direction for up to 12 more steps per skill call
+                    more = await climber._ascend_staircase_steps(CARDINAL_HEADINGS[h_idx], steps=12, allow_hand_escape=True)
+                    await self._refresh_obs(ctx)
+                    total_up += more
+                    break
+            cur_y = float((ctx.obs.get('position') or cur).get('y', cur_y))
+            if total_up > 0 or cur_y >= start_y + 2.0:
+                return {'tier': 2, 'escaped': cur_y >= target_y, 'climbed': total_up, 'y': cur_y}
+
+        # Tier 3: Ultimate anti-7h-softlock respawn (ONLY when explicitly permitted after Tier 1 & Tier 2 gained 0 height!)
+        # Priority: lava -> nearest hostile mob -> water drowning -> gravel/sand drop fallback.
+        if allow_respawn and self._is_trapped_zero_pickaxe_underground(ctx):
+            inv = ctx.inventory()
+            # 3a. Walk into nearby lava if exposed within 24 blocks
+            ok_lv, found_lv, _ = await self._substep(ctx, 'find_blocks', {'block': 'lava', 'radius': 24, 'limit': 2}, record_step=False)
+            if ok_lv and isinstance(found_lv, list) and found_lv:
+                lp = found_lv[0].get('position') if isinstance(found_lv[0], dict) else None
+                if isinstance(lp, dict):
+                    await self._substep(ctx, 'navigate_1321', {'position': lp, 'allow_partial': True, 'allow_water': True, 'timeout': 8000, 'stop_on': ['death']}, record_step=False)
+                    await self._refresh_obs(ctx)
+                    return {'tier': 3, 'respawn_method': 'lava', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
+            # 3b. Walk into nearest hostile mob within 32 blocks (no shield)
+            p_now = ctx.obs.get('position') or pos
+            hostiles_t3 = sorted(
+                [e for e in _iter_entities(ctx.obs.get('nearby_entities')) if e.get('type') == 'hostile' and e.get('id') is not None],
+                key=lambda e: _dist3d(p_now, e.get('position') or e.get('pos')),
+            )
+            if hostiles_t3:
+                await self._substep(ctx, 'navigate_1321', {
+                    'entity_id': int(hostiles_t3[0]['id']), 'range': 0.5, 'allow_partial': True, 'timeout': 10000, 'stop_on': ['death'],
+                }, record_step=False)
+                await self._refresh_obs(ctx)
+                return {'tier': 3, 'respawn_method': 'hostile', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
+            # 3c. Walk into nearby water within 24 blocks to drown cleanly -> surface respawn
+            ok_wt, found_wt, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': 24, 'limit': 2}, record_step=False)
+            if ok_wt and isinstance(found_wt, list) and found_wt:
+                wp = found_wt[0].get('position') if isinstance(found_wt[0], dict) else None
+                if isinstance(wp, dict):
+                    await self._substep(ctx, 'navigate_1321', {'position': wp, 'allow_partial': True, 'allow_water': True, 'timeout': 8000, 'stop_on': ['death']}, record_step=False)
+                    await self._refresh_obs(ctx)
+                    return {'tier': 3, 'respawn_method': 'water', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
+            # 3b. Drop carried gravel/sand from y+2 onto own head to suffocate cleanly -> full-HP surface respawn!
+            fall_blk = next((b for b in ('gravel', 'sand', 'red_sand') if int(inv.get(b, 0)) >= 2), None)
+            if fall_blk:
+                p_now = ctx.obs.get('position') or pos
+                fx, fy, fz = int(math.floor(float(p_now['x']))), int(math.floor(float(p_now['y']))), int(math.floor(float(p_now['z'])))
+                for dx, dz, face in ((1, 0, 'west'), (-1, 0, 'east'), (0, 1, 'north'), (0, -1, 'south')):
+                    p_ok, _, _ = await self._substep(ctx, 'place_block', {
+                        'item': fall_blk,
+                        'reference_position': {'x': fx + dx, 'y': fy + 2, 'z': fz + dz},
+                        'face': face,
+                    }, record_step=False)
+                    if p_ok:
+                        await asyncio.sleep(1.0)
+                        await self._substep(ctx, 'place_block', {
+                            'item': fall_blk,
+                            'reference_position': {'x': fx + dx, 'y': fy + 2, 'z': fz + dz},
+                            'face': face,
+                        }, record_step=False)
+                        await asyncio.sleep(6.0)
+                        await self._refresh_obs(ctx)
+                        return {'tier': 3, 'respawn_method': 'gravel_suffocate', 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
+        return {'tier': 0, 'escaped': False, 'y': float((ctx.obs.get('position') or pos).get('y', start_y))}
+
     async def _force_unstick_relocate(self, ctx, *, hard=False):
         """Forced escape when repeated skills make zero progress: dig away into fresh solid rock or relocate on surface.
         Schema-safe: uses dig_tunnel steps=4 (1x4 soft, 2x4 hard, protected=True), never illegal steps=5/8!"""
@@ -1098,6 +1223,9 @@ class HybridSkillExecutor:
         pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         y = float(pos.get('y', 64))
         if y < 52.0:
+            if self._is_trapped_zero_pickaxe_underground(ctx):
+                esc = await self._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=hard)
+                return {'mode': 'zero_pickaxe_escape', 'hard': hard, **esc}
             nb = NetherPortalBuilder(self, ctx)
             heading, is_solid = await self._choose_safe_heading_away_from_hazards(
                 ctx, list(CARDINAL_HEADINGS), inspect_fn=nb._inspect
@@ -3499,6 +3627,8 @@ class HybridSkillExecutor:
         return climbed
 
     async def _run_gather_wood_and_tools(self, ctx, args):
+        if self._is_trapped_zero_pickaxe_underground(ctx):
+            await self._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=False)
         req_logs = int(args.get('target_logs', 11))
         # Wave-39C: Stock full progression wood upfront (>=11 logs / 44 plank-equiv: wooden+stone+iron+diamond sticks,
         # pocket+backup crafting_table, shield, and emergency no-coal smelting fuel) unless a small unit test explicitly requests <4.
@@ -4952,49 +5082,53 @@ class HybridSkillExecutor:
                 and int(ctx.inventory().get('raw_iron', 0)) >= 3
                 and int(ctx.inventory().get('crafting_table', 0)) <= 0
                 and _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 < 4
-                and not self._is_dangerous_surface_night(ctx)
+                and (not self._is_dangerous_surface_night(ctx) or self._is_trapped_zero_pickaxe_underground(ctx))
                 and self._nearest_hostile_dist(ctx) > 8.0
                 and float((ctx.obs.get('position') or {}).get('y', 64)) < 62.0
-                and _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
             ):
-                # Wave-33+: If trapped underground with raw_iron>=3 but crafting_table=0 & wood=0 during daytime, climb to surface for logs!
-                # If overhead is blocked by water/gravel on all 4 headings (zero climb), sidestep horizontally 4 blocks on a dry heading first!
-                from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
-                climber_ct = NetherPortalBuilder(self, ctx)
-                hc_idx = 0
-                zero_climb_streak = 0
-                for _ in range(20):
-                    if self._is_dangerous_surface_night(ctx) or float((ctx.obs.get('position') or {}).get('y', 64)) >= 62.0:
-                        break
-                    cl_ct = await climber_ct._ascend_staircase_steps(CARDINAL_HEADINGS[hc_idx % 4], steps=8)
-                    await self._refresh_obs(ctx)
-                    if cl_ct >= 3:
-                        zero_climb_streak = 0
-                    elif cl_ct > 0:
-                        zero_climb_streak = 0
-                        hc_idx += 1
-                    else:
-                        hc_idx += 1
-                        zero_climb_streak += 1
-                        if zero_climb_streak >= 4:
-                            # Overhead cell is blocked by adjacent liquid/gravel on ALL 4 directions -> tunnel 4 blocks sideways out from under it!
-                            sidestepped = False
-                            for s_off in range(4):
-                                s_dir = CARDINAL_HEADINGS[(hc_idx + s_off) % 4]
-                                p_b = ctx.obs.get('position') or {}
-                                ok_s, _, _ = await self._substep(
-                                    ctx, 'dig_tunnel',
-                                    climber_ct._with_dig_tool({'direction': s_dir, 'steps': 4}, tunnel=True, protected=True),
-                                    record_step=False,
-                                )
-                                await self._refresh_obs(ctx)
-                                p_a = ctx.obs.get('position') or p_b
-                                if ok_s or (_dist3d(p_b, p_a) if ('x' in p_b and 'x' in p_a) else 0.0) >= 1.5:
-                                    sidestepped = True
-                                    zero_climb_streak = 0
+                # Wave-33+: If trapped underground with raw_iron>=3 but crafting_table=0 & wood=0, climb to surface!
+                # If pickaxe broke (0 pickaxes + 0 wood), run 3-tier zero-pickaxe escape instead of horizontal hand-punching!
+                if self._is_trapped_zero_pickaxe_underground(ctx):
+                    await self._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=False)
+                else:
+                    from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
+                    climber_ct = NetherPortalBuilder(self, ctx)
+                    hc_idx = 0
+                    zero_climb_streak = 0
+                    for _ in range(20):
+                        if self._is_dangerous_surface_night(ctx) or float((ctx.obs.get('position') or {}).get('y', 64)) >= 62.0:
+                            break
+                        if self._is_trapped_zero_pickaxe_underground(ctx):
+                            await self._emergency_zero_pickaxe_underground_escape(ctx, allow_respawn=False)
+                            break
+                        cl_ct = await climber_ct._ascend_staircase_steps(CARDINAL_HEADINGS[hc_idx % 4], steps=8)
+                        await self._refresh_obs(ctx)
+                        if cl_ct >= 3:
+                            zero_climb_streak = 0
+                        elif cl_ct > 0:
+                            zero_climb_streak = 0
+                            hc_idx += 1
+                        else:
+                            hc_idx += 1
+                            zero_climb_streak += 1
+                            if zero_climb_streak >= 4:
+                                sidestepped = False
+                                for s_off in range(4):
+                                    s_dir = CARDINAL_HEADINGS[(hc_idx + s_off) % 4]
+                                    p_b = ctx.obs.get('position') or {}
+                                    ok_s, _, _ = await self._substep(
+                                        ctx, 'dig_tunnel',
+                                        climber_ct._with_dig_tool({'direction': s_dir, 'steps': 4}, tunnel=True, protected=True),
+                                        record_step=False,
+                                    )
+                                    await self._refresh_obs(ctx)
+                                    p_a = ctx.obs.get('position') or p_b
+                                    if ok_s or (_dist3d(p_b, p_a) if ('x' in p_b and 'x' in p_a) else 0.0) >= 1.5:
+                                        sidestepped = True
+                                        zero_climb_streak = 0
+                                        break
+                                if not sidestepped:
                                     break
-                            if not sidestepped:
-                                break
                 if float((ctx.obs.get('position') or {}).get('y', 64)) >= 48.0 and not self._is_dangerous_surface_night(ctx):
                     for _ in range(2):
                         if _count_matching(ctx.inventory(), WOOD_LOGS) >= 2:
