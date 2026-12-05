@@ -414,6 +414,7 @@ class HybridSkillExecutor:
         self._unreachable_liquid_coords = set()
         self._section_cache = SectionCache(game)
         self._recent_hostile_zones = []  # list of (x, y, z, ts) remembered after flee/box-up
+        self._placed_crafting_tables = []  # list of (x, y, z) tables we placed and MUST reclaim
         self._stall_history = []         # recent non-exempt skill outcomes for deadlock detection
         self._soft_unstick_strikes = 0
         self._allow_low_hp_once = False
@@ -1389,39 +1390,121 @@ class HybridSkillExecutor:
                         await self._refresh_obs(ctx)
         return dropped
 
-    async def _reclaim_nearby_crafting_table(self, ctx, *, max_dist=4.5, max_dy=1.2):
-        # Never risk reclaiming a crafting table under immediate hostile pressure;
-        # HOWEVER in a safe cave (no hostiles within 8m) even with low HP (world-07 hp=9!),
-        # ALWAYS reclaim a crafting_table within reach (<=6m) so diamond crafting never fails!
-        hp_now = float(ctx.obs.get('health', 20))
-        h_dist = self._nearest_hostile_dist(ctx)
-        if h_dist <= 6.0 or (h_dist <= 8.0 and hp_now < 12.0):
+    def _is_under_table_reclaim_threat(self, ctx) -> bool:
+        """Strict threat check: ONLY refuse table reclaim when a hostile is actively threatening us (<=5m reachable).
+
+        Never refuse solely due to low HP when safe, and never refuse due to a mob 7-8m behind a wall!
+        """
+        pos = ctx.obs.get('position')
+        if not isinstance(pos, dict):
             return False
-        if int(ctx.inventory().get('crafting_table', 0)) > 0:
-            return True
-        eff_max_dist = min(float(max_dist), 6.0) if hp_now < 12.0 else float(max_dist)
+        py = float(pos.get('y', 64))
+        for ent in _iter_entities(ctx.obs.get('nearby_entities')):
+            if ent.get('type') != 'hostile':
+                continue
+            epos = ent.get('position') or ent.get('pos')
+            if epos is None:
+                continue
+            d3 = _dist3d(pos, epos)
+            ey = float(epos['y']) if isinstance(epos, dict) else float(epos[1])
+            if d3 <= 3.5 or (d3 <= 5.0 and abs(ey - py) <= 3.5):
+                return True
+        return False
+
+    def _record_placed_crafting_table(self, pos) -> None:
+        if isinstance(pos, dict) and all(k in pos for k in ('x', 'y', 'z')):
+            coord = (int(math.floor(float(pos['x']))), int(math.floor(float(pos['y']))), int(math.floor(float(pos['z']))))
+        elif isinstance(pos, (list, tuple)) and len(pos) >= 3:
+            coord = (int(math.floor(float(pos[0]))), int(math.floor(float(pos[1]))), int(math.floor(float(pos[2]))))
+        else:
+            return
+        tracked = getattr(self, '_placed_crafting_tables', None)
+        if tracked is None:
+            tracked = []
+            self._placed_crafting_tables = tracked
+        if coord in tracked:
+            tracked.remove(coord)
+        tracked.append(coord)
+        if len(tracked) > 8:
+            del tracked[:-8]
+
+    def _has_tracked_table_nearby(self, ctx, *, max_dist=16.0, max_dy=5.0) -> bool:
+        tracked = getattr(self, '_placed_crafting_tables', None) or []
+        if not tracked:
+            return False
+        cur = ctx.obs.get('position')
+        if not isinstance(cur, dict):
+            return False
+        cur_y = float(cur.get('y', 64))
+        for tx, ty, tz in tracked:
+            if abs(ty - cur_y) <= max_dy and _dist3d(cur, {'x': tx, 'y': ty, 'z': tz}) <= max_dist:
+                return True
+        return False
+
+    async def _reclaim_nearby_crafting_table(self, ctx, *, max_dist=4.5, max_dy=1.2):
+        # Strict no-abandoned-table invariant: ONLY refuse when actively threatened by a close hostile (<=5m).
+        # Never refuse due to low HP in a safe cave, and NEVER abandon a table we placed even if pocket >= 1!
+        if self._is_under_table_reclaim_threat(ctx):
+            return False
+        start_ct_count = int(ctx.inventory().get('crafting_table', 0))
+        tracked = getattr(self, '_placed_crafting_tables', None)
+        if tracked is None:
+            tracked = []
+            self._placed_crafting_tables = tracked
         cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
         cur_y = float(cur.get('y', 64))
-        ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': min(64, int(math.ceil(eff_max_dist))), 'limit': 4}, record_step=False)
-        if not (ok and isinstance(found, list)):
-            return False
-        for entry in found:
-            pos = entry.get('position') if isinstance(entry, dict) else None
-            if not isinstance(pos, dict):
-                continue
-            if abs(float(pos.get('y', cur_y)) - cur_y) > max_dy or _dist3d(cur, pos) > eff_max_dist:
-                continue
-            h_now = self._nearest_hostile_dist(ctx)
-            if h_now <= 6.0 or (h_now <= 8.0 and float(ctx.obs.get('health', 20)) < 12.0):
-                return False
-            pos_i = {k: int(pos[k]) for k in ('x', 'y', 'z')}
-            if _dist3d(cur, pos) > 2.2:
+        eff_max_dist = float(max_dist)
+
+        has_nearby_tracked = self._has_tracked_table_nearby(ctx, max_dist=eff_max_dist, max_dy=max_dy)
+        if start_ct_count > 0 and not has_nearby_tracked:
+            return True
+
+        candidates = []
+        seen_coords = set()
+        for tx, ty, tz in reversed(list(tracked)):
+            if abs(ty - cur_y) <= max_dy and _dist3d(cur, {'x': tx, 'y': ty, 'z': tz}) <= eff_max_dist:
+                candidates.append({'x': tx, 'y': ty, 'z': tz})
+                seen_coords.add((tx, ty, tz))
+
+        if start_ct_count <= 0:
+            ok, found, _ = await self._substep(
+                ctx, 'find_blocks',
+                {'block': 'crafting_table', 'radius': min(64, int(math.ceil(eff_max_dist))), 'limit': 4},
+                record_step=False,
+            )
+            if ok and isinstance(found, list):
+                for entry in found:
+                    pos = entry.get('position') if isinstance(entry, dict) else None
+                    if not isinstance(pos, dict):
+                        continue
+                    key = (int(pos['x']), int(pos['y']), int(pos['z']))
+                    if key in seen_coords:
+                        continue
+                    if abs(float(pos.get('y', cur_y)) - cur_y) <= max_dy and _dist3d(cur, pos) <= eff_max_dist:
+                        candidates.append({'x': key[0], 'y': key[1], 'z': key[2]})
+                        seen_coords.add(key)
+
+        if not candidates:
+            return start_ct_count > 0
+
+        reclaimed_any = False
+        for pos_i in candidates:
+            if self._is_under_table_reclaim_threat(ctx):
+                return reclaimed_any
+            coord_key = (pos_i['x'], pos_i['y'], pos_i['z'])
+            before_count = int(ctx.inventory().get('crafting_table', 0))
+            target_count = before_count + 1
+            cur = ctx.obs.get('position') or cur
+            cur_y = float(cur.get('y', cur_y))
+
+            if _dist3d(cur, pos_i) > 2.2:
                 if eff_max_dist > 6.0:
                     await self._stepwise_move(ctx, {'x': pos_i['x'], 'z': pos_i['z']}, max_hop=10.0, arrival_dist=2.5)
                 else:
                     await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
                 await self._refresh_obs(ctx)
-            # Wave-39B: Ensure >=1 free slot BEFORE breaking our crafting_table so the drop never bounces away uncollected!
+                if self._is_under_table_reclaim_threat(ctx):
+                    return reclaimed_any
             if ctx.obs.get('empty_slots') == 0:
                 await self._drop_junk_if_full(ctx, min_empty_slots=1, max_drops=2)
             axe = _has_any(ctx.inventory(), ctx.obs.get('held_item'), AXES)
@@ -1431,12 +1514,14 @@ class HybridSkillExecutor:
             if not d_ok:
                 d_code = d_res.get('code') if isinstance(d_res, dict) else None
                 already_dug = isinstance(d_res, dict) and bool((d_res.get('details') or {}).get('dug'))
+                if d_code == 'nothing_to_dig':
+                    if coord_key in tracked:
+                        tracked.remove(coord_key)
+                    continue
                 if already_dug:
-                    # Block was already broken and dropped; only pickup hit unsafe_route -> proceed straight to sweep!
                     d_ok = True
                     await asyncio.sleep(0.35)
                 elif d_code == 'out_of_reach':
-                    # Move right next to placed crafting_table (fixes world-03 leaving crafting_table behind at Y=0!)
                     await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 4500}, record_step=False)
                     await self._refresh_obs(ctx)
                     d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': True})
@@ -1445,50 +1530,124 @@ class HybridSkillExecutor:
                     if d_ok:
                         await asyncio.sleep(0.35)
             await self._refresh_obs(ctx)
-            if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
+            if d_ok and int(ctx.inventory().get('crafting_table', 0)) < target_count:
                 await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
                 await self._refresh_obs(ctx)
-                if int(ctx.inventory().get('crafting_table', 0)) <= 0:
-                    # Drop may have tumbled 1 block down a staircase or onto player floor level.
+                if int(ctx.inventory().get('crafting_table', 0)) < target_count:
                     for alt_y in (pos_i['y'] - 1, int(math.floor(cur_y))):
                         if alt_y != pos_i['y']:
                             await self._substep(ctx, 'navigate_1321', {'position': {'x': pos_i['x'], 'y': alt_y, 'z': pos_i['z']}, 'allow_partial': True, 'timeout': 2500}, record_step=False)
                             await self._refresh_obs(ctx)
-                            if int(ctx.inventory().get('crafting_table', 0)) > 0:
+                            if int(ctx.inventory().get('crafting_table', 0)) >= target_count:
                                 break
-                await asyncio.sleep(0.35)
-                await self._refresh_obs(ctx)
-            if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
+            if d_ok and int(ctx.inventory().get('crafting_table', 0)) < target_count:
                 await self._pickup_valuable_drops(ctx, max_dist=6.5, targets=frozenset(('crafting_table',)))
-                await self._refresh_obs(ctx)
-            # World-06 fix: if a furnace in a 1-wide tunnel blocks walking to the dropped crafting_table, dig the furnace & reclaim both!
-            if d_ok and int(ctx.inventory().get('crafting_table', 0)) <= 0:
-                ok_f, found_f, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 4, 'limit': 2}, record_step=False)
-                if ok_f and isinstance(found_f, list):
-                    cur2 = ctx.obs.get('position') or cur
-                    pick_f = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
-                    for fe in found_f:
+            if d_ok and int(ctx.inventory().get('crafting_table', 0)) < target_count:
+                f_ok, f_found, _ = await self._substep(ctx, 'find_blocks', {'block': 'furnace', 'radius': 4, 'limit': 2}, record_step=False)
+                if f_ok and isinstance(f_found, list) and f_found:
+                    for fe in f_found:
                         fp = fe.get('position') if isinstance(fe, dict) else None
-                        if isinstance(fp, dict) and _dist3d(cur2, fp) <= 3.5 and _dist3d(fp, pos_i) <= 3.5:
-                            if pick_f:
-                                await self._substep(ctx, 'equip', {'item': pick_f, 'slot': 'hand'}, record_step=False)
-                            await self._substep(ctx, 'dig_block', {'position': {k: int(fp[k]) for k in ('x', 'y', 'z')}, 'collect': True}, record_step=False)
-                            await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
-                            await asyncio.sleep(0.3)
+                        if isinstance(fp, dict) and _dist3d(cur, fp) <= 4.0 and _dist3d(fp, pos_i) <= 3.5:
+                            pick = _has_any(ctx.inventory(), ctx.obs.get('held_item'), PICKAXES)
+                            if pick and ctx.obs.get('held_item') != pick:
+                                await self._substep(ctx, 'equip', {'item': pick, 'slot': 'hand'}, record_step=False)
+                            await self._substep(ctx, 'dig_block', {'position': {k: int(fp[k]) for k in ('x', 'y', 'z')}, 'collect': True})
                             await self._refresh_obs(ctx)
-                            if int(ctx.inventory().get('crafting_table', 0)) <= 0:
-                                await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('crafting_table',)))
+                            await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'allow_partial': True, 'timeout': 2500}, record_step=False)
+                            await self._refresh_obs(ctx)
                             break
-            if int(ctx.inventory().get('crafting_table', 0)) <= 0:
-                # Wave-30A: Free a slot if full & step onto dug table coord + sweep drop so portable crafting_table is NEVER lost!
-                await self._drop_junk_if_full(ctx, min_empty_slots=2, max_drops=3)
+            if int(ctx.inventory().get('crafting_table', 0)) < target_count:
+                await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('crafting_table',)))
+            if int(ctx.inventory().get('crafting_table', 0)) < target_count:
+                await self._drop_junk_if_full(ctx, min_empty_slots=1, max_drops=2)
                 await self._substep(ctx, 'navigate_1321', {'position': pos_i, 'range': 0.8, 'timeout': 2500}, record_step=False)
                 await self._refresh_obs(ctx)
-                if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                if int(ctx.inventory().get('crafting_table', 0)) < target_count:
                     await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('crafting_table',)))
                     await self._refresh_obs(ctx)
-            return int(ctx.inventory().get('crafting_table', 0)) > 0
-        return False
+            if d_ok or int(ctx.inventory().get('crafting_table', 0)) >= target_count:
+                if coord_key in tracked:
+                    tracked.remove(coord_key)
+                if int(ctx.inventory().get('crafting_table', 0)) >= target_count:
+                    reclaimed_any = True
+            if start_ct_count <= 0 and int(ctx.inventory().get('crafting_table', 0)) > 0 and not self._has_tracked_table_nearby(ctx, max_dist=eff_max_dist, max_dy=max_dy):
+                return True
+        return reclaimed_any or int(ctx.inventory().get('crafting_table', 0)) > start_ct_count
+
+    async def _mine_reach_coal_opportunistic(self, ctx, *, max_dist=5.0, max_dy=2.5, max_blocks=4, target_coal=12):
+        """Mine ONLY arm's-reach exposed coal_ore/deepslate_coal_ore (<=5m) and pick up drops; ignore distant coal."""
+        inv = ctx.inventory()
+        if int(inv.get('coal', 0)) + int(inv.get('charcoal', 0)) >= target_coal:
+            return 0
+        if self._is_under_table_reclaim_threat(ctx):
+            return 0
+        if bool(ctx.obs.get('in_water') or ctx.obs.get('submerged') or ctx.obs.get('in_lava')):
+            return 0
+        pick = _has_any(inv, ctx.obs.get('held_item'), PICKAXES)
+        if not pick:
+            return 0
+        cur = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        cur_y = float(cur.get('y', 64))
+        rad = max(2, min(6, int(math.ceil(max_dist))))
+        cands = []
+        seen = set()
+        for bname in ('coal_ore', 'deepslate_coal_ore'):
+            ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': bname, 'radius': rad, 'limit': 6}, record_step=False)
+            if not (ok and isinstance(found, list)):
+                continue
+            for entry in found:
+                pos = entry.get('position') if isinstance(entry, dict) else None
+                if not isinstance(pos, dict):
+                    continue
+                d3 = _dist3d(cur, pos)
+                if d3 > float(max_dist) or abs(float(pos.get('y', cur_y)) - cur_y) > float(max_dy):
+                    continue
+                key = (int(pos['x']), int(pos['y']), int(pos['z']))
+                if key in seen:
+                    continue
+                seen.add(key)
+                cands.append((d3, {'x': key[0], 'y': key[1], 'z': key[2]}))
+        if not cands:
+            return 0
+        cands.sort(key=lambda item: item[0])
+        mined = 0
+        for _, pos_i in cands:
+            if mined >= max_blocks:
+                break
+            inv_now = ctx.inventory()
+            if int(inv_now.get('coal', 0)) + int(inv_now.get('charcoal', 0)) >= target_coal:
+                break
+            if self._is_under_table_reclaim_threat(ctx):
+                break
+            pick_now = _has_any(inv_now, ctx.obs.get('held_item'), PICKAXES)
+            if not pick_now:
+                break
+            # Liquid safety guard: NEVER dig coal_ore touching water/lava on top or any side!
+            haz_liq = {'water', 'lava', 'flowing_water', 'flowing_lava'}
+            liq_unsafe = False
+            px_c, py_c, pz_c = pos_i['x'], pos_i['y'], pos_i['z']
+            sc = getattr(self, '_section_cache', None)
+            for dx, dy, dz in ((0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
+                nx, ny, nz = px_c + dx, py_c + dy, pz_c + dz
+                nb = await sc.block_at(nx, ny, nz) if sc is not None else None
+                if nb is None:
+                    ok_nb, info_nb, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': nx, 'y': ny, 'z': nz}}, record_step=False)
+                    nb = str(info_nb.get('name', '')) if (ok_nb and isinstance(info_nb, dict)) else ''
+                if nb in haz_liq:
+                    liq_unsafe = True
+                    break
+            if liq_unsafe:
+                continue
+            if ctx.obs.get('held_item') != pick_now:
+                await self._substep(ctx, 'equip', {'item': pick_now, 'slot': 'hand'}, record_step=False)
+            d_ok, _, _ = await self._substep(ctx, 'dig_block', {'position': pos_i, 'collect': True, 'tool': pick_now}, record_step=False)
+            await self._refresh_obs(ctx)
+            if d_ok:
+                mined += 1
+        if mined > 0 and not self._is_under_table_reclaim_threat(ctx):
+            await self._pickup_valuable_drops(ctx, max_dist=5.5, targets=frozenset(('coal',)))
+            await self._refresh_obs(ctx)
+        return mined
 
     async def _collect_dry_ore(self, ctx, block_names, radius, remaining_fn, *, surface=False):
         if remaining_fn() <= 0:
@@ -1986,6 +2145,8 @@ class HybridSkillExecutor:
             if cur_y < 52.0:
                 a_ok, a_res = await self._carve_alcove_and_place(ctx, item)
                 if a_ok:
+                    if item == 'crafting_table' and isinstance(a_res, dict):
+                        self._record_placed_crafting_table(a_res.get('position') or a_res.get('pos'))
                     return True, a_res
             for dx, dz in ((2, 0), (0, 2), (-2, 0), (0, -2), (4, 0)):
                 await self._substep(ctx, 'navigate_1321', {
@@ -1999,8 +2160,18 @@ class HybridSkillExecutor:
             if not p_ok:
                 a_ok, a_res = await self._carve_alcove_and_place(ctx, item)
                 if a_ok:
+                    if item == 'crafting_table' and isinstance(a_res, dict):
+                        self._record_placed_crafting_table(a_res.get('position') or a_res.get('pos'))
                     return True, a_res
         if p_ok:
+            if item == 'crafting_table':
+                placed_pos = (p_res.get('position') or p_res.get('pos')) if isinstance(p_res, dict) else None
+                if placed_pos is not None:
+                    self._record_placed_crafting_table(placed_pos)
+                else:
+                    ok_fb, found_fb, _ = await self._substep(ctx, 'find_blocks', {'block': 'crafting_table', 'radius': 5, 'limit': 1}, record_step=False)
+                    if ok_fb and isinstance(found_fb, list) and found_fb and isinstance(found_fb[0], dict):
+                        self._record_placed_crafting_table(found_fb[0].get('position') or found_fb[0].get('pos'))
             await self._refresh_obs(ctx)
         return p_ok, p_res
 
@@ -4150,6 +4321,7 @@ class HybridSkillExecutor:
                 lambda: max(0, COAL_TARGET_SURFACE - int(ctx.inventory().get('coal', 0)) - int(ctx.inventory().get('charcoal', 0))),
                 surface=True,
             )
+        await self._mine_reach_coal_opportunistic(ctx, max_dist=5.0, max_blocks=4)
         await self._reclaim_nearby_crafting_table(ctx)
         if float((ctx.obs.get('position') or {}).get('y', 64)) >= 44.0 and int(ctx.inventory().get('crafting_table', 0)) <= 0:
             if _count_matching(ctx.inventory(), PLANK_TYPES) + _count_matching(ctx.inventory(), WOOD_LOGS) * 4 >= 4:
@@ -4369,10 +4541,7 @@ class HybridSkillExecutor:
             if int(ctx.inventory().get('crafting_table', 0)) <= 0 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 4:
                 await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
                 await self._refresh_obs(ctx)
-            # Wave-39B/D: Keep a 2nd spare crafting_table AND >=8 sticks in pocket before descending underground!
-            if int(ctx.inventory().get('crafting_table', 0)) < 2 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 10:
-                await self._substep(ctx, 'craft', {'item': 'crafting_table', 'count': 1})
-                await self._refresh_obs(ctx)
+            # Strict single portable crafting_table invariant: NEVER waste 4 planks crafting a 2nd spare table!
             if int(ctx.inventory().get('stick', 0)) < 8 and _count_matching(ctx.inventory(), PLANK_TYPES) >= 10:
                 await self._safe_craft(ctx, 'stick', 8)
                 await self._refresh_obs(ctx)
@@ -4472,6 +4641,9 @@ class HybridSkillExecutor:
                     'max_steps': _dyn_steps,
                     '_avoid_cells': [list(c) for c in sorted(self._visited_iron_cells, key=lambda c: abs(c[0] - float(cur.get('x', 0))) + abs(c[1] - float(cur.get('y', 16))) + abs(c[2] - float(cur.get('z', 0))))[:250]],
                 })
+                if not self._is_under_table_reclaim_threat(ctx):
+                    await self._pickup_valuable_drops(ctx, max_dist=10.0, targets=frozenset(('raw_iron', 'iron_ingot', 'coal', 'crafting_table')))
+                    await self._mine_reach_coal_opportunistic(ctx, max_dist=5.0, max_blocks=4)
                 if isinstance(m_res, dict):
                     mining_info = m_res.get('mining') if 'mining' in m_res else m_res
                     if isinstance(mining_info, dict):
@@ -6549,9 +6721,9 @@ class HybridSkillExecutor:
             if skill_name in ('skill_escape_and_heal', 'skill_safe_camp'):
                 self._record_hostile_zones(ctx)
             # Wave-39B: Pocket crafting_table entry recovery 鈥?if previous skill was interrupted mid-craft, reclaim table into pocket!
-            if self.game is not None and skill_name in ('skill_stone_age', 'skill_smelt_iron_gear', 'skill_mine_diamond_boots', 'skill_build_nether_portal'):
-                if int(ctx.inventory().get('crafting_table', 0)) <= 0 and self._nearest_hostile_dist(ctx) > 6.5 and float(ctx.obs.get('health', 20)) >= 10.0:
-                    await self._reclaim_nearby_crafting_table(ctx, max_dist=6.0, max_dy=1.2)
+            if self.game is not None and skill_name not in ('skill_escape_and_heal', 'watch_blocks'):
+                if (int(ctx.inventory().get('crafting_table', 0)) <= 0 or self._has_tracked_table_nearby(ctx, max_dist=12.0, max_dy=4.0)) and not self._is_under_table_reclaim_threat(ctx):
+                    await self._reclaim_nearby_crafting_table(ctx, max_dist=12.0, max_dy=4.0)
             handlers = {
                 'skill_escape_and_heal': self._run_escape_and_heal,
                 'skill_gather_wood_and_tools': self._run_gather_wood_and_tools,
@@ -6570,10 +6742,10 @@ class HybridSkillExecutor:
                 'skill_gather_wood_and_tools', 'skill_stone_age', 'skill_smelt_iron_gear',
                 'skill_mine_diamond_boots', 'skill_safe_camp', 'skill_build_nether_portal',
             ):
-                if int(ctx.inventory().get('crafting_table', 0)) <= 0 and self._nearest_hostile_dist(ctx) > 6.5 and float(ctx.obs.get('health', 20)) >= 8.0:
-                    await self._reclaim_nearby_crafting_table(ctx, max_dist=6.5, max_dy=1.2)
+                if (int(ctx.inventory().get('crafting_table', 0)) <= 0 or self._has_tracked_table_nearby(ctx, max_dist=16.0, max_dy=5.0)) and not self._is_under_table_reclaim_threat(ctx):
+                    await self._reclaim_nearby_crafting_table(ctx, max_dist=16.0, max_dy=5.0)
                     await self._refresh_obs(ctx)
-                    if int(ctx.inventory().get('crafting_table', 0)) <= 0:
+                    if int(ctx.inventory().get('crafting_table', 0)) <= 0 and not self._has_tracked_table_nearby(ctx, max_dist=16.0, max_dy=5.0):
                         inv_ex = ctx.inventory()
                         if _count_matching(inv_ex, PLANK_TYPES) + _count_matching(inv_ex, WOOD_LOGS) * 4 >= 4:
                             await self._ensure_planks(ctx, 4)
