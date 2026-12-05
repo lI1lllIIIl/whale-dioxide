@@ -1090,7 +1090,13 @@ async def _run(options, payload, runtime, handoffs):
             runtime.mode, runtime.switches = machine.mode, switches
             if options.task_boundary: await options.task_boundary(turn, mode, entry.target)
             options.log('harness_transition', {'turn': turn, **entry.envelope(), **origin})
-            if handoffs and handoffs.frame and mode == Mode.INTERRUPT: handoffs.finish(entry.target)
+            if handoffs and handoffs.frame and mode == Mode.INTERRUPT:
+                entry_death = (handoffs.frame.get('entry_observation') or {}).get('last_death')
+                cur_death = state.get('last_death') if isinstance(state, dict) else None
+                died_in_interrupt = bool(cur_death and cur_death != entry_death)
+                handoffs.finish(entry.target)
+                if manager and entry.target == Mode.THINKING and died_in_interrupt:
+                    manager.grant_replan_grace(12., breakable=True)
             if manager and mode == Mode.THINKING and entry.target == Mode.TASK:
                 manager.finish_replan()
         if options.settled_action and action_started:

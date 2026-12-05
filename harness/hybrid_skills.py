@@ -595,7 +595,7 @@ class HybridSkillExecutor:
                 retreat_dist = 5.0 if placed else 12.0
                 await self._substep(ctx, 'navigate_1321', {
                     'position': {'x': int(round(bx + (dx / horiz) * retreat_dist)), 'z': int(round(bz + (dz / horiz) * retreat_dist))},
-                    'allow_partial': True, 'timeout': 2500 if placed else 4000,
+                    'allow_partial': True, 'timeout': 2500 if placed else 4000, 'stop_on': ['death'],
                 }, record_step=False)
             return placed or True
         finally:
@@ -3085,63 +3085,146 @@ class HybridSkillExecutor:
             'targets_processed': collected_targets,
         }
 
+    async def _set_shield_posture(self, active: bool) -> bool:
+        """Toggle official v1.3 /posture shield cleanly; fails silently on mocks/older servers."""
+        if self.game is None or not hasattr(self.game, '_post'):
+            return False
+        try:
+            body = {'shield': True} if active else {}
+            await self.game._post('/posture', **body)
+            return True
+        except Exception:
+            return False
+
     async def _run_escape_and_heal(self, ctx, args):
         safe_dist = int(args.get('min_safe_distance', 12))
-        c_dist, c_ent = self._find_close_creeper(ctx, max_dist=4.8, max_dy=2.5)
-        if c_ent is not None:
-            await self._creeper_blast_shield_reflex(ctx, c_ent, dist=c_dist)
-        pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
-        hostiles = [e for e in _iter_entities(ctx.obs.get('nearby_entities'))
-                    if e.get('type') == 'hostile' and _dist3d(pos, e.get('position') or e.get('pos')) <= 20.0]
-        await self._equip_best_weapon(ctx)
-        if int(ctx.inventory().get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
-            await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'})
-        nearest = min((_dist3d(pos, h.get('position')) for h in hostiles), default=float('inf'))
-        ate = False
-        if nearest > 6.0:
-            ate = await self._eat_if_needed(ctx, max_health=16, force_if_hungry=True)
-        weapon = _has_any(ctx.inventory(), ctx.obs.get('held_item'), MELEE_WEAPONS)
-        close_non_creeper = [
-            h for h in hostiles
-            if h.get('name') != 'creeper' and _dist3d(pos, h.get('position') or h.get('pos')) <= 3.2 and h.get('id') is not None
-        ]
-        if weapon and close_non_creeper and float(ctx.obs.get('health', 20)) >= 8.0:
-            await self._substep(ctx, 'attack_1321', {
-                'entity_id': int(close_non_creeper[0]['id']), 'max_hits': 2, 'chase': False, 'feedback': True, 'timeout': 1500,
-            })
+        shield_raised = False
+        try:
+            c_dist, c_ent = self._find_close_creeper(ctx, max_dist=4.8, max_dy=2.5)
+            if c_ent is not None:
+                await self._creeper_blast_shield_reflex(ctx, c_ent, dist=c_dist)
+            pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+            hostiles = [e for e in _iter_entities(ctx.obs.get('nearby_entities'))
+                        if e.get('type') == 'hostile' and _dist3d(pos, e.get('position') or e.get('pos')) <= 20.0]
+            await self._equip_best_weapon(ctx)
+            has_shield = _has_equipped_or_inv(ctx.obs, ctx.inventory(), 'shield')
+            if has_shield and int(ctx.inventory().get('shield', 0)) > 0 and _slot_item_name(ctx.obs.get('offhand_item')) != 'shield':
+                await self._substep(ctx, 'equip', {'item': 'shield', 'slot': 'off-hand'})
+            nearest = min((_dist3d(pos, h.get('position') or h.get('pos')) for h in hostiles), default=float('inf'))
+            ranged_close = any(
+                str(h.get('name', '')).lower() in ('skeleton', 'stray', 'bogged', 'pillager', 'witch', 'blaze')
+                and _dist3d(pos, h.get('position') or h.get('pos')) <= 16.0
+                for h in hostiles
+            )
+            ate = False
+            if nearest > 6.0:
+                ate = await self._eat_if_needed(ctx, max_health=16, force_if_hungry=True)
+            weapon = _has_any(ctx.inventory(), ctx.obs.get('held_item'), MELEE_WEAPONS)
+            close_non_creeper = [
+                h for h in hostiles
+                if str(h.get('name', '')).lower() not in ('creeper', 'skeleton', 'stray', 'bogged')
+                and _dist3d(pos, h.get('position') or h.get('pos')) <= 3.2 and h.get('id') is not None
+            ]
+            if weapon and close_non_creeper and float(ctx.obs.get('health', 20)) >= 10.0:
+                await self._substep(ctx, 'attack_1321', {
+                    'entity_id': int(close_non_creeper[0]['id']), 'max_hits': 2, 'chase': False, 'feedback': True, 'timeout': 1500,
+                })
+                await self._refresh_obs(ctx)
+                pos = ctx.obs.get('position') or pos
+
+            # Ensure shield is lowered BEFORE sprinting so official /posture never slows escape!
+            if ctx.obs.get('blocking'):
+                await self._set_shield_posture(False)
+
+            ux, uz = _repulsion_direction(pos, hostiles)
+            cur_ey = float(pos.get('y', 64))
+            in_water = bool(ctx.obs.get('in_water') or ctx.obs.get('submerged'))
+            nav_extra = {'allow_partial': True, 'stop_on': ['death']}
+            if in_water:
+                nav_extra['allow_water'] = True
+
+            # Try primary repulsion heading first, then rotated side/diagonal headings if blocked!
+            angles = (0.0, 0.7854, -0.7854, 1.5708, -1.5708, 2.3562, -2.3562)
+            retreated = False
+            barricaded = False
+            start_x, start_z = float(pos['x']), float(pos['z'])
+
+            if cur_ey < 56.0:
+                # Wave-40 (P0-4D): Underground/cavern escape MUST stay on bounded same-Y local hops (never 2D cliff drop).
+                ug_dist = min(6, max(4, safe_dist // 2))
+                for dist_try in (ug_dist, max(3, ug_dist // 2)):
+                    for ang in angles:
+                        ca, sa = math.cos(ang), math.sin(ang)
+                        rx, rz = ux * ca - uz * sa, ux * sa + uz * ca
+                        escape_pos = {
+                            'x': int(round(start_x + rx * dist_try)),
+                            'y': int(math.floor(cur_ey)),
+                            'z': int(round(start_z + rz * dist_try)),
+                        }
+                        ok_mv, _, _ = await self._substep(
+                            ctx, 'navigate_1321',
+                            {'position': escape_pos, 'timeout': 4000, **nav_extra},
+                        )
+                        if ok_mv:
+                            retreated = True
+                            break
+                    if retreated:
+                        break
+                # Dead-end cave fallback: place a barricade block toward threat and/or briefly shield incoming arrow
+                if not retreated and hostiles:
+                    nearest_h = min(hostiles, key=lambda h: _dist3d(pos, h.get('position') or h.get('pos')))
+                    barricaded = await self._place_creeper_blast_shield(ctx, nearest_h)
+                    if has_shield and (ranged_close or nearest <= 8.0):
+                        if await self._set_shield_posture(True):
+                            shield_raised = True
+                            await asyncio.sleep(1.2)
+                            await self._set_shield_posture(False)
+                            shield_raised = False
+            else:
+                for idx_ang, ang in enumerate((0.0, 0.7854, -0.7854, 1.5708, -1.5708)):
+                    ca, sa = math.cos(ang), math.sin(ang)
+                    rx, rz = ux * ca - uz * sa, ux * sa + uz * ca
+                    escape_pos = {
+                        'x': int(round(start_x + rx * safe_dist)),
+                        'z': int(round(start_z + rz * safe_dist)),
+                    }
+                    ok_mv, _, _ = await self._substep(
+                        ctx, 'navigate_1321',
+                        {'position': escape_pos, 'timeout': 7000 if idx_ang == 0 else 5000, **nav_extra},
+                    )
+                    if ok_mv:
+                        retreated = True
+                        break
+                if not retreated:
+                    escape_pos = {'x': int(round(start_x + ux * safe_dist)), 'z': int(round(start_z + uz * safe_dist))}
+                    retreated = await self._stepwise_move(ctx, escape_pos, max_hop=10.0, arrival_dist=2.0, stop_on=['death'])
+
             await self._refresh_obs(ctx)
-        ux, uz = _repulsion_direction(pos, hostiles)
-        cur_ey = float(pos.get('y', 64))
-        if cur_ey < 56.0:
-            # Wave-40 (P0-4D): Underground/cavern escape MUST stay on bounded local hops with same-Y target and NEVER
-            # fall back to unrestricted 2D navigate (which dropped world-02 25 blocks from Y=10 down onto a Y=-15 cliff!).
-            ug_dist = min(6, max(4, safe_dist // 2))
-            escape_pos = {
-                'x': int(round(float(pos['x']) + ux * ug_dist)),
-                'y': int(math.floor(cur_ey)),
-                'z': int(round(float(pos['z']) + uz * ug_dist)),
+            # Briefly raise shield only if still under ranged fire and eating/stationary, then always reset in finally.
+            if not ate and self._nearest_hostile_dist(ctx) > 6.0:
+                ate = await self._eat_if_needed(ctx, max_health=18, force_if_hungry=True)
+            pos_after = ctx.obs.get('position') or pos
+            moved_dist = math.hypot(float(pos_after.get('x', start_x)) - start_x, float(pos_after.get('z', start_z)) - start_z)
+            nearest_after = min(
+                (_dist3d(pos_after, e.get('position') or e.get('pos')) for e in _iter_entities(ctx.obs.get('nearby_entities')) if e.get('type') == 'hostile'),
+                default=None,
+            )
+            actually_escaped = bool(
+                retreated or barricaded or moved_dist >= 2.0
+                or (nearest_after is not None and nearest_after > nearest + 2.0)
+            )
+            return True, {
+                'retreated': actually_escaped,
+                'barricaded': barricaded,
+                'moved_dist': round(moved_dist, 2),
+                'ate': ate,
+                'health': ctx.obs.get('health'),
+                'food': ctx.obs.get('food'),
+                'nearest_hostile_dist': round(nearest_after, 2) if nearest_after is not None else None,
             }
-            retreated, _, _ = await self._substep(ctx, 'navigate_1321', {'position': escape_pos, 'allow_partial': True, 'timeout': 4000})
-        else:
-            escape_pos = {'x': int(round(float(pos['x']) + ux * safe_dist)), 'z': int(round(float(pos['z']) + uz * safe_dist))}
-            retreated, _, _ = await self._substep(ctx, 'navigate_1321', {'position': escape_pos, 'allow_partial': True, 'timeout': 8000})
-            if not retreated:
-                retreated = await self._stepwise_move(ctx, escape_pos, max_hop=10.0, arrival_dist=2.0)
-        await self._refresh_obs(ctx)
-        if not ate and self._nearest_hostile_dist(ctx) > 6.0:
-            ate = await self._eat_if_needed(ctx, max_health=18, force_if_hungry=True)
-        pos_after = ctx.obs.get('position') or pos
-        nearest_after = min(
-            (_dist3d(pos_after, e.get('position') or e.get('pos')) for e in _iter_entities(ctx.obs.get('nearby_entities')) if e.get('type') == 'hostile'),
-            default=None,
-        )
-        return True, {
-            'retreated': retreated,
-            'ate': ate,
-            'health': ctx.obs.get('health'),
-            'food': ctx.obs.get('food'),
-            'nearest_hostile_dist': round(nearest_after, 2) if nearest_after is not None else None,
-        }
+        finally:
+            if shield_raised:
+                await self._set_shield_posture(False)
 
 
     async def _climb_out_of_pit_with_blocks(self, ctx, target_y: float = 64.0, max_steps: int = 10) -> int:
