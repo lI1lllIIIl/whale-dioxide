@@ -413,6 +413,10 @@ class HybridSkillExecutor:
         self._last_creeper_reflex_ts = 0.0
         self._unreachable_liquid_coords = set()
         self._section_cache = SectionCache(game)
+        self._recent_hostile_zones = []  # list of (x, y, z, ts) remembered after flee/box-up
+        self._stall_history = []         # recent non-exempt skill outcomes for deadlock detection
+        self._soft_unstick_strikes = 0
+        self._allow_low_hp_once = False
 
     async def __call__(self, call, args):
         fn_name = (call.get('function') or {}).get('name')
@@ -933,6 +937,191 @@ class HybridSkillExecutor:
             if d < best:
                 best = d
         return best
+
+    def _has_edible_food(self, inv):
+        return bool(_best_item(inv or {}, READY_FOODS) or _best_item(inv or {}, RAW_MEATS))
+
+    def _nearest_immediate_hostile_dist(self, ctx, *, max_dy=3.5):
+        """Distance to nearest hostile that is point-blank (<=3.0m) or not blocked by a solid wall."""
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        py = float(pos.get('y', 64))
+        best = float('inf')
+        for ent in _iter_entities(ctx.obs.get('nearby_entities')):
+            if ent.get('type') != 'hostile':
+                continue
+            ep = ent.get('position') or ent.get('pos')
+            if isinstance(ep, dict):
+                ey = float(ep.get('y', py))
+            elif isinstance(ep, (list, tuple)) and len(ep) >= 3:
+                ey = float(ep[1])
+            else:
+                continue
+            d = _dist3d(pos, ep)
+            if d <= 3.0 or (abs(ey - py) <= max_dy and ent.get('line_of_sight') is not False):
+                if d < best:
+                    best = d
+        return best
+
+    def _record_hostile_zones(self, ctx, *, max_dist=18.0, ttl_sec=180.0):
+        """Record nearby hostile positions into cross-skill short-term hazard memory."""
+        now = time.monotonic()
+        zones = getattr(self, '_recent_hostile_zones', None)
+        if not isinstance(zones, list):
+            zones = []
+        self._recent_hostile_zones = [
+            z for z in zones if (now - z[3]) <= ttl_sec
+        ]
+        pos = ctx.obs.get('position') or {}
+        for ent in _iter_entities(ctx.obs.get('nearby_entities')):
+            if ent.get('type') != 'hostile':
+                continue
+            ep = ent.get('position') or ent.get('pos')
+            if isinstance(ep, dict) and 'x' in ep and 'y' in ep and 'z' in ep:
+                hx, hy, hz = float(ep['x']), float(ep['y']), float(ep['z'])
+            elif isinstance(ep, (list, tuple)) and len(ep) >= 3:
+                hx, hy, hz = float(ep[0]), float(ep[1]), float(ep[2])
+            else:
+                continue
+            if _dist3d(pos, {'x': hx, 'y': hy, 'z': hz}) > max_dist:
+                continue
+            if not any(math.hypot(hx - ox, hz - oz) <= 3.0 and abs(hy - oy) <= 3.0 for ox, oy, oz, _ in self._recent_hostile_zones):
+                self._recent_hostile_zones.append((hx, hy, hz, now))
+
+    def _active_hostile_zones(self, pos, *, max_dist=20.0, max_dy=6.0, ttl_sec=180.0):
+        now = time.monotonic()
+        zones = getattr(self, '_recent_hostile_zones', None)
+        if not isinstance(zones, list):
+            zones = []
+        self._recent_hostile_zones = [
+            z for z in zones if (now - z[3]) <= ttl_sec
+        ]
+        if not isinstance(pos, dict) or 'x' not in pos:
+            return []
+        px, py, pz = float(pos['x']), float(pos.get('y', 0)), float(pos['z'])
+        return [
+            (ox, oy, oz) for ox, oy, oz, _ in self._recent_hostile_zones
+            if math.hypot(ox - px, oz - pz) <= max_dist and abs(oy - py) <= max_dy
+        ]
+
+    async def _try_heal_if_low_hp(self, ctx, *, target_hp=10.0, max_wait_sec=9.0):
+        """Default low-HP recovery: eat carried food and briefly wait for regen if food>=18 and safe."""
+        hp = float(ctx.obs.get('health', 20))
+        if hp < 12.0:
+            await self._safe_auto_eat(ctx)
+            hp = float(ctx.obs.get('health', 20))
+        food = float(ctx.obs.get('food', 20))
+        if hp >= target_hp or food < 18.0:
+            return hp >= target_hp
+        if self._nearest_immediate_hostile_dist(ctx) <= 4.0:
+            return False
+        if self.game is None or not hasattr(self.game, 'wait_action'):
+            return hp >= target_hp
+        waited = 0.0
+        no_gain = 0
+        last_hp = hp
+        while waited < max_wait_sec:
+            await self.game.wait_action(1.5)
+            waited += 1.5
+            await self._refresh_obs(ctx)
+            hp = float(ctx.obs.get('health', 20))
+            food = float(ctx.obs.get('food', 20))
+            if hp >= target_hp:
+                return True
+            if food < 18.0 or self._nearest_immediate_hostile_dist(ctx) <= 4.0:
+                break
+            if hp > last_hp + 0.05:
+                no_gain = 0
+                last_hp = hp
+            else:
+                no_gain += 1
+                if no_gain >= 2:
+                    break
+        return float(ctx.obs.get('health', 20)) >= target_hp
+
+    async def _choose_safe_heading_away_from_hazards(self, ctx, candidates, *, inspect_fn=None):
+        """Pick a heading avoiding both live hostiles and remembered hostile zones, preferring solid rock."""
+        from .nether_portal import HEADING_DELTA, AIR_BLOCKS, NON_SOLID_BLOCKS
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 0, 'z': 0}
+        px, py, pz = float(pos.get('x', 0)), float(pos.get('y', 0)), float(pos.get('z', 0))
+        hazards = list(self._active_hostile_zones(pos))
+        for ent in _iter_entities(ctx.obs.get('nearby_entities')):
+            if ent.get('type') != 'hostile':
+                continue
+            ep = ent.get('position') or ent.get('pos')
+            if isinstance(ep, dict) and 'x' in ep and 'y' in ep and 'z' in ep:
+                hx, hy, hz = float(ep['x']), float(ep['y']), float(ep['z'])
+            elif isinstance(ep, (list, tuple)) and len(ep) >= 3:
+                hx, hy, hz = float(ep[0]), float(ep[1]), float(ep[2])
+            else:
+                continue
+            if abs(hy - py) <= 6.0 and _dist3d(pos, {'x': hx, 'y': hy, 'z': hz}) <= 20.0:
+                hazards.append((hx, hy, hz))
+
+        def _hazard_score(heading):
+            dx, dz = HEADING_DELTA[heading]
+            score = 0.0
+            for hx, _, hz in hazards:
+                vx, vz = hx - px, hz - pz
+                dist = max(1.0, math.hypot(vx, vz))
+                cos_sim = (dx * vx + dz * vz) / dist
+                if cos_sim > 0.5:
+                    score += (cos_sim * 20.0) / dist
+                else:
+                    score += (cos_sim * 5.0) / dist
+            return score
+
+        ranked = sorted(candidates, key=_hazard_score)
+        if inspect_fn is None:
+            return ranked[0] if ranked else None, False
+        open_blk = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
+        fx, fy, fz = math.floor(px), math.floor(py), math.floor(pz)
+        for h in ranked:
+            dx, dz = HEADING_DELTA[h]
+            b0 = await inspect_fn((fx + dx, fy, fz + dz))
+            b1 = await inspect_fn((fx + dx, fy + 1, fz + dz))
+            if b0 not in open_blk and b1 not in open_blk:
+                return h, True
+        return ranked[0] if ranked else None, False
+
+    def _is_intentional_night_wait(self, obs, skill_name):
+        """Exclude legitimate overnight surface shelter/waiting from deadlock detection."""
+        tod = (obs or {}).get('time_of_day')
+        is_night = ((obs or {}).get('is_day') is False) or (isinstance(tod, (int, float)) and 12500 <= float(tod) <= 23500)
+        y = float(((obs or {}).get('position') or {}).get('y', 64))
+        return bool(is_night and y >= 52.0 and skill_name in ('skill_safe_camp', 'skill_escape_and_heal'))
+
+    async def _force_unstick_relocate(self, ctx, *, hard=False):
+        """Forced escape when repeated skills make zero progress: dig away into fresh solid rock or relocate on surface.
+        Schema-safe: uses dig_tunnel steps=4 (1x4 soft, 2x4 hard, protected=True), never illegal steps=5/8!"""
+        from .nether_portal import CARDINAL_HEADINGS, NetherPortalBuilder
+        pos = ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        y = float(pos.get('y', 64))
+        if y < 52.0:
+            nb = NetherPortalBuilder(self, ctx)
+            heading, is_solid = await self._choose_safe_heading_away_from_hazards(
+                ctx, list(CARDINAL_HEADINGS), inspect_fn=nb._inspect
+            )
+            heading = heading or 'north'
+            if hard and not is_solid:
+                await self._substep(
+                    ctx, 'dig_staircase',
+                    nb._with_dig_tool({'direction': heading, 'steps': 4}, tunnel=True, protected=True),
+                    record_step=False,
+                )
+                await self._refresh_obs(ctx)
+            for _ in range(2 if hard else 1):
+                await self._substep(
+                    ctx, 'dig_tunnel',
+                    nb._with_dig_tool({'direction': heading, 'steps': 4}, tunnel=True, protected=True),
+                    record_step=False,
+                )
+                await self._refresh_obs(ctx)
+            return {'mode': 'underground_unstick', 'heading': heading, 'hard': hard}
+        sx, sz = float(pos.get('x', 0)), float(pos.get('z', 0))
+        wp = self._surface_explorer.propose_waypoint(sx, sz, step=(24 if hard else 16))
+        await self._stepwise_move(ctx, {'x': wp['x'], 'z': wp['z']}, max_hop=14.0)
+        await self._refresh_obs(ctx)
+        return {'mode': 'surface_unstick', 'waypoint': wp, 'hard': hard}
 
     async def _mine_local_stone_for_furnace(self, ctx, target=8):
         """Safely mine up to `target` local stone/deepslate blocks so we can craft a furnace on-site."""
@@ -5469,21 +5658,33 @@ class HybridSkillExecutor:
                 vecs.append((vx, vz))
             return vecs
 
+        allow_low_hp = bool(getattr(self, '_allow_low_hp_once', False))
+        self._allow_low_hp_once = False
         for seg in range(max_segments):
             if seg > 0 and (time.monotonic() - diamond_skill_start) >= DIAMOND_SKILL_WALL_CAP:
                 stop_reason = 'wall_budget'
                 break
             hp_now = float(ctx.obs.get('health', 20))
+            if hp_now < 10.0:
+                await self._try_heal_if_low_hp(ctx)
+                hp_now = float(ctx.obs.get('health', 20))
+            food_now = float(ctx.obs.get('food', 20))
+            can_regen = (food_now >= 18.0) or self._has_edible_food(ctx.inventory())
             same_lvl_dist = self._nearest_same_level_hostile_dist(ctx, max_dy=3.5)
+            imm_hostile_dist = self._nearest_immediate_hostile_dist(ctx, max_dy=3.5)
             any_hostile_dist = self._nearest_hostile_dist(ctx)
             walled_hostile_vecs = None
-            if hp_now < 8.0:
+            low_hp_block = (hp_now < 8.0) and can_regen and (not allow_low_hp)
+            if low_hp_block:
+                self._record_hostile_zones(ctx)
                 stop_reason = 'hostile_or_low_health'
                 break
-            if same_lvl_dist <= 6.0 or any_hostile_dist <= (3.5 if hp_now >= 12.0 else 6.0):
+            hostile_close = imm_hostile_dist <= 4.0 or (same_lvl_dist <= 6.0 and imm_hostile_dist <= 6.0) or any_hostile_dist <= (3.0 if hp_now >= 12.0 else 4.0)
+            if hostile_close:
                 if hp_now >= 14.0:
                     walled_hostile_vecs = await _walled_off_close_hostile_vecs()
                 if not walled_hostile_vecs:
+                    self._record_hostile_zones(ctx)
                     stop_reason = 'hostile_or_low_health'
                     break
             await self._safe_auto_eat(ctx)
@@ -5607,43 +5808,46 @@ class HybridSkillExecutor:
             seg_max_steps = 12
             # Wave-31B: If same-level hostile (e.g. skeleton@9.3 + creeper@10.2) is within 12.5m,
             # NEVER launch a 12-step mine_diamonds_step straight toward it! Steer away into solid rock (max_steps=4) or stop safely.
-            if same_lvl_dist <= 12.5 or walled_hostile_vecs:
+            cur_m = ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
+            active_zones = self._active_hostile_zones(cur_m)
+            if same_lvl_dist <= 12.5 or walled_hostile_vecs or active_zones:
                 from .nether_portal import CARDINAL_HEADINGS, HEADING_DELTA, NetherPortalBuilder, AIR_BLOCKS, NON_SOLID_BLOCKS
                 nb_d = NetherPortalBuilder(self, ctx)
-                _, _, h_pos_m = nb_d._nearest_same_level_hostile(max_dist=13.5)
-                cur_m = ctx.obs.get('position') or {'x': 0, 'y': -54, 'z': 0}
-                fxm, fym, fzm = math.floor(float(cur_m.get('x', 0))), math.floor(float(cur_m.get('y', -54))), math.floor(float(cur_m.get('z', 0)))
-                cand_m = list(CARDINAL_HEADINGS)
                 if walled_hostile_vecs:
                     # Wave-40 (P1-3): NEVER dig through the wall toward a walled-off close hostile!
-                    # Strictly filter to headings pointing away (dot <= 0) from EVERY close walled-off hostile!
+                    fxm, fym, fzm = math.floor(float(cur_m.get('x', 0))), math.floor(float(cur_m.get('y', -54))), math.floor(float(cur_m.get('z', 0)))
                     cand_m = [
-                        d for d in cand_m
+                        d for d in CARDINAL_HEADINGS
                         if all(HEADING_DELTA[d][0] * vx_w + HEADING_DELTA[d][1] * vz_w <= 0.1 for vx_w, vz_w in walled_hostile_vecs)
                     ]
                     cand_m.sort(key=lambda d: max(HEADING_DELTA[d][0] * vx_w + HEADING_DELTA[d][1] * vz_w for vx_w, vz_w in walled_hostile_vecs))
-                elif h_pos_m is not None:
-                    vxm = float(h_pos_m['x']) - float(cur_m.get('x', 0))
-                    vzm = float(h_pos_m['z']) - float(cur_m.get('z', 0))
-                    cand_m.sort(key=lambda d: HEADING_DELTA[d][0] * vxm + HEADING_DELTA[d][1] * vzm)
-                open_m = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
-                solid_dir_m = None
-                for dm_try in cand_m:
-                    ddx_m, ddz_m = HEADING_DELTA[dm_try]
-                    if (await nb_d._inspect((fxm + ddx_m, fym, fzm + ddz_m))) not in open_m and (await nb_d._inspect((fxm + ddx_m, fym + 1, fzm + ddz_m))) not in open_m:
-                        solid_dir_m = dm_try
-                        break
-                if solid_dir_m is None:
-                    if not walled_hostile_vecs and same_lvl_dist > 7.5 and hp_now >= 14.0 and cand_m:
-                        # Wave-34B (world-03 11.2m distant cave skeleton): steer maximally away from the distant mob instead of deadlocking at step_count=0!
-                        cur_dir = cand_m[0]
-                        seg_max_steps = 4
-                    else:
+                    open_m = AIR_BLOCKS | NON_SOLID_BLOCKS | {'unknown'}
+                    solid_dir_m = None
+                    for dm_try in cand_m:
+                        ddx_m, ddz_m = HEADING_DELTA[dm_try]
+                        if (await nb_d._inspect((fxm + ddx_m, fym, fzm + ddz_m))) not in open_m and (await nb_d._inspect((fxm + ddx_m, fym + 1, fzm + ddz_m))) not in open_m:
+                            solid_dir_m = dm_try
+                            break
+                    if solid_dir_m is None:
+                        self._record_hostile_zones(ctx)
                         stop_reason = 'hostile_or_low_health'
                         break
-                else:
                     cur_dir = solid_dir_m
                     seg_max_steps = 4
+                else:
+                    best_dir, is_solid = await self._choose_safe_heading_away_from_hazards(
+                        ctx, list(CARDINAL_HEADINGS), inspect_fn=nb_d._inspect
+                    )
+                    if is_solid and best_dir is not None:
+                        cur_dir = best_dir
+                        seg_max_steps = 4
+                    elif best_dir is not None and ((same_lvl_dist > 7.5 and hp_now >= 14.0) or not active_zones or allow_low_hp):
+                        cur_dir = best_dir
+                        seg_max_steps = 4
+                    else:
+                        self._record_hostile_zones(ctx)
+                        stop_reason = 'hostile_or_low_health'
+                        break
             ok, res, _ = await self._substep(ctx, 'mine_diamonds_step', {
                 'target_y': target_y,
                 'target_diamonds': 3 if (_has_equipped_or_inv(ctx.obs, ctx.inventory(), 'diamond_boots') and want_pick) else 4,
@@ -6250,9 +6454,17 @@ class HybridSkillExecutor:
         try:
             obs = await self._refresh_obs(ctx)
             ctx.initial_inv = dict(obs.get('inventory') or {})
-            # Safe out-of-combat auto-eat at skill entry (never for escape_and_heal or when hostiles <= 6 blocks).
-            if skill_name != 'skill_escape_and_heal':
-                await self._safe_auto_eat(ctx)
+            start_pos_ex = dict(obs.get('position') or {})
+            start_hp_ex = float(obs.get('health', 20))
+            start_dim_ex = obs.get('dimension')
+            # Default low-HP recovery at skill entry (auto-eat + brief regen if food>=18 and safe).
+            if skill_name not in ('skill_escape_and_heal', 'watch_blocks'):
+                if start_hp_ex < 10.0:
+                    await self._try_heal_if_low_hp(ctx)
+                else:
+                    await self._safe_auto_eat(ctx)
+            if skill_name in ('skill_escape_and_heal', 'skill_safe_camp'):
+                self._record_hostile_zones(ctx)
             # Wave-39B: Pocket crafting_table entry recovery 鈥?if previous skill was interrupted mid-craft, reclaim table into pocket!
             if self.game is not None and skill_name in ('skill_stone_age', 'skill_smelt_iron_gear', 'skill_mine_diamond_boots', 'skill_build_nether_portal'):
                 if int(ctx.inventory().get('crafting_table', 0)) <= 0 and self._nearest_hostile_dist(ctx) > 6.5 and float(ctx.obs.get('health', 20)) >= 10.0:
@@ -6291,6 +6503,44 @@ class HybridSkillExecutor:
                 if bool(final_obs.get('in_water') or final_obs.get('submerged')) or (_oxy_ex is not None and float(_oxy_ex) < 16.0):
                     await self._escape_water_to_dry_ground(ctx)
                     final_obs = await self._refresh_obs(ctx)
+            # General deadlock detection & 2-level forced unstick (strictly excludes intentional overnight waiting and active healing).
+            unstick_info = None
+            if skill_name != 'watch_blocks':
+                gained_ex = _inv_delta(ctx.initial_inv, final_obs.get('inventory'))
+                end_pos_ex = final_obs.get('position') or start_pos_ex
+                net_move_ex = _dist3d(start_pos_ex, end_pos_ex) if ('x' in start_pos_ex and 'x' in end_pos_ex) else 0.0
+                healed_ex = float(final_obs.get('health', start_hp_ex)) > start_hp_ex + 0.2
+                dim_changed_ex = final_obs.get('dimension') != start_dim_ex
+                exempt_ex = (
+                    self._is_intentional_night_wait(final_obs, skill_name)
+                    or healed_ex
+                    or dim_changed_ex
+                    or bool(gained_ex)
+                )
+                stall_hist = getattr(self, '_stall_history', None)
+                if not isinstance(stall_hist, list):
+                    stall_hist = []
+                    self._stall_history = stall_hist
+                if exempt_ex or (ok and (net_move_ex >= 4.0 or len(ctx.steps) > 0)):
+                    stall_hist.clear()
+                    self._soft_unstick_strikes = 0
+                else:
+                    self._stall_history.append({
+                        'skill': skill_name, 'ok': bool(ok), 'steps': len(ctx.steps), 'move': net_move_ex,
+                    })
+                    self._stall_history = self._stall_history[-4:]
+                    if (
+                        len(self._stall_history) >= 4
+                        and all(h['move'] < 4.0 and (not h['ok'] or h['steps'] == 0) for h in self._stall_history)
+                    ):
+                        self._soft_unstick_strikes = int(getattr(self, '_soft_unstick_strikes', 0)) + 1
+                        self._allow_low_hp_once = True
+                        hard_unstick = self._soft_unstick_strikes >= 2
+                        unstick_info = await self._force_unstick_relocate(ctx, hard=hard_unstick)
+                        final_obs = await self._refresh_obs(ctx)
+                        self._stall_history.clear()
+                        if hard_unstick:
+                            self._soft_unstick_strikes = 0
             compact_steps = ctx.steps[-6:] if len(ctx.steps) > 6 else ctx.steps
             compact_errors = []
             seen_err = set()
@@ -6319,6 +6569,7 @@ class HybridSkillExecutor:
                 'health': final_obs.get('health'),
                 'food': final_obs.get('food'),
                 **({'errors': compact_errors} if compact_errors else {}),
+                **({'unstick': unstick_info} if unstick_info else {}),
                 **(details or {}),
             }
             elapsed = round((time.monotonic() - t0) * 1000)
