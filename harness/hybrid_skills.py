@@ -3191,29 +3191,72 @@ class HybridSkillExecutor:
             return res
 
         # Case 3: Carrying water_bucket (no spare empty bucket) + nearby lava (Hot Stuff not done):
-        # Approach within safe reach FIRST -> dig 1x1 water cache pit >=3 blocks from lava -> store water -> scoop lava -> dump back -> reclaim water!
+        # STRICT containment: dig a sealed 1x1 sunken pit >=3.0m away from lava FIRST (NEVER pour on flat ground!),
+        # store water in the 1x1 pit so zero water can spill onto lava, then approach dry bank of lava -> scoop lava_bucket -> dump lava back -> reclaim water!
         if water_b > 0 and empty_b <= 0 and not hot_done and lava_sources:
-            lava_pos = None
-            for cand_lava in lava_sources[:3]:
-                if await self._approach_liquid_safely(ctx, cand_lava):
-                    lava_pos = cand_lava
-                    break
-                self._unreachable_liquid_coords.add(('lava', cand_lava['x'], cand_lava['y'], cand_lava['z']))
-            if lava_pos is not None:
-                pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=lava_pos, min_avoid_dist=3.0)
+            cur_c3 = ctx.obs.get('position') or {'x': 0, 'y': cur_y_b, 'z': 0}
+            # Pick nearest reachable-height lava source (within 16m, |dy| <= 2.5)
+            near_lavas = [
+                cl for cl in lava_sources[:6]
+                if abs(float(cl.get('y', cur_y_b)) - cur_y_b) <= 2.5 and _dist3d(cur_c3, cl) <= 16.0
+            ]
+            if near_lavas:
+                primary_lava = near_lavas[0]
+                pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=primary_lava, min_avoid_dist=3.0)
+                if pit is None:
+                    # If standing too close (<3m) to lava or on uneven block, step 3-4m away onto dry stone and dig sealed 1x1 pit there
+                    dx_a = float(cur_c3.get('x', 0)) - float(primary_lava.get('x', 0))
+                    dz_a = float(cur_c3.get('z', 0)) - float(primary_lava.get('z', 0))
+                    norm_a = math.hypot(dx_a, dz_a) or 1.0
+                    away_pt = {
+                        'x': int(round(float(cur_c3.get('x', 0)) + (dx_a / norm_a) * 3.5)),
+                        'y': int(math.floor(float(cur_c3.get('y', cur_y_b)))),
+                        'z': int(round(float(cur_c3.get('z', 0)) + (dz_a / norm_a) * 3.5)),
+                    }
+                    await self._substep(ctx, 'navigate_1321', {'position': away_pt, 'range': 1.5, 'allow_partial': True, 'timeout': 3000}, record_step=False)
+                    await self._refresh_obs(ctx)
+                    pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=primary_lava, min_avoid_dist=3.0)
                 if pit is not None:
                     w_put, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pit, 'item': 'water_bucket'})
                     await self._refresh_obs(ctx)
                     if w_put and int(ctx.inventory().get('bucket', 0)) > 0:
                         self._cached_water_pit = pit
-                        l_ok, l_res, _ = await self._substep(ctx, 'interact_with_item', {'position': lava_pos, 'item': 'bucket'})
-                        await self._refresh_obs(ctx)
-                        if int(ctx.inventory().get('lava_bucket', 0)) > 0 or (l_ok and not (isinstance(l_res, dict) and l_res.get('changed') is False)):
-                            self._hot_stuff_achieved = True
-                            res['hot_stuff'] = True
-                            await self._safely_dump_lava(ctx, pool_pos=lava_pos)
-                        else:
-                            self._unreachable_liquid_coords.add(('lava', lava_pos['x'], lava_pos['y'], lava_pos['z']))
+                        scooped_l = None
+                        for cand_lava in near_lavas[:4]:
+                            if self._nearest_hostile_dist(ctx) <= 6.5:
+                                break
+                            approached = await self._approach_liquid_safely(ctx, cand_lava)
+                            if not approached:
+                                bank_l = await self._find_dry_bank_beside(ctx, cand_lava)
+                                nav_l = bank_l or cand_lava
+                                await self._substep(ctx, 'navigate_1321', {
+                                    'position': {'x': int(nav_l['x']), 'y': int(nav_l['y']), 'z': int(nav_l['z'])},
+                                    'range': 1.6 if bank_l else 2.4, 'allow_partial': True, 'timeout': 3500,
+                                }, record_step=False)
+                                await self._refresh_obs(ctx)
+                                cur_chk = ctx.obs.get('position') or cur_c3
+                                approached = _dist3d(cur_chk, cand_lava) <= 4.5
+                            if not approached:
+                                self._unreachable_liquid_coords.add(('lava', cand_lava['x'], cand_lava['y'], cand_lava['z']))
+                                continue
+                            l_ok, l_res, _ = await self._substep(ctx, 'interact_with_item', {'position': cand_lava, 'item': 'bucket'})
+                            await self._refresh_obs(ctx)
+                            if int(ctx.inventory().get('lava_bucket', 0)) > 0 or (l_ok and not (isinstance(l_res, dict) and l_res.get('changed') is False)):
+                                scooped_l = cand_lava
+                                self._hot_stuff_achieved = True
+                                res['hot_stuff'] = True
+                                await self._safely_dump_lava(ctx, pool_pos=cand_lava)
+                                break
+                            self._unreachable_liquid_coords.add(('lava', cand_lava['x'], cand_lava['y'], cand_lava['z']))
+                        # Walk back toward cached water pit if we moved away, then reclaim water_bucket
+                        if isinstance(self._cached_water_pit, dict):
+                            cur_ret = ctx.obs.get('position') or {}
+                            if _dist3d(cur_ret, self._cached_water_pit) > 3.8:
+                                await self._substep(ctx, 'navigate_1321', {
+                                    'position': {'x': int(self._cached_water_pit['x']), 'y': int(self._cached_water_pit['y']) + 1, 'z': int(self._cached_water_pit['z'])},
+                                    'range': 2.0, 'allow_partial': True, 'timeout': 4000,
+                                }, record_step=False)
+                                await self._refresh_obs(ctx)
                         await self._recover_cached_water_pit(ctx)
             res['water_ready'] = int(ctx.inventory().get('water_bucket', 0)) > 0
             return res

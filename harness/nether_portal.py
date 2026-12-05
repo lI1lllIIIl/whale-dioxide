@@ -3919,8 +3919,31 @@ class NetherPortalBuilder:
             p = found_np[0].get('position') if isinstance(found_np[0], dict) else None
             if isinstance(p, dict):
                 portal_cell = (int(p['x']), int(p['y']), int(p['z']))
+                hot_scooped_np = False
+                if (
+                    get_hot_stuff
+                    and hasattr(self.ex, '_sync_bucket_state')
+                    and hasattr(self.ex, '_hot_stuff_done')
+                    and not self.ex._hot_stuff_done(self.ctx)
+                    and (int(self.ctx.inventory().get('bucket', 0)) > 0 or int(self.ctx.inventory().get('water_bucket', 0)) > 0)
+                    and int(self.ctx.inventory().get('lava_bucket', 0)) <= 0
+                ):
+                    sync_np = await self.ex._sync_bucket_state(self.ctx, radius_lava=24, radius_water=16, allow_ice_melt=False)
+                    await self.ex._refresh_obs(self.ctx)
+                    hot_scooped_np = bool(isinstance(sync_np, dict) and sync_np.get('hot_stuff'))
+                already_entered_adv = False
+                for akey in ('advancements', 'completed_advancements'):
+                    advs = self.ctx.obs.get(akey) or ()
+                    if isinstance(advs, (list, tuple, set)):
+                        for a in advs:
+                            aname = a.get('id') if isinstance(a, dict) else str(a)
+                            if 'story/enter_the_nether' in str(aname):
+                                already_entered_adv = True
+                                break
+                if already_entered_adv and hot_scooped_np:
+                    return True, {'lit_portal': True, 'portal_cell': _pt(*portal_cell), 'entered_nether': True, 'hot_stuff_scooped': True}
                 if not want_enter:
-                    return True, {'lit_portal': True, 'portal_cell': _pt(*portal_cell), 'entered_nether': False}
+                    return True, {'lit_portal': True, 'portal_cell': _pt(*portal_cell), 'entered_nether': False, 'hot_stuff_scooped': hot_scooped_np}
                 entered = await self._enter_portal(portal_cell)
                 returned = await self._return_to_overworld() if entered else False
                 return entered, {
@@ -3970,9 +3993,14 @@ class NetherPortalBuilder:
 
         # Phase 1.5: Opportunistic Hot Stuff (+15 pts) & backup lava ignition while still near the lava pool
         hot_done_now = hasattr(self.ex, '_hot_stuff_done') and self.ex._hot_stuff_done(self.ctx)
-        if get_hot_stuff and not hot_done_now and int(self.ctx.inventory().get('bucket', 0)) > 0 and int(self.ctx.inventory().get('lava_bucket', 0)) <= 0:
-            if hasattr(self.ex, '_try_scoop_lava_bucket'):
-                if await self.ex._try_scoop_lava_bucket(self.ctx, radius=14):
+        if get_hot_stuff and not hot_done_now and int(self.ctx.inventory().get('lava_bucket', 0)) <= 0:
+            if int(self.ctx.inventory().get('bucket', 0)) > 0 and hasattr(self.ex, '_try_scoop_lava_bucket'):
+                if await self.ex._try_scoop_lava_bucket(self.ctx, radius=16):
+                    obs_meta['hot_stuff_scooped'] = True
+            elif int(self.ctx.inventory().get('water_bucket', 0)) > 0 and hasattr(self.ex, '_sync_bucket_state'):
+                sync_p15 = await self.ex._sync_bucket_state(self.ctx, radius_lava=24, radius_water=16, allow_ice_melt=False)
+                await self.ex._refresh_obs(self.ctx)
+                if isinstance(sync_p15, dict) and sync_p15.get('hot_stuff'):
                     obs_meta['hot_stuff_scooped'] = True
 
         # Phase 2: Ensure ignition (fast lava+wood fallback at Y<-20 if already holding lava_bucket + flammable wood and no gravel nearby!)

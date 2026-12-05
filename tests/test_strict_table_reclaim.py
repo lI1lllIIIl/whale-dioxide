@@ -563,5 +563,82 @@ class StrictTableReclaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await nb._has_solid_ceiling(max_h=8))
 
 
+
+    async def test_post_portal_digs_sealed_1x1_pit_for_water_then_scoops_hot_stuff_at_8m_lava(self):
+        from harness.nether_portal import NetherPortalBuilder
+        state = {
+            'pos': {'x': -5816.5, 'y': 34.0, 'z': 12003.5},
+            'inv': {'water_bucket': 1, 'diamond_pickaxe': 1},
+            'hot_scooped': False,
+            'water_poured_at': None,
+            'pit_dug': False,
+        }
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 20.0, 'food': 20, 'is_day': False,
+                    'inventory': dict(state['inv']), 'nearby_entities': [],
+                    'advancements': ['minecraft:story/enter_the_nether'],
+                }}}
+            if name == 'find_blocks':
+                blk = args.get('block')
+                if blk == 'nether_portal':
+                    return {'status': 'succeeded', 'data': {'result': [{'position': {'x': -5815, 'y': 35, 'z': 12003}}]}}
+                if blk == 'lava':
+                    return {'status': 'succeeded', 'data': {'result': [{'position': {'x': -5824, 'y': 34, 'z': 12001}, 'properties': {'level': 0}}]}}
+                return {'status': 'succeeded', 'data': {'result': []}}
+            if name == 'navigate_1321':
+                p = args['position']
+                state['pos'] = {'x': float(p['x']) + 0.5, 'y': float(p['y']), 'z': float(p['z']) + 0.5}
+                return {'status': 'succeeded', 'data': {'result': {'pos': [state['pos']['x'], state['pos']['y'], state['pos']['z']]}}}
+            if name == 'inspect_block':
+                p = args['position']
+                if p['y'] >= 34:
+                    return {'status': 'succeeded', 'data': {'result': {'name': 'air'}}}
+                return {'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'dig_block':
+                state['pit_dug'] = True
+                return {'status': 'succeeded', 'data': {'result': {'dug': 'stone'}}}
+            if name == 'interact_with_item':
+                it = args.get('item')
+                if it == 'water_bucket':
+                    state['water_poured_at'] = dict(args['position'])
+                    state['inv'].pop('water_bucket', None)
+                    state['inv']['bucket'] = 1
+                    return {'status': 'succeeded', 'data': {'result': {'changed': True}}}
+                if it == 'bucket':
+                    if not state['hot_scooped']:
+                        state['hot_scooped'] = True
+                        state['inv'].pop('bucket', None)
+                        state['inv']['lava_bucket'] = 1
+                        return {'status': 'succeeded', 'data': {'result': {'changed': True}}}
+                    state['inv'].pop('bucket', None)
+                    state['inv']['water_bucket'] = 1
+                    return {'status': 'succeeded', 'data': {'result': {'changed': True}}}
+                if it == 'lava_bucket':
+                    state['inv'].pop('lava_bucket', None)
+                    state['inv']['bucket'] = 1
+                    return {'status': 'succeeded', 'data': {'result': {'changed': True}}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _SkillContext({'id': 'hs_post'}, {
+            'position': dict(state['pos']), 'health': 20.0, 'food': 20, 'is_day': False,
+            'inventory': dict(state['inv']), 'nearby_entities': [],
+            'advancements': ['minecraft:story/enter_the_nether'],
+        }, dict(state['inv']))
+        nb = NetherPortalBuilder(ex, ctx)
+        ok, meta = await nb.run({'get_hot_stuff': True, 'enter_nether': True})
+        self.assertTrue(ok)
+        self.assertTrue(meta.get('hot_stuff_scooped'))
+        self.assertTrue(state['pit_dug'], 'Must dig a sealed 1x1 pit before pouring water!')
+        self.assertEqual(state['water_poured_at']['y'], 33, 'Water MUST be poured into sunken Y=33 pit, never flat floor!')
+        self.assertTrue(state['hot_scooped'])
+        self.assertEqual(state['inv'].get('water_bucket'), 1, 'Water bucket must be reclaimed from the 1x1 pit!')
+
+
 if __name__ == '__main__':
     unittest.main()
