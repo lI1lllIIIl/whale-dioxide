@@ -405,6 +405,9 @@ class NetherPortalBuilder:
             else:
                 ey = cur_y
                 edist = float(ent.get('dist') or ent.get('distance') or 99.0)
+            # Neutral enderman (>3.0m) is non-aggressive unless provoked; never deadlock underground water climbs!
+            if ename == 'enderman' and edist > 3.0:
+                continue
             if abs(ey - cur_y) <= 6.0 and edist <= max_dist and edist < best_dist:
                 best_dist = edist
                 best_creeper = 'creeper' in ename
@@ -512,7 +515,7 @@ class NetherPortalBuilder:
             streak = (prev_cnt + 1) if prev_key == cur_cell_key else 1
             self.ex._sealed_breakout_cell = cur_cell_key
             self.ex._sealed_breakout_streak = streak
-            if streak >= 2 and float(self.ctx.obs.get('health', 20)) >= 12.0 and self._tunnel_dig_tool() is not None and h_pos is not None:
+            if streak >= 2 and float(self.ctx.obs.get('health', 20)) >= 4.0 and self._tunnel_dig_tool() is not None and h_pos is not None:
                 dx_h2 = float(h_pos['x']) - float(cur.get('x', 0))
                 dz_h2 = float(h_pos['z']) - float(cur.get('z', 0))
                 if abs(dx_h2) >= abs(dz_h2):
@@ -557,7 +560,7 @@ class NetherPortalBuilder:
                 # push ONE extra 6-block segment in the same safe direction so we actually clear the 12m threshold!
                 if broke_dir is not None:
                     h_mid, _, _ = self._nearest_same_level_hostile(max_dist=16.0)
-                    if h_mid <= 12.0 and float(self.ctx.obs.get('health', 20)) >= 12.0:
+                    if h_mid <= 12.0 and float(self.ctx.obs.get('health', 20)) >= 4.0:
                         cur_m = self.ctx.obs.get('position') or cur
                         mx, my, mz = math.floor(float(cur_m.get('x', fx))), math.floor(float(cur_m.get('y', fy))), math.floor(float(cur_m.get('z', fz)))
                         madx, madz = HEADING_DELTA[broke_dir]
@@ -592,7 +595,7 @@ class NetherPortalBuilder:
         if (
             getattr(self.ex, '_sealed_breakout_cell', None) == cur_cell
             and int(getattr(self.ex, '_sealed_breakout_streak', 0)) >= 1
-            and float(self.ctx.obs.get('health', 20)) >= 12.0
+            and float(self.ctx.obs.get('health', 20)) >= 4.0
         ):
             res2 = await self._handle_zero_climb_breakout(heading_idx)
             if res2 != 'abort':

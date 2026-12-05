@@ -387,5 +387,25 @@ class StrictTableReclaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(placed), 2)
 
 
+
+    async def test_nether_portal_ignores_non_adjacent_enderman_at_low_hp(self):
+        from harness.nether_portal import NetherPortalBuilder
+        g = AsyncMock()
+        ex = HybridSkillExecutor(g, AsyncMock())
+        ctx = _SkillContext({'id': 'em1'}, {
+            'position': {'x': -5808.5, 'y': 25.0, 'z': 12005.5},
+            'health': 4.98, 'food': 12, 'is_day': True,
+            'inventory': {'diamond_pickaxe': 1, 'bucket': 1},
+            'nearby_entities': [
+                {'id': 215559, 'type': 'hostile', 'name': 'enderman', 'position': {'x': -5802.0, 'y': 25.0, 'z': 12005.5}},
+            ],
+        }, {'diamond_pickaxe': 1, 'bucket': 1})
+        nb = NetherPortalBuilder(ex, ctx)
+        dist, is_cr, pos_h = nb._nearest_same_level_hostile(max_dist=16.0)
+        self.assertEqual(dist, float('inf'))
+        self.assertFalse(is_cr)
+        self.assertIsNone(pos_h)
+
+
 if __name__ == '__main__':
     unittest.main()
