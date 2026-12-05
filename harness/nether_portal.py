@@ -1388,6 +1388,24 @@ class NetherPortalBuilder:
                             await self.ex._refresh_obs(self.ctx)
                             if d_ok_aq:
                                 ascended_to_aquifer = True
+                    else:
+                        # No aquifer at Y<=48: steer underground toward overhead river/ocean (Y<=63)
+                        # and tap the riverbed from below without exposing to surface night mobs.
+                        overhead_cands = [
+                            e['position'] for e in found_uw
+                            if isinstance(e, dict) and isinstance(e.get('position'), dict)
+                            and 48.0 < float(e['position'].get('y', 64)) <= 63.0
+                        ]
+                        if overhead_cands:
+                            overhead_cands.sort(key=lambda p: _dist3(cp_u, p))
+                            dx_w = float(overhead_cands[0]['x']) - float(cp_u.get('x', 0))
+                            dz_w = float(overhead_cands[0]['z']) - float(cp_u.get('z', 0))
+                            dy_w = float(overhead_cands[0].get('y', 62)) - float(cp_u.get('y', cur_y_after))
+                            t_dir = ('east' if dx_w > 0 else 'west') if abs(dx_w) >= abs(dz_w) else ('south' if dz_w > 0 else 'north')
+                            if math.hypot(dx_w, dz_w) <= 8.0 and 2.0 <= dy_w <= 16.0:
+                                climbed_aq = await self._ascend_staircase_steps(t_dir, steps=min(6, int(round(dy_w))))
+                                if climbed_aq > 0:
+                                    ascended_to_aquifer = True
                 if not ascended_to_aquifer:
                     nh_night, _, _ = self._nearest_same_level_hostile(max_dist=12.0)
                     if nh_night <= 12.0:
@@ -1477,10 +1495,10 @@ class NetherPortalBuilder:
         # Surface arid-biome long-range water search (deserts/badlands/plains): use persistent SurfaceExplorer + low-elevation gradient toward Y=62 rivers/oceans!
         if cur_y_after >= 56.0 and hasattr(self.ex, '_surface_explorer'):
             explorer = self.ex._surface_explorer
-            for _ in range(6):
+            for _ in range(10):
                 cur_p = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
                 sx, sy, sz = float(cur_p.get('x', 0)), float(cur_p.get('y', 64)), float(cur_p.get('z', 0))
-                wp = explorer.propose_waypoint(sx, sz, step=22)
+                wp = explorer.propose_waypoint(sx, sz, step=26)
                 await self.ex._stepwise_move(self.ctx, {'x': wp['x'], 'z': wp['z']}, max_hop=14.0)
                 await self.ex._refresh_obs(self.ctx)
                 end_p = self.ctx.obs.get('position') or cur_p
@@ -3103,6 +3121,85 @@ class NetherPortalBuilder:
                 )
         return _in_nether(self.ctx.obs)
 
+    async def _return_to_overworld(self, wait_seconds: int = 20) -> bool:
+        """Immediately return through the Nether portal to the overworld after entering the_nether.
+        Steps off the portal block briefly to clear Minecraft's portal cooldown, then re-enters."""
+        if not _in_nether(self.ctx.obs):
+            return True
+        ok_np, found_np, _ = await self.ex._substep(
+            self.ctx, 'find_blocks', {'block': 'nether_portal', 'radius': 16, 'limit': 8}, record_step=False
+        )
+        cur = self.ctx.obs.get('position') or {'x': 0, 'y': 64, 'z': 0}
+        target = None
+        if ok_np and isinstance(found_np, list):
+            cands = [
+                (int(e['position']['x']), int(e['position']['y']), int(e['position']['z']))
+                for e in found_np if isinstance(e, dict) and isinstance(e.get('position'), dict)
+            ]
+            if cands:
+                cands.sort(key=lambda c: (_dist3(cur, _pt(*c)), c[1]))
+                target = cands[0]
+        if target is None:
+            target = (int(math.floor(float(cur.get('x', 0)))), int(math.floor(float(cur.get('y', 64)))), int(math.floor(float(cur.get('z', 0)))))
+        for _ in range(3):
+            below = (target[0], target[1] - 1, target[2])
+            if await self._inspect(below) == 'nether_portal':
+                target = below
+            else:
+                break
+
+        async def _find_safe_stepout():
+            for dist in (1, 2):
+                for dx, dz in ((dist, 0), (-dist, 0), (0, dist), (0, -dist)):
+                    cand = (target[0] + dx, target[1], target[2] + dz)
+                    if (
+                        await self._inspect(cand) in AIR_BLOCKS
+                        and await self._inspect((cand[0], cand[1] + 1, cand[2])) in AIR_BLOCKS
+                        and await self._inspect((cand[0], cand[1] - 1, cand[2])) not in NON_SOLID_BLOCKS
+                    ):
+                        return cand
+            return None
+
+        async def _wait_s(sec: float):
+            if getattr(self.ex, 'game', None) is not None and hasattr(self.ex.game, 'wait_action'):
+                await self.ex.game.wait_action(sec)
+
+        # Step off the portal block briefly so Minecraft clears portalCooldown before re-entry.
+        out_pos = await _find_safe_stepout()
+        if out_pos is not None:
+            await self.ex._substep(
+                self.ctx, 'navigate_1321', {'position': _pt(*out_pos), 'range': 0.45, 'timeout': 6000}, record_step=False
+            )
+            await _wait_s(1.5)
+        await self.ex._substep(
+            self.ctx, 'navigate_1321', {'position': _pt(*target), 'range': 0.25, 'timeout': 8000}
+        )
+        retried_stepout = False
+        for tick in range(wait_seconds):
+            await _wait_s(1.0)
+            try:
+                await self.ex._refresh_obs(self.ctx)
+            except Exception:
+                continue
+            if not _in_nether(self.ctx.obs):
+                return True
+            if tick == 4:
+                await self.ex._substep(
+                    self.ctx, 'navigate_1321', {'position': _pt(*target), 'range': 0.20, 'timeout': 6000}, record_step=False
+                )
+            elif tick == 10 and not retried_stepout:
+                retried_stepout = True
+                out_pos = out_pos or await _find_safe_stepout()
+                if out_pos is not None:
+                    await self.ex._substep(
+                        self.ctx, 'navigate_1321', {'position': _pt(*out_pos), 'range': 0.45, 'timeout': 6000}, record_step=False
+                    )
+                    await _wait_s(2.0)
+                await self.ex._substep(
+                    self.ctx, 'navigate_1321', {'position': _pt(*target), 'range': 0.20, 'timeout': 8000}, record_step=False
+                )
+        return not _in_nether(self.ctx.obs)
+
     # ------------------------------------------------------------------
     # AltoClef Method 1: Per-Block Mini-Mold Bucket Cast (Zero Diamond Pickaxe!)
     # Ported from ConstructNetherPortalBucketTask + PlaceObsidianBucketTask,
@@ -3646,6 +3743,7 @@ class NetherPortalBuilder:
             }
 
         entered = await self._enter_portal(portal_cell, exit_cell=layout['stand_cells'][0])
+        returned = await self._return_to_overworld() if entered else False
         return entered, {
             'mode': 'bucket',
             'portal_origin': _pt(*layout['origin']),
@@ -3655,6 +3753,7 @@ class NetherPortalBuilder:
             'lit_portal': True,
             'ignition_mode': ignition_mode,
             'entered_nether': entered,
+            'returned_overworld': returned,
             'dimension': self.ctx.obs.get('dimension'),
             **({} if entered else {'reason': 'portal_transfer_timeout'}),
         }
@@ -3667,7 +3766,14 @@ class NetherPortalBuilder:
         mode = str((args or {}).get('mode', 'auto')).strip().lower()
 
         if _in_nether(self.ctx.obs):
-            return True, {'already_in_nether': True, 'entered_nether': True, 'dimension': self.ctx.obs.get('dimension')}
+            returned = await self._return_to_overworld()
+            return returned, {
+                'already_in_nether': True,
+                'entered_nether': True,
+                'returned_overworld': returned,
+                'dimension': self.ctx.obs.get('dimension'),
+                **({} if returned else {'reason': 'portal_return_timeout'}),
+            }
         if hasattr(self.ex, '_safe_auto_eat'):
             await self.ex._safe_auto_eat(self.ctx)
         if float((self.ctx.obs or {}).get('health', 20)) <= 15.0:
@@ -3686,10 +3792,12 @@ class NetherPortalBuilder:
                 if not want_enter:
                     return True, {'lit_portal': True, 'portal_cell': _pt(*portal_cell), 'entered_nether': False}
                 entered = await self._enter_portal(portal_cell)
+                returned = await self._return_to_overworld() if entered else False
                 return entered, {
                     'lit_portal': True,
                     'portal_cell': _pt(*portal_cell),
                     'entered_nether': entered,
+                    'returned_overworld': returned,
                     'dimension': self.ctx.obs.get('dimension'),
                     **({} if entered else {'reason': 'portal_transfer_timeout'}),
                 }
@@ -3819,6 +3927,7 @@ class NetherPortalBuilder:
             }
 
         entered = await self._enter_portal(portal_cell, exit_cell=layout['stand_cells'][0])
+        returned = await self._return_to_overworld() if entered else False
         return entered, {
             **obs_meta,
             'portal_origin': _pt(*layout['origin']),
@@ -3827,6 +3936,7 @@ class NetherPortalBuilder:
             'lit_portal': True,
             'ignition_mode': ignition_mode,
             'entered_nether': entered,
+            'returned_overworld': returned,
             'dimension': self.ctx.obs.get('dimension'),
             **({} if entered else {'reason': 'portal_transfer_timeout'}),
         }
