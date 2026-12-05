@@ -63,7 +63,7 @@ class TestWave38Fixes(unittest.TestCase):
         self.assertEqual(res2, 'continue')
         self.assertEqual(len(dig_calls), 1)
         self.assertEqual(dig_calls[0]['direction'], 'south')
-        self.assertEqual(dig_calls[0]['steps'], 6)
+        self.assertEqual(dig_calls[0]['steps'], 4)  # Wave-45: schema range=[1, 4]
 
     def test_38b_carve_alcove_places_table_in_1x1_air_recess_without_pickaxe(self):
         ex = HybridSkillExecutor(game=None, base_execute=AsyncMock())

@@ -546,7 +546,7 @@ class NetherPortalBuilder:
                             continue
                         t_ok_aw, _, _ = await self.ex._substep(
                             self.ctx, 'dig_tunnel',
-                            self._with_dig_tool({'direction': td_away, 'steps': 6}, tunnel=True, protected=True),
+                            self._with_dig_tool({'direction': td_away, 'steps': 4}, tunnel=True, protected=True),
                             record_step=False,
                         )
                         await self.ex._refresh_obs(self.ctx)
@@ -564,7 +564,7 @@ class NetherPortalBuilder:
                         if not await _has_falling_ahead(mx, my, mz, madx, madz):
                             await self.ex._substep(
                                 self.ctx, 'dig_tunnel',
-                                self._with_dig_tool({'direction': broke_dir, 'steps': 6}, tunnel=True, protected=True),
+                                self._with_dig_tool({'direction': broke_dir, 'steps': 4}, tunnel=True, protected=True),
                                 record_step=False,
                             )
                             await self.ex._refresh_obs(self.ctx)
@@ -1018,13 +1018,33 @@ class NetherPortalBuilder:
                     shore_cands.append((_dist3(cur, (sx, sy + 1, sz)), (sx, sy + 1, sz)))
         shore_cands.sort(key=lambda item: item[0])
         for _, target in shore_cands[:4]:
-            await self.ex._substep(self.ctx, 'navigate', {'position': _pt(*target), 'range': 1.5, 'timeout': 8000}, record_step=False)
+            # Wave-45 (#1): 'navigate' schema forbids 'range' (was causing 69x invalid_arguments in w02!).
+            # Try valid 'navigate' first (preserves Wave-11 test contract), then retry navigate_1321 with allow_water=True!
+            nav_ok, nav_res, _ = await self.ex._substep(
+                self.ctx, 'navigate', {'position': _pt(*target), 'timeout': 8000}, record_step=False
+            )
             await self.ex._refresh_obs(self.ctx)
             p2 = self.ctx.obs.get('position') or {}
             if isinstance(p2, dict) and 'x' in p2:
                 nx, ny, nz = math.floor(float(p2['x'])), math.floor(float(p2.get('y', 64))), math.floor(float(p2['z']))
                 if not (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')) and (await self._inspect((nx, ny, nz))) != 'water':
                     return True
+            nav_msg = str(nav_res.get('message', '')).lower() if isinstance(nav_res, dict) else ''
+            if not nav_ok and 'lava' not in nav_msg:
+                await self.ex._substep(
+                    self.ctx, 'navigate_1321',
+                    {'position': _pt(*target), 'range': 1.5, 'allow_partial': True, 'timeout': 6000, 'allow_water': True},
+                    record_step=False,
+                )
+                await self.ex._refresh_obs(self.ctx)
+                p3 = self.ctx.obs.get('position') or {}
+                if isinstance(p3, dict) and 'x' in p3:
+                    nx, ny, nz = math.floor(float(p3['x'])), math.floor(float(p3.get('y', 64))), math.floor(float(p3['z']))
+                    if not (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')) and (await self._inspect((nx, ny, nz))) != 'water':
+                        return True
+        if hasattr(self.ex, '_escape_water_to_dry_ground') and (self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')):
+            if await self.ex._escape_water_to_dry_ground(self.ctx):
+                return True
         return await self._relocate_for_descent(last_err_msg='water shore escape', attempt=0)
 
     async def _try_acquire_local_water(self, *, radius_water: int = 48, radius_ice: int = 36) -> bool:
@@ -1036,6 +1056,10 @@ class NetherPortalBuilder:
                 return True
         inv = self.ctx.inventory()
         if int(inv.get('bucket', 0)) > 0:
+            # Wave-45 (#3): Snapshot prior blacklist BEFORE _try_scoop_water_bucket so freshly failed
+            # close water sources (like w02 Y=-53 -> Y=-54 step lip!) still get Wave-37A corner-clear rescue!
+            unreach_pre = getattr(self.ex, '_unreachable_liquid_coords', None)
+            prior_unreach = set(unreach_pre) if isinstance(unreach_pre, set) else set()
             await self.ex._try_scoop_water_bucket(self.ctx, radius=radius_water)
             await self.ex._refresh_obs(self.ctx)
             if int(self.ctx.inventory().get('water_bucket', 0)) > 0:
@@ -1065,16 +1089,19 @@ class NetherPortalBuilder:
                     if not isinstance(ep, dict) or _dist3(cur_w, ep) > 4.8:
                         continue
                     wx, wy, wz = int(ep['x']), int(ep['y']), int(ep['z'])
-                    # Wave-40/41: Skip blacklisted water coords & unreachable ceiling water (allow wy<=py+3 if dist<=4.5,
-                    # catching world-04 Portal #1 [108,16,-113] dist=3.1 while still blacklisting on 1st miss!).
+                    # Wave-40/41/45: Skip only previously corner-failed water coords (prior_unreach) & unreachable ceiling water!
                     max_wy_ok = py_w + (3 if _dist3(cur_w, ep) <= 4.5 else 2)
-                    if wy > max_wy_ok or ('water', wx, wy, wz) in unreach_w:
+                    if wy > max_wy_ok or ('water', wx, wy, wz) in prior_unreach:
                         continue
                     tried_fw += 1
                     mx = px_w + (1 if wx > px_w else (-1 if wx < px_w else 0))
                     mz = pz_w + (1 if wz > pz_w else (-1 if wz < pz_w else 0))
-                    for obs_cell in ((mx, py_w + 1, mz), (px_w, py_w + 1, mz), (mx, py_w + 1, pz_w), (px_w, wy, pz_w), (mx, wy, mz), (mx, py_w, pz_w), (px_w, py_w, mz)):
-                        if obs_cell == (wx, wy, wz):
+                    for obs_cell in (
+                        (mx, py_w + 1, mz), (px_w, py_w + 1, mz), (mx, py_w + 1, pz_w),
+                        (mx, wy, mz), (mx, wy, pz_w), (px_w, wy, mz),
+                        (mx, py_w, pz_w), (px_w, py_w, mz),
+                    ):
+                        if obs_cell == (wx, wy, wz) or self._is_underfoot_block(obs_cell):
                             continue
                         b_nm = await self._inspect(obs_cell)
                         if b_nm in ('cobblestone', 'cobbled_deepslate', 'deepslate', 'stone', 'dirt', 'netherrack', 'tuff', 'granite', 'diorite', 'andesite'):
@@ -1566,7 +1593,7 @@ class NetherPortalBuilder:
             )
             if dry_landings:
                 for lx, ly, lz in dry_landings[:4]:
-                    await self.ex._substep(
+                    c1_ok, c1_res, _ = await self.ex._substep(
                         self.ctx,
                         'navigate_1321',
                         {'position': _pt(lx, ly, lz), 'range': 1.5, 'allow_partial': True, 'timeout': 4500},
@@ -1577,6 +1604,27 @@ class NetherPortalBuilder:
                     in_w = bool(self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'))
                     if not in_w and math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 2.5:
                         return True
+                    # Wave-45 (#1): If blocked by deep water while already in water (and no lava), retry with allow_water=True!
+                    c1_msg = str(c1_res.get('message', '')).lower() if isinstance(c1_res, dict) else ''
+                    if (
+                        in_w
+                        and not c1_ok
+                        and isinstance(c1_res, dict)
+                        and c1_res.get('code') == 'unsafe_route'
+                        and 'water' in c1_msg
+                        and 'lava' not in c1_msg
+                    ):
+                        await self.ex._substep(
+                            self.ctx,
+                            'navigate_1321',
+                            {'position': _pt(lx, ly, lz), 'range': 1.5, 'allow_partial': True, 'timeout': 4500, 'allow_water': True},
+                            record_step=False,
+                        )
+                        await self.ex._refresh_obs(self.ctx)
+                        new_p = self.ctx.obs.get('position') or cur
+                        in_w = bool(self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'))
+                        if not in_w and math.hypot(float(new_p.get('x', cx)) - cx, float(new_p.get('z', cz)) - cz) >= 2.5:
+                            return True
 
         # C2) Tunnel horizontally 2x4 blocks (schema max steps=4!) across all 4 headings to bypass aquifer wall
         for k in range(4):
@@ -2282,7 +2330,10 @@ class NetherPortalBuilder:
                     if isinstance(entry, dict) and isinstance(entry.get('position'), dict) and 'y' in entry['position']
                 ]
                 min_lava_y = min(lava_ys) if lava_ys else -54
-                if (cur_yl <= -55.0 or cur_yl < float(min_lava_y)) and cycle < max_cycles - 1:
+                # Wave-45 (#2): Only climb out of a DEEP lava-sea pit (Y<=-48 below Y<=-46 lava);
+                # NEVER climb upward at mid-depths (e.g. Y=17) chasing an overhead Y=31 lava waterfall (fixes w01 yo-yo loop!).
+                in_deep_lava_pit = (cur_yl <= -55.0) or (cur_yl <= -48.0 and min_lava_y <= -46 and (float(min_lava_y) - cur_yl) <= 6.0 and cur_yl < float(min_lava_y))
+                if in_deep_lava_pit and cycle < max_cycles - 1:
                     # Wave-24B: Standing inside a deep pit BELOW the lava surface (e.g. Y=-59 vs lava Y=-58)!
                     # Climb back UP onto dry rock above lava FIRST instead of tunneling horizontally into lava & blacklisting the lake!
                     climbed_up = 0
@@ -2422,9 +2473,17 @@ class NetherPortalBuilder:
                 await self.ex._refresh_obs(self.ctx)
                 cur_at_stand = self.ctx.obs.get('position') or cur_at_stand
             cy_s2 = float(cur_at_stand.get('y', 0))
+            # Wave-45 (#3): If standing >=1 block ABOVE stand/pour (e.g. w02 Y=-53 vs Y=-54), step down onto stand first
+            # so a solid floor lip never blocks water reclaim raycast (lost_water_bucket)!
+            if cy_s2 > float(pour[1]) + 0.5 and cy_s2 <= float(pour[1]) + 1.8 and _dist3(cur_at_stand, stand) <= 3.2:
+                if (await self._inspect(stand)) in AIR_BLOCKS:
+                    await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand), 'range': 0.8, 'timeout': 4000}, record_step=False)
+                    await self.ex._refresh_obs(self.ctx)
+                    cur_at_stand = self.ctx.obs.get('position') or cur_at_stand
+                    cy_s2 = float(cur_at_stand.get('y', cy_s2))
             in_safe_pour_reach = (
-                (_dist3(cur_at_stand, stand) <= 2.8 and abs(cy_s2 - float(stand[1])) <= 1.8)
-                or (_dist3(cur_at_stand, pour) <= 3.8 and abs(cy_s2 - float(pour[1])) <= 1.8)
+                (_dist3(cur_at_stand, stand) <= 2.8 and -1.2 <= (cy_s2 - float(stand[1])) <= 0.6)
+                or (_dist3(cur_at_stand, pour) <= 3.8 and -1.2 <= (cy_s2 - float(pour[1])) <= 0.6)
             )
             if not in_safe_pour_reach:
                 # Never pour water from a high ledge or unreachable spot (world-01 Y=-51 -> Y=-54 lost_water_bucket!)

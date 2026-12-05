@@ -2171,6 +2171,10 @@ class HybridSkillExecutor:
         ok, found, _ = await self._substep(ctx, 'find_blocks', {'block': 'water', 'radius': radius, 'limit': 40, 'properties': {'level': 0}}, record_step=False)
         if not (ok and isinstance(found, list)):
             return False
+        failed_patches = getattr(self, '_failed_water_patch_counts', None)
+        if not isinstance(failed_patches, dict):
+            failed_patches = {}
+            self._failed_water_patch_counts = failed_patches
         candidates = []
         for entry in found:
             if not isinstance(entry, dict) or not isinstance(entry.get('position'), dict):
@@ -2185,6 +2189,10 @@ class HybridSkillExecutor:
                 continue
             key = ('water', int(pos['x']), int(pos['y']), int(pos['z']))
             if key in self._unreachable_liquid_coords:
+                continue
+            # Wave-45 (#5): Skip a walled-off 6x4x6 water pocket once >=3 cells in it already failed!
+            pkey_w = (int(pos['x']) // 6, int(pos['y']) // 4, int(pos['z']) // 6)
+            if failed_patches.get(pkey_w, 0) >= 3:
                 continue
             candidates.append((_dist3d(cur, pos), pos))
         candidates.sort(key=lambda x: x[0])
@@ -2208,6 +2216,9 @@ class HybridSkillExecutor:
             if self._nearest_hostile_dist(ctx) <= 6.5:
                 break
             tpos = {'x': int(pos['x']), 'y': int(pos['y']), 'z': int(pos['z'])}
+            pkey_cur = (tpos['x'] // 6, tpos['y'] // 4, tpos['z'] // 6)
+            if failed_patches.get(pkey_cur, 0) >= 3:
+                continue
             if not await self._approach_liquid_safely(ctx, tpos):
                 cur_after = ctx.obs.get('position') or cur
                 if _dist3d(cur_after, tpos) <= 6.5:
@@ -2232,6 +2243,7 @@ class HybridSkillExecutor:
                     if int(ctx.inventory().get('water_bucket', 0)) > 0:
                         return True
             self._unreachable_liquid_coords.add(('water', tpos['x'], tpos['y'], tpos['z']))
+            failed_patches[pkey_cur] = failed_patches.get(pkey_cur, 0) + 1
         return int(ctx.inventory().get('water_bucket', 0)) > 0
 
     def _hot_stuff_done(self, ctx):
