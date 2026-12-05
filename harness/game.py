@@ -12,6 +12,7 @@ from .game_progress import GameProgress
 from .game_tools import TOOLS, execute, inventory_counts, point, stamped
 from .coordinates import COORDINATE_VERSION
 from .local_map import character, settings as map_settings
+from .section_cache import decode_section
 from .runner import HarnessError, TransportError
 from .navigation_feedback import is_path_failure, navigation_feedback
 
@@ -32,6 +33,8 @@ class GameClient:
         self.active_scope = None
         self.local_map = map_settings(local_map)
         self.watched_blocks = []
+        self._fast_section_local_map = os.environ.get('AIMC_FAST_SECTION_LOCAL_MAP') == '1'
+        self._section_local_map_supported = True
 
     @classmethod
     async def start(cls, config_path, events_path, timeout=310, *, local_only=False, local_map=None):
@@ -128,11 +131,13 @@ class GameClient:
                 status = await self._request('GET', '/status')
                 if status.get('alive') is False or status.get('ready') is False:
                     status = await self._ready()
-                inventory = await self._request('GET', '/inventory')
-                scan = await self._post('/get_entities', radius=32)
+                inventory, scan, blocks, local_map = await asyncio.gather(
+                    self._request('GET', '/inventory'),
+                    self._post('/get_entities', radius=32),
+                    self._post('/find_blocks', radius=NEARBY_BLOCKS_RADIUS),
+                    self._read_local_map(status['pos']),
+                )
                 entities = scan['entities']
-                blocks = await self._post('/find_blocks', radius=NEARBY_BLOCKS_RADIUS)
-                local_map = await self._read_local_map(status['pos'])
                 break
             except HarnessError as error:
                 if error.code != 'not_ready' or attempt == 4:
@@ -166,6 +171,54 @@ class GameClient:
                                      'attackable': entity['type'] in ('hostile', 'animal')}
                                     for entity in entities]}
 
+    async def _read_local_map_via_sections(self, origin, radius, offsets, width, points):
+        section_keys = sorted({(pt[0] >> 4, pt[1] >> 4, pt[2] >> 4) for pt in points})
+        if not section_keys:
+            return dict(origin=origin, radius=radius, layers=[dict(dy=dy, rows=[]) for dy in offsets])
+
+        async def fetch_section(key):
+            try:
+                payload = await self._post(
+                    '/get_section', cx=key[0], cy=key[1], cz=key[2], encoding='rle',
+                )
+            except TransportError as error:
+                if error.code in ('unknown_api', 'not_found'):
+                    self._section_local_map_supported = False
+                return key, None
+            except HarnessError as error:
+                if error.code == 'not_loaded':
+                    return key, 'not_loaded'
+                return key, None
+            decoded = decode_section(payload)
+            return key, decoded
+
+        tasks = [asyncio.create_task(fetch_section(key)) for key in section_keys]
+        try:
+            results = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        sections = dict(results)
+        if any(val is None for val in sections.values()):
+            return None
+
+        STONE_CHAR = character('stone')
+        cells = []
+        for x, y, z in points:
+            sec = sections[(x >> 4, y >> 4, z >> 4)]
+            if sec == 'not_loaded':
+                cells.append('?')
+                continue
+            name = sec[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)]
+            cells.append(STONE_CHAR if name == 'occluded' else character(name))
+
+        layers = [dict(dy=dy, rows=[' '.join(cells[(layer * width + j) * width:(layer * width + j + 1) * width])
+                                   for j in range(width)]) for layer, dy in enumerate(offsets)]
+        return dict(origin=origin, radius=radius, layers=layers)
+
     async def _read_local_map(self, position):
         # Use the reported /status position, preserving the API's existing precision.
         origin = [math.floor(value) for value in position]
@@ -173,6 +226,10 @@ class GameClient:
         width = 2 * radius + 1
         points = [[origin[0] + i - radius, origin[1] + dy, origin[2] + j - radius]
                   for dy in offsets for j in range(width) for i in range(width)]
+        if self._fast_section_local_map and self._section_local_map_supported:
+            fast = await self._read_local_map_via_sections(origin, radius, offsets, width, points)
+            if fast is not None:
+                return fast
 
         async def read(point):
             try:
