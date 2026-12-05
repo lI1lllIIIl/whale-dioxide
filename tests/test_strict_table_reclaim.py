@@ -407,5 +407,54 @@ class StrictTableReclaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(pos_h)
 
 
+
+    async def test_collect_obsidian_scoops_hot_stuff_at_low_hp_before_need_water_bucket(self):
+        from harness.nether_portal import NetherPortalBuilder
+        calls = []
+        state = {'inv': {'diamond_pickaxe': 1, 'bucket': 1}, 'pos': {'x': 10.5, 'y': 25.0, 'z': 10.5}}
+
+        async def fake_exec(call, args):
+            name = call['function']['name']
+            calls.append((name, dict(args)))
+            if name == 'observe':
+                return {'status': 'succeeded', 'data': {'result': {
+                    'position': dict(state['pos']), 'health': 4.98, 'food': 12, 'is_day': True,
+                    'inventory': dict(state['inv']), 'nearby_entities': [], 'advancements': [],
+                }}}
+            if name == 'find_blocks':
+                blk = args.get('block')
+                if blk == 'lava':
+                    return {'status': 'succeeded', 'data': {'result': [{'position': {'x': 12, 'y': 24, 'z': 10}, 'properties': {'level': 0}}]}}
+                return {'status': 'succeeded', 'data': {'result': []}}
+            if name == 'inspect_block':
+                return {'status': 'succeeded', 'data': {'result': {'name': 'stone'}}}
+            if name == 'interact_with_item':
+                if args.get('item') == 'bucket':
+                    state['inv'].pop('bucket', None)
+                    state['inv']['lava_bucket'] = 1
+                    return {'status': 'succeeded', 'data': {'result': {'changed': True}}}
+                if args.get('item') == 'lava_bucket':
+                    state['inv'].pop('lava_bucket', None)
+                    state['inv']['bucket'] = 1
+                    return {'status': 'succeeded', 'data': {'result': {'changed': True}}}
+            return {'status': 'succeeded', 'data': {'result': {}}}
+
+        g = AsyncMock(); g.execute = fake_exec
+        ex = HybridSkillExecutor(g, fake_exec)
+        ctx = _SkillContext({'id': 'hs1'}, {
+            'position': dict(state['pos']), 'health': 4.98, 'food': 12, 'is_day': True,
+            'inventory': dict(state['inv']), 'nearby_entities': [], 'advancements': [],
+        }, dict(state['inv']))
+        nb = NetherPortalBuilder(ex, ctx)
+        nb._ensure_water_bucket = AsyncMock(return_value=False)
+        ok, meta = await nb._collect_obsidian(10, max_segments=1, get_hot_stuff=True)
+        self.assertFalse(ok)
+        self.assertEqual(meta.get('reason'), 'need_water_bucket')
+        self.assertTrue(meta.get('hot_stuff_scooped'))
+        self.assertTrue(ex._hot_stuff_achieved)
+        self.assertEqual(state['inv'].get('bucket'), 1)
+        self.assertEqual(state['inv'].get('lava_bucket', 0), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -2287,6 +2287,22 @@ class NetherPortalBuilder:
                 if int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian:
                     return True, meta
 
+        # 1.5) Opportunistic [Hot Stuff] (story/lava_bucket) BEFORE leaving nearby lava to search for water!
+        # _sync_bucket_state safely scoops lava and dumps it back into the pool if it is our sole bucket.
+        if (
+            get_hot_stuff
+            and hasattr(self.ex, '_sync_bucket_state')
+            and hasattr(self.ex, '_hot_stuff_done')
+            and not self.ex._hot_stuff_done(self.ctx)
+            and int(self.ctx.inventory().get('water_bucket', 0)) <= 0
+            and int(self.ctx.inventory().get('bucket', 0)) > 0
+            and int(self.ctx.inventory().get('lava_bucket', 0)) <= 0
+        ):
+            sync_res = await self.ex._sync_bucket_state(self.ctx, radius_lava=16, radius_water=16, allow_ice_melt=False)
+            await self.ex._refresh_obs(self.ctx)
+            if isinstance(sync_res, dict) and sync_res.get('hot_stuff'):
+                meta['hot_stuff_scooped'] = True
+
         # 2) Need water_bucket to cast lava into obsidian
         if not await self._ensure_water_bucket():
             return False, {**meta, 'reason': 'need_water_bucket'}
