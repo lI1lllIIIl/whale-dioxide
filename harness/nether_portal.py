@@ -234,6 +234,18 @@ class NetherPortalBuilder:
                 return False
         return True
 
+    def _is_underfoot_block(self, pos: tuple[int, int, int]) -> bool:
+        """Wave-44 (#2) pure-geometry check: True if `pos` supports the player's foot AABB (true overlap >= 0.01 blocks; half-block 0.5 + half-width 0.3 - 0.01 = 0.79)."""
+        cur = self.ctx.obs.get('position') or {}
+        if not isinstance(cur, dict) or 'x' not in cur or 'z' not in cur:
+            return False
+        px = float(cur['x'])
+        py = float(cur.get('y', 0.0))
+        pz = float(cur['z'])
+        if pos[1] != math.floor(py) - 1:
+            return False
+        return abs(px - (pos[0] + 0.5)) < 0.79 and abs(pz - (pos[2] + 0.5)) < 0.79
+
     async def _place_at(self, item: str, target: tuple[int, int, int], ref: tuple[int, int, int] | None = None) -> bool:
         """Place `item` at exact coordinate `target` by choosing an existing solid neighbor face."""
         cur = await self._inspect(target)
@@ -1722,6 +1734,8 @@ class NetherPortalBuilder:
 
         carveable_open_stand = None
         carveable_wall_bank = None
+        obsidian_crust_bank = None
+        obsidian_crust_bank_obs_floor = None
         carveable_capped_bank = None
         checked_surface: set[tuple[int, int, int]] = set()
 
@@ -1775,17 +1789,52 @@ class NetherPortalBuilder:
             if (lx, ly, lz) in excluded or (lx, ly, lz) in checked_surface:
                 continue
             if above_lava not in AIR_BLOCKS:
+                # Wave-44 (#2 + #4C): Existing obsidian crust directly above lava (Y=-55 obsidian over Y=-56 lava):
+                # NEVER dry-carve obsidian in Tier-4 (kills bot underfoot & burns drops in lava, and causes empty Y=-55 side pours!).
+                # Instead, if open air sits above the crust (Y=ly+2) with a dry bank beside the crust, pour water ON TOP (Y=ly+2, carve=[])
+                # so _mine_safe_obsidian_nearby safely mines the crust while water cools the lava below.
+                if above_lava == 'obsidian':
+                    if obsidian_crust_bank is None and (await self._inspect((lx, ly + 2, lz))) in AIR_BLOCKS:
+                        crust_y = ly + 1
+                        for dx, dz in CARDINAL_2D:
+                            bank = (lx + dx, crust_y, lz + dz)
+                            pour = (lx + dx, crust_y + 1, lz + dz)
+                            pour_head = (lx + dx, crust_y + 2, lz + dz)
+                            stand_floor = (lx + 2 * dx, crust_y, lz + 2 * dz)
+                            stand_feet = (lx + 2 * dx, crust_y + 1, lz + 2 * dz)
+                            stand_head = (lx + 2 * dx, crust_y + 2, lz + 2 * dz)
+                            bank_n = await self._inspect(bank)
+                            sfloor_n = await self._inspect(stand_floor)
+                            if _is_non_solid_bank(bank_n) or _is_non_solid_bank(sfloor_n):
+                                continue
+                            if (
+                                (await self._inspect(pour)) in AIR_BLOCKS
+                                and (await self._inspect(pour_head)) in AIR_BLOCKS
+                                and (await self._inspect(stand_feet)) in AIR_BLOCKS
+                                and (await self._inspect(stand_head)) in AIR_BLOCKS
+                            ):
+                                cand_crust = {
+                                    'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet,
+                                    'carve': [], 'obsidian_crust': True,
+                                }
+                                if bank_n != 'obsidian' and sfloor_n != 'obsidian':
+                                    obsidian_crust_bank = cand_crust
+                                    break
+                                if obsidian_crust_bank_obs_floor is None:
+                                    obsidian_crust_bank_obs_floor = cand_crust
+                    continue
                 # Tier-4: deepslate-capped Y<=-48 lava pocket/sea (w04 at Y=-55 with deepslate roof at Y=-54!).
                 # Tunnel horizontally at Y=ly+1 (safely above lava), carve pour/pour_head + above_lava roof block!
                 if (
                     carveable_capped_bank is None
                     and ly <= -48
+                    and above_lava != 'obsidian'
                     and above_lava not in LIQUID_BLOCKS
                     and above_lava not in UNDIGGABLE_BLOCKS
                     and above_lava != 'unknown'
                 ):
                     above2 = await self._inspect((lx, ly + 2, lz))
-                    if above2 not in LIQUID_BLOCKS and above2 not in UNDIGGABLE_BLOCKS and above2 != 'unknown':
+                    if above2 != 'obsidian' and above2 not in LIQUID_BLOCKS and above2 not in UNDIGGABLE_BLOCKS and above2 != 'unknown':
                         for dx, dz in CARDINAL_2D:
                             bank = (lx + dx, ly, lz + dz)
                             pour = (lx + dx, ly + 1, lz + dz)
@@ -1800,7 +1849,7 @@ class NetherPortalBuilder:
                             p_n = await self._inspect(pour)
                             ph_n = await self._inspect(pour_head)
                             cells = ((stand_feet, sf_n), (stand_head, sh_n), (pour, p_n), (pour_head, ph_n))
-                            if all(n not in LIQUID_BLOCKS and n not in UNDIGGABLE_BLOCKS and n != 'unknown' for _, n in cells):
+                            if all(n != 'obsidian' and n not in LIQUID_BLOCKS and n not in UNDIGGABLE_BLOCKS and n != 'unknown' for _, n in cells):
                                 to_carve = [c for c, n in ((pour, p_n), (pour_head, ph_n), ((lx, ly + 1, lz), above_lava), ((lx, ly + 2, lz), above2)) if n not in AIR_BLOCKS]
                                 carveable_capped_bank = {
                                     'lava': (lx, ly, lz), 'bank': bank, 'pour': pour, 'stand': stand_feet,
@@ -1848,7 +1897,7 @@ class NetherPortalBuilder:
                 return carveable_open_stand
             if carveable_wall_bank is not None:
                 return carveable_wall_bank
-        return carveable_open_stand or carveable_wall_bank or carveable_capped_bank
+        return carveable_open_stand or carveable_wall_bank or obsidian_crust_bank or obsidian_crust_bank_obs_floor or carveable_capped_bank
 
     async def _clear_path_and_pickup_obsidian(self, target_obsidian: int, *, max_dist: float = 6.0) -> int:
         """Wave-41 (W41-1A): Sweep obsidian drops AND clear 1-2 safe headroom rocks if path_not_found blocks
@@ -1948,6 +1997,7 @@ class NetherPortalBuilder:
         pending_drops: list[tuple[int, int, int]] = []
         tried: set[tuple[int, int, int]] = set()
         dry_zero_gain_streak = 0
+        stand_nav_fails = 0
         for _ in range(24):
             counted_pending = len(pending_drops) if active_water_pos is not None else 0
             if int(self.ctx.inventory().get('obsidian', 0)) + counted_pending >= target_obsidian:
@@ -1982,11 +2032,8 @@ class NetherPortalBuilder:
                 if dist > max_d:
                     continue
                 tried.add(opos)
-                cur_me = self.ctx.obs.get('position') or {}
-                if isinstance(cur_me, dict) and 'x' in cur_me:
-                    my_feet = (math.floor(float(cur_me['x'])), math.floor(float(cur_me.get('y', 0))), math.floor(float(cur_me['z'])))
-                    if opos == (my_feet[0], my_feet[1] - 1, my_feet[2]):
-                        continue
+                if self._is_underfoot_block(opos):
+                    continue
                 below = await self._inspect((opos[0], opos[1] - 1, opos[2]))
                 above = await self._inspect((opos[0], opos[1] + 1, opos[2]))
                 # If lava is directly below, ONLY mine while water covers the top so lava cools immediately on break!
@@ -2003,22 +2050,42 @@ class NetherPortalBuilder:
                 if side_lava and above != 'water':
                     continue
                 # Stand on dry bank when within reach so underwater dig slowdown (5x) & lava walks never trigger
+                stand_nav_failed_this_iter = False
                 if stand_pos is not None and _dist3(_pt(*stand_pos), opos) <= 4.2:
                     if (await self._inspect(stand_pos)) in AIR_BLOCKS:
-                        await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_pos), 'range': 0.8, 'timeout': 6000}, record_step=False)
+                        sn_ok, sn_res, _ = await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_pos), 'range': 0.8, 'timeout': 6000}, record_step=False)
                         await self.ex._refresh_obs(self.ctx)
+                        if sn_ok:
+                            stand_nav_fails = 0
+                        else:
+                            stand_nav_failed_this_iter = True
+                            sn_code = sn_res.get('code') if isinstance(sn_res, dict) else ''
+                            if sn_code in ('timeout', 'unsafe_route', 'path_not_found'):
+                                stand_nav_fails += 1
+                                # Wave-44 (#4A): Stop 64s timeout storms (11x navigate_1321 timeout) immediately so finally: reclaims water!
+                                if stand_nav_fails >= 2 and (active_water_pos is not None or self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged')):
+                                    break
                 if active_water_pos is not None:
                     cur_chk = self.ctx.obs.get('position') or {}
                     # Never dig obsidian underwater (5x slower = 47s -> dig_unconfirmed) or while drifted onto lava lake!
                     if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'):
-                        if stand_pos is not None:
-                            await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_pos), 'range': 0.8, 'timeout': 5000}, record_step=False)
+                        if stand_pos is not None and not stand_nav_failed_this_iter:
+                            sn2_ok, sn2_res, _ = await self.ex._substep(self.ctx, 'navigate_1321', {'position': _pt(*stand_pos), 'range': 0.8, 'timeout': 5000}, record_step=False)
                             await self.ex._refresh_obs(self.ctx)
                             cur_chk = self.ctx.obs.get('position') or {}
+                            if sn2_ok:
+                                stand_nav_fails = 0
+                            elif isinstance(sn2_res, dict) and sn2_res.get('code') in ('timeout', 'unsafe_route', 'path_not_found'):
+                                stand_nav_fails += 1
+                                if stand_nav_fails >= 2:
+                                    break
                         if self.ctx.obs.get('in_water') or self.ctx.obs.get('submerged'):
                             continue
                     if isinstance(cur_chk, dict) and 'x' in cur_chk and _dist3(cur_chk, opos) > 3.75:
                         continue
+                # Wave-44 (#2): Re-check underfoot hitbox AFTER stand navigation so we NEVER mine out our own footing!
+                if self._is_underfoot_block(opos):
+                    continue
                 before_cnt = int(self.ctx.inventory().get('obsidian', 0))
                 # CRITICAL LAVA/WATER SAFETY: when water sits on top (natural waterfall over lava) OR lava is below/beside
                 # OR active_water_pos is set, dig with collect=False so /dig breaks IN PLACE and never fails with
@@ -2031,14 +2098,22 @@ class NetherPortalBuilder:
                     'dig_block',
                     self._with_dig_tool({'position': _pt(*opos), 'collect': not defer_collect}, 'obsidian'),
                 )
-                if not d_ok and not defer_collect and dist <= 4.0 and isinstance(d_res, dict) and d_res.get('code') == 'unsafe_route':
+                # Wave-44 (#4B): If dig_block broke obsidian and only failed during pickup (details.dug == 'obsidian'),
+                # do NOT retry dig_block on air (nothing_to_dig); treat as broken so pending_drops recovers it!
+                already_dug = (not d_ok) and isinstance(d_res, dict) and (
+                    d_res.get('dug') == 'obsidian'
+                    or (isinstance(d_res.get('details'), dict) and d_res['details'].get('dug') == 'obsidian')
+                )
+                if already_dug:
+                    d_ok = True
+                elif not d_ok and not defer_collect and dist <= 4.0 and isinstance(d_res, dict) and d_res.get('code') == 'unsafe_route':
                     defer_collect = True
                     d_ok, d_res, _ = await self.ex._substep(
                         self.ctx,
                         'dig_block',
                         self._with_dig_tool({'position': _pt(*opos), 'collect': False}, 'obsidian'),
                     )
-                if defer_collect and d_ok:
+                if (defer_collect or already_dug) and d_ok:
                     await self.ex.game.wait_action(0.45)
                 await self.ex._refresh_obs(self.ctx)
                 after_cnt = int(self.ctx.inventory().get('obsidian', 0))
@@ -2391,8 +2466,13 @@ class NetherPortalBuilder:
                 continue
 
             for cpos in bank.get('carve') or ():
+                # Wave-44 (#2): NEVER dry-carve a block supporting the bot's feet OR an obsidian crust over lava!
+                if self._is_underfoot_block(cpos):
+                    continue
                 if await self._is_safe_to_dig(cpos):
                     cname = await self._inspect(cpos)
+                    if cname == 'obsidian':
+                        continue
                     await self.ex._substep(self.ctx, 'dig_block', self._with_dig_tool({'position': _pt(*cpos), 'collect': False}, cname))
             # Ensure stand cell (and head) are truly clear air; if still solid stone, fall back to current dry standing cell!
             active_stand = stand
@@ -2408,7 +2488,7 @@ class NetherPortalBuilder:
 
             # Hot Stuff (+15 pts) bonus before casting water over the lava pool:
             hot_done = hasattr(self.ex, '_hot_stuff_done') and self.ex._hot_stuff_done(self.ctx)
-            if get_hot_stuff and not meta['hot_stuff_scooped'] and not hot_done:
+            if get_hot_stuff and not meta['hot_stuff_scooped'] and not hot_done and not bank.get('obsidian_crust'):
                 if (
                     int(self.ctx.inventory().get('lava_bucket', 0)) <= 0
                     and int(self.ctx.inventory().get('bucket', 0)) >= 1
@@ -2601,14 +2681,14 @@ class NetherPortalBuilder:
             meta['obsidian_mined'] += await self._mine_safe_obsidian_nearby(target_obsidian, stand_pos=stand)
             if int(self.ctx.inventory().get('obsidian', 0)) <= obs_before_cast:
                 rejected_lava.add(lava_pos)
-                ckey0 = (lava_pos[0] // 14, lava_pos[1] // 6, lava_pos[2] // 14)
+                ckey0 = (lava_pos[0] // 14, lava_pos[1] // 10, lava_pos[2] // 14)
                 cluster_fail_counts[ckey0] = cluster_fail_counts.get(ckey0, 0) + 1
                 if cluster_fail_counts[ckey0] >= 2:
                     for entry in lava:
                         lp = entry.get('position') if isinstance(entry, dict) else None
                         if isinstance(lp, dict):
                             ex_x, ex_y, ex_z = int(lp['x']), int(lp['y']), int(lp['z'])
-                            if math.hypot(ex_x - lava_pos[0], ex_z - lava_pos[2]) <= 16.0 and abs(ex_y - lava_pos[1]) <= 6:
+                            if math.hypot(ex_x - lava_pos[0], ex_z - lava_pos[2]) <= 16.0 and abs(ex_y - lava_pos[1]) <= 8:
                                 rejected_lava.add((ex_x, ex_y, ex_z))
 
         ok_final = int(self.ctx.inventory().get('obsidian', 0)) >= target_obsidian

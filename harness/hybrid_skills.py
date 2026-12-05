@@ -767,11 +767,54 @@ class HybridSkillExecutor:
                 d = math.hypot(float(bp['x']) - px, float(bp['z']) - pz) + abs(by_f - py) * 0.5
                 candidates.append((d, (int(math.floor(bp['x'])), int(math.floor(by_f)), int(math.floor(bp['z'])))))
         candidates.sort(key=lambda pair: pair[0])
+        saw_deep_water_unsafe = False
         for _, (bx, by, bz) in candidates[:10]:
             ok1, a1, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by + 1, 'z': bz}}, record_step=False)
             ok2, a2, _ = await self._substep(ctx, 'inspect_block', {'position': {'x': bx, 'y': by + 2, 'z': bz}}, record_step=False)
             if ok1 and ok2 and isinstance(a1, dict) and isinstance(a2, dict) and a1.get('name') in air and a2.get('name') in air:
-                await self._substep(ctx, 'navigate_1321', {'position': {'x': bx, 'y': by + 1, 'z': bz}, 'allow_partial': True, 'timeout': 6000}, record_step=False)
+                nav_ok, nav_res, _ = await self._substep(
+                    ctx, 'navigate_1321',
+                    {'position': {'x': bx, 'y': by + 1, 'z': bz}, 'allow_partial': True, 'timeout': 6000},
+                    record_step=False,
+                )
+                await self._refresh_obs(ctx)
+                if not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+                    return True
+                # Wave-44 (#1): When already standing in water and Mineflayer blocks dry pathing with
+                # 'unsafe_route: deep water' (swamp/river/lake deadlock in w04), retry with allow_water=True
+                # (session.js still strictly blocks lava even when allow_water=True).
+                if (
+                    not nav_ok
+                    and isinstance(nav_res, dict)
+                    and nav_res.get('code') == 'unsafe_route'
+                    and 'water' in str(nav_res.get('message', '')).lower()
+                    and 'lava' not in str(nav_res.get('message', '')).lower()
+                ):
+                    saw_deep_water_unsafe = True
+                    await self._substep(
+                        ctx, 'navigate_1321',
+                        {'position': {'x': bx, 'y': by + 1, 'z': bz}, 'allow_partial': True, 'timeout': 6000, 'allow_water': True},
+                        record_step=False,
+                    )
+                    await self._refresh_obs(ctx)
+                    if not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
+                        return True
+        # Wave-44 (#1) fallback: if all 10 surface dry shore candidates failed while still stuck in surface water,
+        # swim outward along cardinal headings with allow_water=True (daytime or actively submerged/low oxygen, no close hostiles).
+        if (
+            py >= 58.0
+            and (saw_deep_water_unsafe or not candidates)
+            and (ctx.obs.get('in_water') or ctx.obs.get('submerged'))
+            and self._nearest_hostile_dist(ctx) > 8.0
+            and (not is_night or bool(ctx.obs.get('submerged')) or low_oxy)
+        ):
+            fx, fy, fz = int(math.floor(px)), max(63, int(math.floor(py))), int(math.floor(pz))
+            for dx, dz in ((10, 0), (-10, 0), (0, 10), (0, -10)):
+                await self._substep(
+                    ctx, 'navigate_1321',
+                    {'position': {'x': fx + dx, 'y': fy, 'z': fz + dz}, 'allow_partial': True, 'timeout': 6000, 'allow_water': True},
+                    record_step=False,
+                )
                 await self._refresh_obs(ctx)
                 if not (ctx.obs.get('in_water') or ctx.obs.get('submerged')):
                     return True
