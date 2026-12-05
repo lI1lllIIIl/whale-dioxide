@@ -2795,11 +2795,14 @@ class HybridSkillExecutor:
 
         return False
 
-    async def _run_surface_food_patrol(self, ctx, *, budget_sec=None, target_food=None):
-        """One-shot surface-only zero-food patrol after wood gathering.
+    async def _run_surface_food_patrol(
+        self, ctx, *, budget_sec=None, target_food=None,
+        allow_nonzero_food=False, ignore_cooldown=False, waypoints=None,
+    ):
+        """One-shot surface-only food patrol (default: zero-food patrol after wood gathering).
         Rules:
         - NEVER runs underground (requires y >= 56.0).
-        - Triggers ONLY when total_food_portions == 0 and not on cooldown.
+        - By default triggers ONLY when total_food_portions == 0 and not on cooldown.
         - NEVER exits mid-collection while harvesting/hunting an active target.
         - Exits immediately when total_food_portions >= target_food (default 8).
         - Exits when no more food targets remain nearby AND countdown has expired.
@@ -2812,10 +2815,10 @@ class HybridSkillExecutor:
         tod = ctx.obs.get('time_of_day')
         if (ctx.obs.get('is_day') is False) or (isinstance(tod, (int, float)) and 12500 <= float(tod) <= 23500):
             return {'triggered': False, 'reason': 'night_time'}
-        if _total_food_portions(ctx.inventory()) > 0:
+        if not allow_nonzero_food and _total_food_portions(ctx.inventory()) > 0:
             return {'triggered': False, 'reason': 'already_has_food'}
         now = time.monotonic()
-        if now < self._food_patrol_cooldown_until:
+        if not ignore_cooldown and now < self._food_patrol_cooldown_until:
             return {'triggered': False, 'reason': 'cooldown'}
         if self._nearest_hostile_dist(ctx) <= 8.0:
             return {'triggered': False, 'reason': 'hostile_nearby'}
@@ -2823,10 +2826,11 @@ class HybridSkillExecutor:
         start_pos = dict(pos)
         deadline = now + budget
         hard_deadline = deadline + 45.0
-        waypoints = (
-            (16, 0), (0, 16), (-16, 0), (0, -16),
-            (24, 24), (-24, 24), (-24, -24), (24, -24),
-        )
+        if waypoints is None:
+            waypoints = (
+                (16, 0), (0, 16), (-16, 0), (0, -16),
+                (24, 24), (-24, 24), (-24, -24), (24, -24),
+            )
         wp_idx = 0
         skip_positions = set()
         skip_entity_ids = set()
@@ -3915,9 +3919,31 @@ class HybridSkillExecutor:
         alt = await self._scan_surface_food_target(ctx)
         if alt is not None:
             ok = await self._collect_surface_food_target(ctx, alt, skip_positions=set(), skip_entity_ids=set())
-            return ok, {'source': alt['kind'], 'food_portions': _total_food_portions(ctx.inventory())}
+            if ok:
+                return True, {'source': alt['kind'], 'food_portions': _total_food_portions(ctx.inventory())}
 
-        return False, {'reason': 'no_food_animal_in_observation'}
+        # Bounded outward patrol beyond the local 24-block scan radius before giving up.
+        before_portions = _total_food_portions(ctx.inventory())
+        outward_waypoints = (
+            (28, 0), (0, 28), (-28, 0), (0, -28),
+            (36, 36), (-36, 36), (-36, -36), (36, -36),
+        )
+        patrol = await self._run_surface_food_patrol(
+            ctx,
+            budget_sec=60.0,
+            target_food=max(before_portions + 4, self.food_patrol_target),
+            allow_nonzero_food=True,
+            ignore_cooldown=True,
+            waypoints=outward_waypoints,
+        )
+        if _total_food_portions(ctx.inventory()) > before_portions:
+            return True, {
+                'source': 'surface_food_patrol',
+                'food_portions': _total_food_portions(ctx.inventory()),
+                'patrol': patrol,
+            }
+
+        return False, {'reason': 'no_food_animal_in_observation', 'patrol': patrol}
 
     async def _cook_raw_meat_in_furnace(self, ctx, furnace_pos):
         """Reuse an existing furnace to cook carried raw meats whenever spare fuel is available."""
