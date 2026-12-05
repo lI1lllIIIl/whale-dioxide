@@ -1,89 +1,69 @@
-# AIMC · Minecraft 文本与工具调用智能体
+﻿# AIMC · Minecraft 分层生存智能体（Thinking / Task / Interrupt）
 
-目标是逐步构建能够通关 Minecraft 的 bot。当前主线采用客户端已知的结构化状态作为文字观察，由文本 LLM 调用限定技能，通过 Mineflayer 操作真实 Minecraft Java 服务端。
+面向 AIMC Model 赛道的 Minecraft 生存智能体。系统由三个按决策时间尺度解耦的模式组成，在单张 48 GiB GPU 上同卡运行：
 
-**真实本地模型基线已完成：固定原木平台任务中，Qwen3-4B-Instruct-2507 为 0/3，Qwen3.5-4B 为 3/3。** 两者均为 BF16、未做本项目专项训练；这只是单一简化场景的小样本。复现入口与验收范围见 [本地模型评测](docs/local-baseline.md)。 用户同意 EULA 后，独立 Minecraft 1.20.4 测试服务端已启动。远端 Node、Java、GPU 和连接验收见 [环境记录](docs/remote-environment.md)。旧 JARVIS-VLA/视觉键鼠方案完整保存在 [历史工作区](legacy/visual-v1/README.md)。
+| 模式 | 模型 | 职责 |
+| --- | --- | --- |
+| **Thinking**（战略规划） | `Qwen3.5-9B` + LoRA | 无环境写权限，按全局进度下发带成功条件与预算的任务契约 |
+| **Task**（战术执行） | `Qwen3.5-9B` + LoRA | 在契约内用 8 个复合技能与 21 个原子工具推进子目标，由外部控制器评估并托管返回 |
+| **Interrupt**（实时中断） | `Qwen3.5-0.8B` + PPO | 5 Hz 单次前向，输出 81 个专用 Action Token（如 `<攻击01>`），按装备热切换 `base` / `combat` 两套权重 |
 
-## 架构
+三个模式共享同一个游戏角色，但各自维护独立的上下文，只通过显式交接载荷通信。死亡或契约失效时清空 Task 历史并交回 Thinking 重新规划。
 
-- `src/environment/mineflayer.ts`：真实 Mineflayer 接口、状态整理、事件、导航、采集、合成、放置、装备和交互。
-- `src/tools.ts`：19 个注册函数的 schema、参数检查与调度入口；不暴露执行代码或游戏命令的工具。
-- `src/runtime/`：单 bot 动作所有权、超时、取消、重复调用保护及必要时断开连接。
-- `src/agent/`：文本决策循环与 Chat Completions 兼容模型接口。
-- `src/evaluation.ts`：独立的连接检查和背包物品增量评分。
-- `src/recording.ts`：检查准备时的源码快照并保存完整实验轨迹。
 
-详见 [架构与接口](docs/planner-actor.md)、[分阶段研究计划](docs/research-plan.md) 和 [需求来源](docs/context.md)。
+## 训练流程
 
-本次检查的覆盖范围见 [验证记录](docs/validation.md)。
+1. **Gemini 蒸馏 + SFT**：以 Gemini 为教师采集真实环境轨迹，按物品注册表、坐标和阶段一致性清洗，再对 9B 做同构 LoRA SFT（含只监督坐标 token 的坐标 SFT）。
+2. **PPO**：Thinking 与 Task 交替训练；Interrupt 在多目标、多装备遭遇战上做在线 PPO，按最差装备档位的生存率选模。
+3. **DPO + NLL**：针对 bot 在固定位置反复出现的同类失误构造偏好对；NLL 项用来防止灾难性遗忘。
+4. **KL-SFT + WiSE-FT**：用纯 on-policy 轨迹做小比例定向修补，再做权重插值。
+5. **世界存档池**：在进度节点和瓶颈节点保存存档，分支恢复后继续采样；造门等长链阶段把存档前缀轨迹与后段成功片段拼成完整流程做 SFT。
 
-## 不连接游戏的检查
+相关代码：
 
-需要 Node.js 24+、Python 3.10+。远端使用本项目独立运行时时，先执行 `source scripts/env.sh`。Node 直接运行可擦除类型的 TypeScript；基础检查和核心测试不需要安装游戏依赖：
+- `training/`：PPO、交替训练、存档池、Interrupt 训练与评估
+- `scripts/build_*_dataset.py`：各版本 SFT / DPO 数据构造
+- `scripts/experiments/tick_interrupt/`：0.8B 实时中断模型的训练与服务
+- `docs/rl-algorithms.md`、`docs/rl-foundation.md`：算法与训练设施说明
+
+## 运行时代码
+
+- `harness/`：Python 三模式状态机、复合技能、任务控制器、观察与上下文裁剪、官方接口桥接
+  - `hybrid_agent.py`、`hybrid_skills.py`：Task 的复合技能与原子工具
+  - `task_controller.py`、`task_conditions.py`：任务契约与三值成功条件评估
+  - `official_interrupt.py`：把 0.8B 的 Action Token 转成官方 `mc-agent-api` 调用
+  - `section_cache.py`、`game.py`：`/get_section` 区块缓存与并行只读观察
+- `src/`、`mc-agent-api/`：TypeScript 游戏工具层（Mineflayer 与官方 HTTP 接口）
+- `scripts/competition/run_competition.py`：正式比赛连续运行入口
+
+观察只来自客户端已加载区块，没有全图或种子查询。所有坐标统一使用绝对世界坐标，并绑定 `(维度, 死亡计数)`。
+
+## 比赛配置与复现
+
+最终参赛配置、三个服务的启动命令和环境变量见 [`docs/competition_20261205_deployment.md`](docs/competition_20261205_deployment.md)：
+
+1. 在 GPU 0 启动 `Qwen3.5-9B` vLLM（`--gpu-memory-utilization 0.72`，挂载 `hybrid-thinking` / `hybrid-task` 两个 LoRA）。
+2. 在同一张卡启动 0.8B 双权重 PPO 服务（`scripts/experiments/tick_interrupt/serve.py`）。
+3. 运行 `scripts/competition/run_competition.py`。
+
+2026-12-05 官方 8 小时正式赛实测：锁定 **11 项计分成就**（共 15 项）；0.8B 实时抢占 14 场遭遇战存活 13 场；`observe()` 中位延迟 12 ms。模型权重、API 令牌和主机地址不在仓库中。
+
+## 测试
+
+需要 Node.js 24+ 和 Python 3.10+。这些测试不连接真实游戏，只能验证代码逻辑，不能证明真实服务器、寻路或模型能力。
 
 ```bash
-python3 scripts/workspace.py check
-npm test
-node src/cli.ts tools
-node src/cli.ts validate --config configs/text-smoke.json
-python3 scripts/workspace.py bundle --output dist/aimc-workspace.zip
+python3 scripts/workspace.py check        # 配置与 TypeScript 语法检查
+python3 -m unittest tests/test_*.py       # Python 核心测试（256 项）
+npm test                                  # TypeScript 测试（120 项）
 ```
 
-`check` 包含配置与原生 TypeScript 语法检查。完整类型检查需要依赖，执行 `npm ci --ignore-scripts` 后运行 `npm run typecheck`。核心测试使用测试专用端口和模型替身，不能证明真实服务器、寻路或模型能力。
+完整类型检查需要先执行 `npm ci --ignore-scripts`，再运行 `npm run typecheck`。
 
-## 在实验主机上运行
+## 文档索引
 
-先按 [远程接入说明](docs/remote-experiments.md) 准备独立 Java 服务端、Node 24 和配置，再安装锁定依赖。初始配置指向 `127.0.0.1:25565`、Minecraft `1.20.4`，授权主机已通过连接与状态读取测试，测试服目前按要求保持关闭；运行实验前需要显式启动。
-
-先做一次无模型连接检查：
-
-```bash
-python3 scripts/workspace.py prepare-run --config configs/text-smoke.json --label first-observe
-node src/cli.ts call --config configs/text-smoke.json --run-dir runs/first-observe --tool observe --args '{}'
-```
-
-准备好附近有橡树的受控生存场景后，测试手写链：
-
-```bash
-python3 scripts/workspace.py prepare-run --config configs/text-wood-to-table.json --label scripted-table
-node src/cli.ts script --config configs/text-wood-to-table.json --run-dir runs/scripted-table --plan plans/wood-to-table.json
-```
-
-最后按远程说明设置模型环境变量，用同一任务配置接入 LLM：
-
-```bash
-python3 scripts/workspace.py prepare-run --config configs/text-wood-to-table.json --label agent-table
-node src/cli.ts run --config configs/text-wood-to-table.json --run-dir runs/agent-table
-```
-
-只有 `call`、`script`、`run` 连接游戏，只有 `run` 调用模型。每轮必须使用新的准备目录；已有记录不覆盖。`prepare-run` 本身只生成 `planned` 记录，不执行实验。
-
-## 边界
-
-观察来自已加载的客户端区块，搜索不保证视线可见；没有全图或世界种子查询工具。导航默认不能破坏或放置方块。采集不自动获得工具，合成不自动补齐材料。数量表示新增物品数量，按整份配方向上取整。
-
-动作取消不回滚已发生的游戏变化。运行时等待旧操作停止；只在操作超过取消宽限期仍未结束时断开连接，避免两个动作同时控制同一个会话。已经结束的失败（包括无法确认效果）会连同错误信息返回模型，模型可观察当前状态后继续规划。默认受到伤害会终止本轮，死亡后不自动复活。
-
-通用推理入口一个记录对应一个 episode；新增 RL 入口负责独立测试服快照恢复、分组采样和 LoRA 更新，并补充真实熔炼技能。已增加有界近战工具；当前不支持多 bot 协作或完整通关。真实联调、长任务和长期记忆需要后续验证，不能由静态检查或单元测试推断。
-
-## RL 基础代码
-
-已新增四种资源进展任务、可重置环境、一次性里程碑奖励和分组 LoRA/GRPO 入口。使用方式、训练边界及尚未验证的运行环节见 [RL 基础设施](docs/rl-foundation.md)。已完成真实手写铁镐链和冻结模型初测；没有进行真实训练。结果与已知限制见 [原型试跑记录](docs/prototype-evaluation-20261101.md)。
-
-战斗调用、受伤规则和验收入口见 [近战工具](docs/combat.md)。
-
-已支持普通弓和弩，调用参数、限制与真实验收见 [远程武器](docs/ranged.md)。
-
-冻结模型的工具调用与真实单步任务初测见 [function call 评测](docs/function-call-evaluation-20261101.md)，包含调用合法性、工具及参数选择、不支持请求和独立任务评分。
-
-新的评测与 GRPO 已共用[策略接口和配置](docs/policy-interface.md)，默认 NF4/BF16、temperature=1、同一提示词及 token 预算；旧实验记录保留历史设置。
-
-已添加[背包、箱子、耐久度与交接接口](docs/inventory-handoff.md)，可按具体槽位选择同名工具，并返回带真实观察和工具记录的交接包。
-
-Actor 场景集包含 14 类任务及 train/eval 变体，覆盖导航、材料、合成熔炼、背包箱子、真实 bot/低耐久干扰和有证据的交接；定义、重置与验收入口见 [Actor 任务场景](docs/actor-scenarios.md)。
-
-## 三模式 Harness
-
-Python 实现独立的任务／思考／中断状态机，各模式拥有独立上下文、模型配置和工具清单，通过 `switch_mode` 显式切换；Python 通过本地 HTTP 服务调用 TypeScript 游戏工具。提示词和切换参数的领域设计留待后续；原有单 actor 与 GRPO 入口继续独立使用。设计、隔离规则及运行方法见 [Harness 设计](docs/harness/design.md)。
-
-第一阶段的[六类参数化任务生成器](docs/stage1/tasks.md)按组固定实例 seed，支持可完成、恢复与有证据的受阻转入思考模式；紧急中断避险留待后续阶段。
+- 架构：[`docs/planner-actor.md`](docs/planner-actor.md)、[`docs/harness/design.md`](docs/harness/design.md)、[`docs/harness/world-coordinates.md`](docs/harness/world-coordinates.md)、[`docs/harness/trained-task.md`](docs/harness/trained-task.md)
+- 战斗与交接：[`docs/combat.md`](docs/combat.md)、[`docs/ranged.md`](docs/ranged.md)、[`docs/interrupt-scenarios.md`](docs/interrupt-scenarios.md)、[`docs/inventory-handoff.md`](docs/inventory-handoff.md)
+- 评测与早期实验（历史记录，设置以各文档为准）：[`docs/local-baseline.md`](docs/local-baseline.md)、[`docs/function-call-evaluation-20261101.md`](docs/function-call-evaluation-20261101.md)、[`docs/prototype-evaluation-20261101.md`](docs/prototype-evaluation-20261101.md)、[`docs/stage1/`](docs/stage1/)
+- 环境与远程运行：[`docs/remote-environment.md`](docs/remote-environment.md)、[`docs/remote-experiments.md`](docs/remote-experiments.md)、[`docs/amd-environment.md`](docs/amd-environment.md)
+- 其他：[`docs/research-plan.md`](docs/research-plan.md)、[`docs/validation.md`](docs/validation.md)、[`docs/sources.md`](docs/sources.md)；旧视觉键鼠方案保存在 [`legacy/visual-v1/`](legacy/visual-v1/README.md)
