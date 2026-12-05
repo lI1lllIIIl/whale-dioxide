@@ -3940,8 +3940,11 @@ class NetherPortalBuilder:
                             if 'story/enter_the_nether' in str(aname):
                                 already_entered_adv = True
                                 break
-                if already_entered_adv and hot_scooped_np:
-                    return True, {'lit_portal': True, 'portal_cell': _pt(*portal_cell), 'entered_nether': True, 'hot_stuff_scooped': True}
+                if already_entered_adv:
+                    return hot_scooped_np or (not get_hot_stuff) or (hasattr(self.ex, '_hot_stuff_done') and self.ex._hot_stuff_done(self.ctx)), {
+                        'lit_portal': True, 'portal_cell': _pt(*portal_cell),
+                        'entered_nether': True, 'hot_stuff_scooped': hot_scooped_np,
+                    }
                 if not want_enter:
                     return True, {'lit_portal': True, 'portal_cell': _pt(*portal_cell), 'entered_nether': False, 'hot_stuff_scooped': hot_scooped_np}
                 entered = await self._enter_portal(portal_cell)

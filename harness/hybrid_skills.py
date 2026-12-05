@@ -3203,8 +3203,14 @@ class HybridSkillExecutor:
             if near_lavas:
                 primary_lava = near_lavas[0]
                 pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=primary_lava, min_avoid_dist=3.0)
+                lava_origin_pos = {
+                    'x': int(math.floor(float(cur_c3.get('x', 0)))),
+                    'y': int(math.floor(float(cur_c3.get('y', cur_y_b)))),
+                    'z': int(math.floor(float(cur_c3.get('z', 0)))),
+                }
                 if pit is None:
-                    # If standing too close (<3m) to lava or on uneven block, step 3-4m away onto dry stone and dig sealed 1x1 pit there
+                    # If standing too close (<3m) to lava or on uneven block, step 3-4m away onto dry stone;
+                    # if surrounded by solid rock (path_not_found), carve a 3-block horizontal side pocket AWAY from lava!
                     dx_a = float(cur_c3.get('x', 0)) - float(primary_lava.get('x', 0))
                     dz_a = float(cur_c3.get('z', 0)) - float(primary_lava.get('z', 0))
                     norm_a = math.hypot(dx_a, dz_a) or 1.0
@@ -3216,11 +3222,43 @@ class HybridSkillExecutor:
                     await self._substep(ctx, 'navigate_1321', {'position': away_pt, 'range': 1.5, 'allow_partial': True, 'timeout': 3000}, record_step=False)
                     await self._refresh_obs(ctx)
                     pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=primary_lava, min_avoid_dist=3.0)
+                    if pit is None:
+                        inv_t3 = ctx.inventory()
+                        dig_tool_3 = next(
+                            (p for p in ('stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe') if int(inv_t3.get(p, 0)) > 0),
+                            None,
+                        )
+                        if dig_tool_3 is not None:
+                            # Order cardinal headings pointing AWAY from primary_lava first
+                            dir_deltas = {'east': (1, 0), 'west': (-1, 0), 'south': (0, 1), 'north': (0, -1)}
+                            away_dirs = sorted(
+                                dir_deltas.keys(),
+                                key=lambda d: -(dir_deltas[d][0] * dx_a + dir_deltas[d][1] * dz_a),
+                            )
+                            for adir in away_dirs[:3]:
+                                adx, adz = dir_deltas[adir]
+                                if (adx * dx_a + adz * dz_a) < -0.1:
+                                    continue
+                                t_ok3, _, _ = await self._substep(
+                                    ctx, 'dig_tunnel',
+                                    {'direction': adir, 'steps': 3, 'tool': dig_tool_3, 'protected': True},
+                                    record_step=False,
+                                )
+                                await self._refresh_obs(ctx)
+                                if t_ok3:
+                                    pit = await self._dig_1x1_safe_pit(ctx, avoid_pos=primary_lava, min_avoid_dist=3.0)
+                                    if pit is not None:
+                                        break
                 if pit is not None:
                     w_put, _, _ = await self._substep(ctx, 'interact_with_item', {'position': pit, 'item': 'water_bucket'})
                     await self._refresh_obs(ctx)
                     if w_put and int(ctx.inventory().get('bucket', 0)) > 0:
                         self._cached_water_pit = pit
+                        if _dist3d(ctx.obs.get('position') or {}, lava_origin_pos) > 1.5:
+                            await self._substep(ctx, 'navigate_1321', {
+                                'position': lava_origin_pos, 'range': 1.2, 'allow_partial': True, 'timeout': 3500,
+                            }, record_step=False)
+                            await self._refresh_obs(ctx)
                         scooped_l = None
                         for cand_lava in near_lavas[:4]:
                             if self._nearest_hostile_dist(ctx) <= 6.5:
